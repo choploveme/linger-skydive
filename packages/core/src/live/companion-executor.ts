@@ -52,6 +52,8 @@ import {
   type SafetyVerdict,
 } from "../safety/safety-gate.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
+import { exactTab, exactTabLabel, permitsTab } from "./exact-tab.js";
+import { parseLiveCommand } from "./grammar.js";
 import type { LiveMetrics } from "./metrics.js";
 import { LIVE_PARAMS } from "./params.js";
 import type {
@@ -876,6 +878,9 @@ export class CompanionExecutor implements LiveExecutor {
 
   #latestMeta: MediaFrameMetaData | undefined;
   #latestAx: AxElementsData | undefined;
+  // One-use local binding. Any new observation invalidates the old reference,
+  // even if its producer reused frame sequence, table id and element index.
+  #tabBinding: LiveCommand["exactTab"];
   #everReceivedAx = false;
   readonly #axByCompanionSeq = new Map<number, AxElementsData>();
   #secureInputFlag = false;
@@ -1037,6 +1042,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onFrameMeta(meta: MediaFrameMetaData): void {
+    this.#tabBinding = undefined;
     this.#secureInputFlag = Boolean(meta.secure_input);
     if (this.#pendingConfirm) {
       const pending = this.#pendingConfirm;
@@ -1089,6 +1095,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onAxElements(ax: AxElementsData): void {
+    this.#tabBinding = undefined;
     if (isProtectedBundleId(ax.target_bundle_id)) return;
     const sanitized = sanitizeAxElements(ax);
     this.#everReceivedAx = true;
@@ -1113,6 +1120,85 @@ export class CompanionExecutor implements LiveExecutor {
         notify();
       }
     }
+  }
+
+  planExactTab(goal: string, frame: LiveFrame) {
+    if (
+      this.#targetOs !== "macos" ||
+      this.#getMode() !== "drive" ||
+      this.hasPendingConfirmation ||
+      this.#heldModifiers.size ||
+      this.#mouseHeld ||
+      !this.#transport.isClientConnected
+    )
+      return;
+    const name = exactTabLabel(goal);
+    if (!name) return;
+    const meta = this.#latestMeta,
+      ax = this.captureCoalescedClickBaseline(frame)?.ax;
+    if (!meta || !ax) return;
+    const tab = exactTab(name, frame, meta, ax);
+    if (!tab) return;
+    const [left, top, w, h] = tab.bounds;
+    const [x, y] = this.#unprojectGlobalPoint(left + w / 2, top + h / 2, frame);
+    const norm = this.#getCoordinateSpace() === "norm1000";
+    const click = parseLiveCommand(
+      "click " +
+        (norm ? Math.round((1000 * x) / frame.width) : x) +
+        " " +
+        (norm ? Math.round((1000 * y) / frame.height) : y),
+    );
+    if (!click) return;
+    const binding = {
+      tableId: ax.table_id,
+      index: tab.n,
+      seq: meta.seq,
+      pid: ax.target_pid,
+    };
+    const boundClick = { ...click, exactTab: binding };
+    const built = this.#buildGuiCommands(boundClick, frame);
+    const target = built?.cmds[0]?.element;
+    if (
+      !target ||
+      target.table_id !== ax.table_id ||
+      target.index !== tab.n ||
+      !permitsTab(this.assessCommandSafetySync(boundClick, frame, built))
+    )
+      return;
+    const alreadySelected = tab.value === "1" || tab.value === "true";
+    const command: LiveCommand = alreadySelected
+      ? parseLiveCommand("done")!
+      : boundClick;
+    if (!alreadySelected) this.#tabBinding = binding;
+    return {
+      command,
+      verified: (after: LiveFrame) => {
+        const next = this.#latestMeta,
+          fresh = this.captureCoalescedClickBaseline(after)?.ax;
+        if (
+          this.#getMode() !== "drive" ||
+          !this.#transport.isClientConnected ||
+          !next ||
+          !fresh ||
+          next.frame_gen !== meta.frame_gen ||
+          next.display_id !== meta.display_id ||
+          next.exclusion_epoch !== meta.exclusion_epoch ||
+          next.interruption_revision !== meta.interruption_revision ||
+          fresh.target_pid !== ax.target_pid ||
+          fresh.target_bundle_id !== ax.target_bundle_id ||
+          (!alreadySelected && fresh.frame_seq <= ax.frame_seq)
+        )
+          return false;
+        const selected = exactTab(name, after, next, fresh);
+        return (
+          !!selected &&
+          selected.window_id === tab.window_id &&
+          selected.ax_identifier === tab.ax_identifier &&
+          selected.bounds.every((v, i) => v === tab.bounds[i]) &&
+          (selected.value === "1" || selected.value === "true")
+        );
+      },
+    };
   }
 
   /**
@@ -1518,6 +1604,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onDisconnected(): void {
+    this.#tabBinding = undefined;
     this.#stopLeaseHeartbeatTimer();
     this.#cancelPendingConfirm("companion_disconnected");
     this.#flushAllReceipts("companion_disconnected");
@@ -1536,6 +1623,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   beginTask(): void {
+    this.#tabBinding = undefined;
     this.#safetyGate.beginTurn();
     if (this.#taskActive && this.#taskLease) {
       this.#releaseTaskLease("completed");
@@ -1548,6 +1636,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   async endTask(): Promise<void> {
+    this.#tabBinding = undefined;
     try {
       this.#cancelPendingConfirm("task_ended");
       const sessionId = this.#getSessionId();
@@ -2008,6 +2097,9 @@ export class CompanionExecutor implements LiveExecutor {
     }
     let built = initialBuilt;
 
+    if (cmd.exactTab && cmd.exactTab !== this.#tabBinding) {
+      return this.#finishResult(cmd, startedAt, false, "stale_tab_target");
+    }
     const actionId = this.#randomId();
     const safetyVerdict =
       this.assessCommandSafetySync(cmd, frame, built, actionId) ??
@@ -2221,6 +2313,28 @@ export class CompanionExecutor implements LiveExecutor {
       const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
       const cmdsToSend = approvedGrant ? [approvedGrant.command] : built.cmds;
+      // A tab chosen locally is valid only for this live AX table. Never
+      // substitute another hit, coordinate fallback, or replay after a nack.
+      const tab = cmd.exactTab;
+      if (
+        tab &&
+        (mode !== "drive" ||
+          this.#getMode() !== "drive" ||
+          !permitsTab(safetyVerdict) ||
+          tab !== this.#tabBinding ||
+          this.#latestMeta?.seq !== tab.seq ||
+          this.#latestMeta.frame_gen !== frame?.frameGen ||
+          this.#latestMeta.capture_pid !== tab.pid ||
+          this.#latestAx?.frame_seq !== tab.seq ||
+          this.#latestAx.table_id !== tab.tableId ||
+          this.#isSecureInputActive(frame) ||
+          cmdsToSend.length !== 1 ||
+          cmdsToSend[0]?.element?.table_id !== tab.tableId ||
+          cmdsToSend[0].element.index !== tab.index)
+      ) {
+        return this.#finishResult(cmd, startedAt, false, "stale_tab_target");
+      }
+      if (tab) this.#tabBinding = undefined;
       const summary = cmdsToSend.map((c) => c.line).join("; ") || cmd.raw;
       const frameSeq =
         approvedGrant?.frameSeq ??
@@ -2300,6 +2414,7 @@ export class CompanionExecutor implements LiveExecutor {
       const code = receipt.code ?? receipt.error;
 
       if (
+        !tab &&
         !receipt.ok &&
         needsLease &&
         !retriedLease &&
@@ -2315,6 +2430,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (
+        !tab &&
         !receipt.ok &&
         !retriedAxFallback &&
         !approvedGrant &&
@@ -2333,6 +2449,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (
+        !tab &&
         !receipt.ok &&
         !retriedContext &&
         !signal.aborted &&
@@ -3106,7 +3223,7 @@ export class CompanionExecutor implements LiveExecutor {
         const axMatch =
           options?.skipAxSnap || cmd.verb === "right_click" || button !== "left"
             ? undefined
-            : this.#resolveAxHit(pt.gx, pt.gy);
+            : this.#resolveAxHit(pt.gx, pt.gy, cmd.exactTab);
         if (axMatch) {
           const [bx, by, bw, bh] = axMatch.element.bounds;
           const cx = round2(bx + bw / 2);
@@ -3661,6 +3778,7 @@ export class CompanionExecutor implements LiveExecutor {
   #resolveAxHit(
     gx: number,
     gy: number,
+    tab?: LiveCommand["exactTab"],
   ):
     | { readonly tableId: string; readonly element: AxElementEntry }
     | undefined {
@@ -3684,8 +3802,16 @@ export class CompanionExecutor implements LiveExecutor {
     if (meta && ax.frame_seq !== meta.seq) {
       return undefined;
     }
-    const element = hitTestAxSnapshot(ax, gx, gy, meta);
-    if (!element) return undefined;
+    // A bound tab is already inside the active display and owning window.
+    // Repeat the hit test on all sanitized controls without ranking the page.
+    const element = tab
+      ? hitTestAxControlsDirect(ax, gx, gy)
+      : hitTestAxSnapshot(ax, gx, gy, meta);
+    if (
+      !element ||
+      (tab && (element.n !== tab.index || element.role !== "AXTab"))
+    )
+      return undefined;
     return { tableId: ax.table_id, element };
   }
 
@@ -4401,7 +4527,9 @@ export class CompanionExecutor implements LiveExecutor {
 
     const pt = parsed.targetPoint;
     const hitClickable =
-      pt !== undefined ? this.#resolveAxHit(pt[0], pt[1])?.element : undefined;
+      pt !== undefined
+        ? this.#resolveAxHit(pt[0], pt[1], cmd.exactTab)?.element
+        : undefined;
     const hitObserved =
       pt !== undefined ? this.#resolveRawAxElementAt(pt[0], pt[1]) : undefined;
     const focusedEditable =

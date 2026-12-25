@@ -67,6 +67,13 @@ export interface LiveCommand {
   verb: string;
   kind: LiveCommandKind;
   args: Record<string, LiveCommandArgValue>;
+  /** Local tab commands cannot degrade into an unbound coordinate click. */
+  readonly exactTab?: {
+    readonly tableId: string;
+    readonly index: number;
+    readonly seq: number;
+    readonly pid: number;
+  };
   /** The original (normalised) source line. */
   raw: string;
 }
@@ -113,6 +120,15 @@ export interface LiveActionResult {
 }
 
 export interface LiveExecutor {
+  planExactTab?(
+    goal: string,
+    frame: LiveFrame,
+  ):
+    | {
+        command: LiveCommand;
+        verified: (frame: LiveFrame) => boolean;
+      }
+    | undefined;
   execute(
     cmd: LiveCommand,
     frame: LiveFrame | undefined,

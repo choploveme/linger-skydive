@@ -1,0 +1,391 @@
+import * as jpegJs from "jpeg-js";
+import { describe, expect, it } from "vitest";
+import {
+  BINARY_KIND_JPEG,
+  type AxElementEntry,
+  type AxElementsData,
+  type ComputerCommandsData,
+  type HostToCompanionMessage,
+  type MediaFrameMetaData,
+} from "../protocol/types.js";
+import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
+import { LiveSkydiveHost } from "./host.js";
+
+const rect = [0, 0, 1000, 800] as const;
+const bundle = "com.google.Chrome";
+const images = [60, 180].map(
+  (color) =>
+    jpegJs.encode(
+      { width: 100, height: 80, data: Buffer.alloc(100 * 80 * 4, color) },
+      70,
+    ).data,
+);
+
+interface Scene {
+  goal?: string;
+  count?: number;
+  selected?: boolean;
+  target?: Partial<AxElementEntry>;
+  extra?: Partial<AxElementEntry>;
+  ax?: Partial<AxElementsData>;
+  meta?: Partial<MediaFrameMetaData>;
+  noAx?: boolean;
+  post?: "unchanged" | "missing" | "replaced" | "nack";
+  interrupt?:
+    | "stop"
+    | "changed"
+    | "permission"
+    | "amend"
+    | "pause"
+    | "rebind"
+    | "speech";
+  mode?: "drive" | "guide";
+  noPermissions?: boolean;
+  modelClick?: boolean;
+}
+
+// Real host, safety gate, frame store and executor. Only transport peer and
+// inference are fixtures. The model reports no action unless scripted to click.
+async function runScene(scene: Scene = {}) {
+  const { hostTransport, createCompanionClient } =
+    createInMemoryCompanionTransportPair();
+  const sent: ComputerCommandsData[] = [];
+  let fast = 0,
+    slow = 0;
+  let start = 0,
+    wireMs: number | undefined;
+  const host = new LiveSkydiveHost({
+    transport: hostTransport,
+    dbPath: ":memory:",
+    storagePath: ":memory:",
+    targetOs: "macos",
+    settings: { mode: scene.mode ?? "drive", coordinateSpace: "norm1000" },
+    enableHostDirectOpen: false,
+    enableLocalScreenCaptureFallback: false,
+    params: { postActionSettleMs: 1, postActionFreshTimeoutMs: 20 },
+    liveModel: {
+      async *streamFast() {
+        fast++;
+        yield scene.modelClick && fast === 1
+          ? "click 500 80\n"
+          : 'done "fixture"\n';
+      },
+      async completeSlow() {
+        slow++;
+        return {
+          elapsedMs: 1,
+          content:
+            '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+        };
+      },
+      async prefill() {},
+      async detectMaxModelLen() {
+        return undefined;
+      },
+    },
+  });
+  await host.start();
+  try {
+    const client = createCompanionClient();
+    const count = scene.count ?? 2;
+    const permissions = (granted: boolean) =>
+      client.sendEnvelope("permissions.status", {
+        microphone: "granted",
+        screen_recording: "granted",
+        accessibility: granted ? "granted" : "denied",
+        relaunch_required: false,
+      });
+    let selected = scene.selected ?? false;
+    const push = (seq: number, replaced = false) => {
+      const win = replaced ? 17 : 9;
+      const target: AxElementEntry = {
+        n: count,
+        role: "AXTab",
+        actions: ["AXPress"],
+        name: "Videos",
+        enabled: true,
+        ax_identifier: "videos",
+        value: selected ? "1" : "0",
+        bounds: [400, 24, 200, 80],
+        window_id: win,
+        ...scene.target,
+      };
+      const elements: AxElementEntry[] = [
+        {
+          n: 1,
+          role: "AXWindow",
+          name: "Browser",
+          actions: [],
+          bounds: rect,
+          window_id: win,
+        },
+        ...Array.from(
+          { length: count - 2 },
+          (_, i): AxElementEntry => ({
+            n: i + 2,
+            role: "AXButton",
+            name: "Item " + i,
+            enabled: true,
+            window_id: win,
+            bounds: [(i % 20) * 50, 140 + Math.floor(i / 20) * 40, 40, 30],
+            actions: ["AXPress"],
+          }),
+        ),
+        target,
+      ];
+      if (scene.extra)
+        elements.push({
+          ...target,
+          n: count + 1,
+          bounds: [0, 24, 100, 60],
+          ...scene.extra,
+        });
+      client.sendEnvelope("media.frame.meta", {
+        seq,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1000,
+        height: 800,
+        scale: 1,
+        active_display_rect: rect,
+        displays: [{ display_id: 1, rect, scale: 1, is_active: true }],
+        frontmost_bundle_id: bundle,
+        frontmost_app: "Google Chrome",
+        capture_bundle_id: bundle,
+        capture_pid: 7,
+        cursor: { x: 30, y: 30 },
+        ...scene.meta,
+      });
+      client.sendBinary(BINARY_KIND_JPEG, Date.now(), seq, images[seq - 1]!);
+      if (!scene.noAx && !(seq === 2 && scene.post === "missing")) {
+        client.sendEnvelope("ax.elements", {
+          table_id: "t" + seq,
+          frame_seq: seq,
+          target_bundle_id: bundle,
+          target_pid: 7,
+          truncated: false,
+          elements,
+          ...scene.ax,
+        });
+      }
+    };
+    client.on("message", (m: HostToCompanionMessage) => {
+      if (m.type !== "computer.commands") return;
+      wireMs ??= performance.now() - start;
+      sent.push(m.data);
+      queueMicrotask(() => {
+        if (scene.post === "nack") {
+          client.sendEnvelope("computer.command.results", {
+            cmd_id: m.data.cmd_id,
+            ok: false,
+            error: "unknown_element_ref",
+            code: "unknown_element_ref",
+          });
+          return;
+        }
+        if (
+          m.data.cmds[0]?.element?.index === count &&
+          scene.post !== "unchanged"
+        )
+          selected = true;
+        push(2, scene.post === "replaced");
+        client.sendEnvelope("computer.command.results", {
+          cmd_id: m.data.cmd_id,
+          ok: true,
+          code: "ok",
+          status: "succeeded",
+          post_state: { settled_frame_seq: 2 },
+        });
+      });
+    });
+    client.connect();
+    client.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 7070,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    if (!scene.noPermissions) permissions(true);
+    push(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    let interrupted = false;
+    host.loop.on((ev) => {
+      if (ev.type !== "command.dispatched" || interrupted) return;
+      interrupted = true;
+      if (scene.interrupt === "amend")
+        host.loop.amendActiveTask("改成另外一个");
+      if (scene.interrupt === "pause") host.loop.softPause(true);
+      if (scene.interrupt === "rebind") push(1, true);
+      if (scene.interrupt === "speech")
+        client.sendEnvelope("voice.speech_onset", {
+          seq: 7,
+          monotonic_ms: 1000,
+        });
+      if (scene.interrupt === "stop") void host.loop.stop("user_stop");
+      if (scene.interrupt === "changed") push(2, true);
+      if (scene.interrupt === "permission") permissions(false);
+    });
+    start = performance.now();
+    const turn = await host.loop.submitTask(
+      scene.goal ?? "点击 Videos。",
+      "voice",
+    );
+    return {
+      fast,
+      slow,
+      turn,
+      sent,
+      wireMs,
+      elapsed: performance.now() - start,
+      selected,
+    };
+  } finally {
+    await host.stop("shutdown");
+  }
+}
+
+describe("exact AX tab activation", () => {
+  it.each([2, 301])(
+    "uses the sole same-frame AXTab at index %i, then verifies the new selected state",
+    async (count) => {
+      const result = await runScene({ count });
+      expect(result).toMatchObject({
+        fast: 0,
+        slow: 0,
+        turn: { status: "completed" },
+        selected: true,
+      });
+      expect(result.sent).toHaveLength(1);
+      expect(result.sent[0]).toMatchObject({
+        frame_seq: 1,
+        frame_gen: 1,
+        mode: "drive",
+        lease_epoch: expect.any(Number),
+      });
+      expect(result.sent[0]!.cmds).toMatchObject([
+        { element: { table_id: "t1", index: count } },
+      ]);
+    },
+  );
+  it("selects an unrelated literal label without keyword assumptions", async () => {
+    expect(
+      await runScene({
+        goal: "切换到 报表",
+        target: { name: "报表", ax_identifier: "reports" },
+      }),
+    ).toMatchObject({
+      fast: 0,
+      slow: 0,
+      selected: true,
+      turn: { status: "completed" },
+    });
+  });
+  it("does not press an already selected tab", async () => {
+    expect(await runScene({ selected: true })).toMatchObject({
+      fast: 0,
+      slow: 0,
+      turn: { status: "completed" },
+      sent: [],
+    });
+  });
+  const fallback: Record<string, Scene> = {
+    "no AX": { noAx: true },
+    "unknown tab enabled": { target: { enabled: undefined } },
+    "missing selected bit": { target: { value: undefined } },
+    "unsafe active input": { meta: { secure_input: true } },
+    "protected surface": {
+      meta: {
+        frontmost_bundle_id: "com.apple.systempreferences",
+        capture_bundle_id: "com.apple.systempreferences",
+      },
+      ax: { target_bundle_id: "com.apple.systempreferences" },
+    },
+    truncated: { ax: { truncated: true } },
+    "wrong frame": { ax: { frame_seq: 2 } },
+    "insufficient permission evidence": { noPermissions: true },
+    "guide mode": { mode: "guide" },
+    "secure sibling": {
+      extra: { name: "Secret", role: "AXSecureTextField", actions: [] },
+    },
+    "blocked interaction": { meta: { resume_ready: false } },
+    "other foreground app": {
+      meta: { frontmost_bundle_id: "com.apple.finder" },
+    },
+    "alias overlap": { extra: { name: "videos", role: "AXButton" } },
+    "no window id": { target: { window_id: 0 } },
+    "duplicate slot": { extra: { name: "Related", n: 2 } },
+    "dialog default": { target: { is_default: true } },
+    "no viewport": { meta: { displays: [] } },
+    "wrong owner": { ax: { target_pid: 12 } },
+    "wrong window": { target: { window_id: 19 } },
+    "inactive display": { meta: { display_id: 3 } },
+    "outside viewport": { target: { bounds: [1400, 24, 200, 80] } },
+    disabled: { target: { enabled: false } },
+    "unknown selection": { target: { value: "unknown" } },
+    "no action": { target: { actions: [] } },
+    dialog: { target: { in_dialog: true } },
+    "ordinary button": { target: { role: "AXButton" } },
+    missing: { target: { name: "Other" } },
+    duplicate: { count: 301, extra: { name: "VIDEOS" } },
+    covered: {
+      extra: { role: "AXButton", name: "Cover", bounds: [490, 50, 20, 22] },
+    },
+    dangerous: { goal: "点击删除", target: { name: "删除" } },
+    "unsafe visual label": {
+      meta: { visual_labels: [{ text: "Delete", bounds: [400, 24, 200, 80] }] },
+    },
+    "privileged app": {
+      meta: {
+        frontmost_bundle_id: "com.apple.Terminal",
+        capture_bundle_id: "com.apple.Terminal",
+      },
+      ax: { target_bundle_id: "com.apple.Terminal" },
+    },
+    "combined literal": {
+      goal: "select News and Videos",
+      target: { name: "News and Videos" },
+    },
+    compound: { goal: "点击 Videos 然后点开第一项" },
+  };
+  it.each(Object.entries(fallback))("leaves %s to main", async (_, scene) => {
+    const r = await runScene(scene);
+    if (!scene.meta?.secure_input) expect(r.fast).toBeGreaterThan(0);
+    expect(r.sent).toHaveLength(0);
+  });
+  it.each(["unchanged", "missing", "replaced", "nack"] as const)(
+    "does not credit/replay %s",
+    async (post) => {
+      const r = await runScene({ post });
+      expect(r.fast).toBe(0);
+      expect(r.sent).toHaveLength(1);
+      expect(r.turn.status).not.toBe("completed");
+    },
+  );
+  it("invalidates an old click when a live goal amendment arrives", async () => {
+    const r = await runScene({ interrupt: "amend" });
+    expect(r.sent).toHaveLength(0);
+    expect(r.fast + r.slow).toBeGreaterThan(0);
+  });
+  it.each(["stop", "changed", "permission"] as const)(
+    "rechecks %s before crediting already-selected",
+    async (interrupt) => {
+      const r = await runScene({ selected: true, interrupt });
+      expect(r.sent).toHaveLength(0);
+      expect(r.turn.status).not.toBe("completed");
+    },
+  );
+  it.each([
+    "stop",
+    "changed",
+    "permission",
+    "rebind",
+    "pause",
+    "speech",
+  ] as const)("checks %s before dispatch", async (interrupt) => {
+    const r = await runScene({ interrupt });
+    expect(r.sent).toHaveLength(0);
+    expect(r.turn.status).not.toBe("completed");
+  });
+});

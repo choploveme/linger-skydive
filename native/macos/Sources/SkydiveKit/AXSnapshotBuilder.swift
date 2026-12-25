@@ -947,8 +947,11 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 let en = cachedProps[kAXEnabledAttribute as String] as CFTypeRef?
                 let ch = cachedProps[kAXChildrenAttribute as String] as CFTypeRef?
                 props = [pos, sz, title, desc, placeholder, ident, en, ch]
-                // Fetch AXValue per-node strictly AFTER secure-field stripping (P0.5).
-                if !inheritedSensitiveRow && Self.valueRoles.contains(role) {
+                if !inheritedSensitiveRow && role == "AXTab" {
+                    // AXSelected is a Boolean, not AXSelectedText. Missing is unknown.
+                    rawUncensoredValue = (cachedProps[kAXSelectedAttribute as String] as? Bool).map { $0 ? "1" : "0" }
+                } else if !inheritedSensitiveRow && Self.valueRoles.contains(role) {
+                    // Fetch AXValue per-node strictly AFTER secure-field stripping (P0.5).
                     var valRef: CFTypeRef?
                     let ok = AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success
                     rawUncensoredValue = ok ? Self.truncatedValue(valRef, maxLength: 160) : nil
@@ -974,8 +977,13 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                             kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXIdentifierAttribute,
                             kAXEnabledAttribute, kAXChildrenAttribute]
                 if !inheritedSensitiveRow && Self.valueRoles.contains(role) { keys.append(kAXValueAttribute) }
+                if !inheritedSensitiveRow && role == "AXTab" { keys.append(kAXSelectedAttribute) }
                 props = attributes(of: el, keys)
-                rawUncensoredValue = props.count > 8 ? Self.truncatedValue(props[8], maxLength: 160) : nil
+                if role == "AXTab", props.count > 8 {
+                    rawUncensoredValue = (props[8] as? Bool).map { $0 ? "1" : "0" }
+                } else {
+                    rawUncensoredValue = props.count > 8 ? Self.truncatedValue(props[8], maxLength: 160) : nil
+                }
                 if role == "AXWindow" || role == "AXSheet" || role == "AXDialog" {
                     defaultBtn = copyElementAttribute(el, kAXDefaultButtonAttribute as CFString) ?? inheritedDefault
                     cancelBtn = copyElementAttribute(el, kAXCancelButtonAttribute as CFString) ?? inheritedCancel
@@ -1047,7 +1055,10 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 return false
             }()
             if !rowContainsSecure { selectionAllowed.insert(el) }
-            rawValue = AXSecurityFilter.sanitizeValue(rawUncensoredValue, inSensitiveRow: rowContainsSecure)
+            // The general AX fallback treats unknown enabled as true. Do not
+            // expose a usable tab selection proof without an explicit AXEnabled.
+            let tabUnavailable = role == "AXTab" && (props[6] as? Bool) != true
+            rawValue = tabUnavailable ? nil : AXSecurityFilter.sanitizeValue(rawUncensoredValue, inSensitiveRow: rowContainsSecure)
 
             let bounds = Self.bounds(position: props[0], size: props[1])
             let hasValidBounds = bounds.count == 4 && bounds[2] > 0 && bounds[3] > 0

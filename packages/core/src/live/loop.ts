@@ -1987,12 +1987,27 @@ export class LiveLoop {
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
       const executionFrame = currentFrame;
+      // A synchronous first-step proposal only. A miss has no extra frame
+      // wait and goes straight to the regular Fast / Slow path.
+      const tab =
+        step === 1 &&
+        !this.#softPaused &&
+        !drainedNotes.length &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#goalAmendments.length &&
+        this.#params.reflectMode === "smart" &&
+        executionFrame &&
+        stepTs - executionFrame.ts < this.#params.finalVoiceFrameReuseMs &&
+        this.#frames.latest()?.seq === executionFrame.seq
+          ? this.#executor.planExactTab?.(goal, executionFrame)
+          : undefined;
       const stepRes = await this.#runFastStep({
         handle,
         step,
         taskStartedAt,
         userText,
         attachFrames: pendingFrames,
+        localCommand: tab?.command,
         appendOptions,
         executionFrame,
         ephemeral: false,
@@ -2163,7 +2178,7 @@ export class LiveLoop {
       }
 
       const stepHadPreempted =
-        this.#model.lastStepPreempted === true ||
+        (!tab && this.#model.lastStepPreempted === true) ||
         stepRes.results.some((r) => r.preempted === true);
       const onlyWaits =
         !stepHadPreempted &&
@@ -2333,6 +2348,39 @@ export class LiveLoop {
         }
       } else if (!hasGuiAction) {
         consecutiveWaitSteps = 0;
+      }
+
+      if (
+        tab &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#goalAmendments.length &&
+        !signal.aborted
+      ) {
+        const observed =
+          tab.command.verb === "done" ? this.#frames.latest() : postFrame;
+        const confirmed =
+          !stepHadPreempted &&
+          !this.#softPaused &&
+          !prevStale &&
+          !stepHadError &&
+          (tab.command.verb === "done"
+            ? stepRes.sawDone
+            : succeededGuiResults.length === 1) &&
+          observed &&
+          observed.seq === this.#frames.latest()?.seq &&
+          tab.verified(observed);
+        this.#logger?.info("skydive.live.exact_tab", {
+          taskId: handle.taskId,
+          confirmed: !!confirmed,
+        });
+        if (confirmed) return { steps: step, status: "completed" };
+        // The click may already have landed. Never replay it against the
+        // original screenshot or credit a bare successful transport receipt.
+        return {
+          steps: step,
+          status: "failed",
+          reason: guiResults[0]?.error ?? "tab_selection_unconfirmed",
+        };
       }
 
       // Combine chronological live frames + post-action frame.
@@ -2715,6 +2763,7 @@ export class LiveLoop {
   }
 
   async #runFastStep(input: {
+    readonly localCommand?: LiveCommand;
     readonly handle: ActiveRunHandle;
     readonly step: number;
     readonly taskStartedAt: number;
@@ -2973,6 +3022,19 @@ export class LiveLoop {
           step,
         });
 
+        // Dispatch observers can synchronously stop or amend a task.
+        if (
+          cmd.exactTab &&
+          (signal.aborted ||
+            this.#softPaused ||
+            this.#hasPendingLiveSpeech ||
+            this.#goalAmendments.length ||
+            !input.executionFrame ||
+            this.#clock() - input.executionFrame.ts >=
+              this.#params.finalVoiceFrameReuseMs)
+        )
+          break;
+
         const res = await this.#executor.execute(
           cmd,
           input.executionFrame,
@@ -3038,36 +3100,40 @@ export class LiveLoop {
     let streamError: unknown;
     let abortedMidStream = false;
 
-    this.#metrics?.increment("dualGearTurns");
-
-    try {
-      const iterable = this.#model.streamFast(requestMessages, signal);
-      const iterator = iterable[Symbol.asyncIterator]();
+    if (input.localCommand) {
+      rawChunks.push(input.localCommand.raw);
+      enqueue([input.localCommand]);
+    } else {
       try {
-        while (true) {
-          const next = await nextChunkOrAbort(iterator, signal);
-          if (next === "aborted") {
-            abortedMidStream = true;
+        this.#metrics?.increment("dualGearTurns");
+        const iterable = this.#model.streamFast(requestMessages, signal);
+        const iterator = iterable[Symbol.asyncIterator]();
+        try {
+          while (true) {
+            const next = await nextChunkOrAbort(iterator, signal);
+            if (next === "aborted") {
+              abortedMidStream = true;
+              void iterator.return?.().catch(() => {});
+              break;
+            }
+            if (next.done) break;
+            const delta = next.value;
+            if (delta) {
+              rawChunks.push(delta);
+              enqueue(parser.feed(delta));
+            }
+          }
+        } finally {
+          if (signal.aborted) {
             void iterator.return?.().catch(() => {});
-            break;
-          }
-          if (next.done) break;
-          const delta = next.value;
-          if (delta) {
-            rawChunks.push(delta);
-            enqueue(parser.feed(delta));
           }
         }
-      } finally {
+      } catch (err) {
         if (signal.aborted) {
-          void iterator.return?.().catch(() => {});
+          abortedMidStream = true;
+        } else {
+          streamError = err;
         }
-      }
-    } catch (err) {
-      if (signal.aborted) {
-        abortedMidStream = true;
-      } else {
-        streamError = err;
       }
     }
 
@@ -3090,12 +3156,12 @@ export class LiveLoop {
       signal.removeEventListener("abort", onSignalAbort);
     }
 
-    const ttftMs = this.#model.lastTtftMs;
+    const ttftMs = input.localCommand ? undefined : this.#model.lastTtftMs;
     if (ttftMs !== undefined) {
       this.#metrics?.recordTtft?.(ttftMs);
     }
-    const usage = this.#model.lastUsage;
-    this.#ledger.recordUsage(usage);
+    const usage = input.localCommand ? undefined : this.#model.lastUsage;
+    if (!input.localCommand) this.#ledger.recordUsage(usage);
     if (usage) {
       this.#metrics?.recordUsage?.(usage);
     }

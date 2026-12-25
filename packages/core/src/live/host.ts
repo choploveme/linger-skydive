@@ -3158,11 +3158,7 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
-  async *#guardedStreamFast(
-    baseModel: LiveModel,
-    messages: ChatMessage[],
-    signal: AbortSignal,
-  ): AsyncIterable<string> {
+  #beginFastStep(): void {
     this.#fastStepSpeechEpoch = this.#liveSpeechEpoch;
     this.#fastStepActionCount = 0;
     this.#fastStepMoveCount = 0;
@@ -3182,7 +3178,14 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#fastStepCoalesceWindowId = undefined;
     this.#fastStepPrevClickAx = undefined;
     this.#fastStepPrevClickMetaSeq = -1;
+  }
 
+  async *#guardedStreamFast(
+    baseModel: LiveModel,
+    messages: ChatMessage[],
+    signal: AbortSignal,
+  ): AsyncIterable<string> {
+    this.#beginFastStep();
     const stepAbort = new AbortController();
     this.#fastStepStreamAbort = stepAbort;
     const onOuterAbort = (): void => {
@@ -3582,8 +3585,41 @@ export class LiveSkydiveHost extends EventEmitter {
     return false;
   }
 
+  #canActOnTab(): boolean {
+    if (
+      this.#speechHeld ||
+      this.#nativeComputerHeld ||
+      this.#pendingSpeechSeq !== undefined ||
+      this.#settings.mode !== "drive"
+    )
+      return false;
+    const { known, status } = this.#resolveEffectivePermissions();
+    return (
+      known &&
+      !status.relaunch_required &&
+      status.screen_recording === "granted" &&
+      status.accessibility === "granted"
+    );
+  }
+
   #wrapExecutorForFastStepGuard(baseExecutor: LiveExecutor): LiveExecutor {
     return {
+      planExactTab: (goal, frame) => {
+        if (this.#customExecutor || !this.#canActOnTab()) return;
+        const plan = this.#executor.planExactTab(goal, frame);
+        if (!plan) return;
+        this.#beginFastStep();
+        const epoch = this.#liveSpeechEpoch;
+        const hold = this.#speechHoldEpoch;
+        return {
+          command: plan.command,
+          verified: (after) =>
+            this.#canActOnTab() &&
+            this.#liveSpeechEpoch === epoch &&
+            this.#speechHoldEpoch === hold &&
+            plan.verified(after),
+        };
+      },
       beginTask: () => {
         baseExecutor.beginTask();
       },
@@ -3700,6 +3736,10 @@ export class LiveSkydiveHost extends EventEmitter {
             }
           }
 
+          // A one-frame tab choice must not survive a speech hold.
+          if (cmd.exactTab && !this.#canActOnTab()) {
+            preemptReason = "tab_context_changed";
+          }
           if (
             preemptReason === undefined &&
             this.#speechHeld &&
