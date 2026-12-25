@@ -3585,7 +3585,7 @@ export class LiveSkydiveHost extends EventEmitter {
     return false;
   }
 
-  #canActOnTab(): boolean {
+  #canActOnControl(): boolean {
     if (
       this.#speechHeld ||
       this.#nativeComputerHeld ||
@@ -3604,17 +3604,18 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #wrapExecutorForFastStepGuard(baseExecutor: LiveExecutor): LiveExecutor {
     return {
-      planExactTab: (goal, frame) => {
-        if (this.#customExecutor || !this.#canActOnTab()) return;
-        const plan = this.#executor.planExactTab(goal, frame);
+      planExactControl: (goal, frame) => {
+        if (this.#customExecutor || !this.#canActOnControl()) return;
+        const plan = this.#executor.planExactControl(goal, frame);
         if (!plan) return;
         this.#beginFastStep();
         const epoch = this.#liveSpeechEpoch;
         const hold = this.#speechHoldEpoch;
         return {
           command: plan.command,
+          waitForPostAx: plan.waitForPostAx,
           verified: (after) =>
-            this.#canActOnTab() &&
+            this.#canActOnControl() &&
             this.#liveSpeechEpoch === epoch &&
             this.#speechHoldEpoch === hold &&
             plan.verified(after),
@@ -3736,9 +3737,9 @@ export class LiveSkydiveHost extends EventEmitter {
             }
           }
 
-          // A one-frame tab choice must not survive a speech hold.
-          if (cmd.exactTab && !this.#canActOnTab()) {
-            preemptReason = "tab_context_changed";
+          // A one-frame control choice must not survive a speech hold.
+          if (cmd.exactControl && !this.#canActOnControl()) {
+            preemptReason = "control_context_changed";
           }
           if (
             preemptReason === undefined &&

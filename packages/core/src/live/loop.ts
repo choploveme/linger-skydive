@@ -1989,7 +1989,7 @@ export class LiveLoop {
       const executionFrame = currentFrame;
       // A synchronous first-step proposal only. A miss has no extra frame
       // wait and goes straight to the regular Fast / Slow path.
-      const tab =
+      const control =
         step === 1 &&
         !this.#softPaused &&
         !drainedNotes.length &&
@@ -1999,7 +1999,7 @@ export class LiveLoop {
         executionFrame &&
         stepTs - executionFrame.ts < this.#params.finalVoiceFrameReuseMs &&
         this.#frames.latest()?.seq === executionFrame.seq
-          ? this.#executor.planExactTab?.(goal, executionFrame)
+          ? this.#executor.planExactControl?.(goal, executionFrame)
           : undefined;
       const stepRes = await this.#runFastStep({
         handle,
@@ -2007,7 +2007,7 @@ export class LiveLoop {
         taskStartedAt,
         userText,
         attachFrames: pendingFrames,
-        localCommand: tab?.command,
+        localCommand: control?.command,
         appendOptions,
         executionFrame,
         ephemeral: false,
@@ -2178,7 +2178,7 @@ export class LiveLoop {
       }
 
       const stepHadPreempted =
-        (!tab && this.#model.lastStepPreempted === true) ||
+        (!control && this.#model.lastStepPreempted === true) ||
         stepRes.results.some((r) => r.preempted === true);
       const onlyWaits =
         !stepHadPreempted &&
@@ -2351,26 +2351,43 @@ export class LiveLoop {
       }
 
       if (
-        tab &&
+        control &&
+        postFrame &&
+        !prevStale &&
+        !stepHadError &&
+        !stepHadPreempted &&
+        succeededGuiResults.length === 1 &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#goalAmendments.length &&
+        !this.#softPaused &&
+        !signal.aborted
+      ) {
+        await control.waitForPostAx(postFrame, signal);
+        const latest = this.#frames.latest();
+        if (latest && latest.seq > postFrame.seq) postFrame = latest;
+      }
+      if (
+        control &&
         !this.#hasPendingLiveSpeech &&
         !this.#goalAmendments.length &&
         !signal.aborted
       ) {
         const observed =
-          tab.command.verb === "done" ? this.#frames.latest() : postFrame;
+          control.command.verb === "done" ? this.#frames.latest() : postFrame;
         const confirmed =
           !stepHadPreempted &&
           !this.#softPaused &&
           !prevStale &&
           !stepHadError &&
-          (tab.command.verb === "done"
+          (control.command.verb === "done"
             ? stepRes.sawDone
             : succeededGuiResults.length === 1) &&
           observed &&
           observed.seq === this.#frames.latest()?.seq &&
-          tab.verified(observed);
-        this.#logger?.info("skydive.live.exact_tab", {
+          control.verified(observed);
+        this.#logger?.info("skydive.live.exact_control", {
           taskId: handle.taskId,
+          role: control.command.exactControl?.role ?? "AXTab",
           confirmed: !!confirmed,
         });
         if (confirmed) return { steps: step, status: "completed" };
@@ -2379,7 +2396,7 @@ export class LiveLoop {
         return {
           steps: step,
           status: "failed",
-          reason: guiResults[0]?.error ?? "tab_selection_unconfirmed",
+          reason: guiResults[0]?.error ?? "control_effect_unconfirmed",
         };
       }
 
@@ -3024,7 +3041,7 @@ export class LiveLoop {
 
         // Dispatch observers can synchronously stop or amend a task.
         if (
-          cmd.exactTab &&
+          cmd.exactControl &&
           (signal.aborted ||
             this.#softPaused ||
             this.#hasPendingLiveSpeech ||

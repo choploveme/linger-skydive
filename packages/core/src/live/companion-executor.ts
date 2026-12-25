@@ -52,7 +52,14 @@ import {
   type SafetyVerdict,
 } from "../safety/safety-gate.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
-import { exactTab, exactTabLabel, permitsTab } from "./exact-tab.js";
+import {
+  exactControl,
+  exactControlLabel,
+  permitsControl,
+  selectedTab,
+  controlEvidence,
+  isControlText,
+} from "./exact-control.js";
 import { parseLiveCommand } from "./grammar.js";
 import type { LiveMetrics } from "./metrics.js";
 import { LIVE_PARAMS } from "./params.js";
@@ -583,10 +590,12 @@ function hitTestAxControlsDirect(
   ax: AxElementsData,
   gx: number,
   gy: number,
+  owner?: AxElementEntry,
 ): AxElementEntry | undefined {
   let best: { readonly el: AxElementEntry; readonly area: number } | undefined;
   for (const el of ax.elements) {
-    if (!isClickableAxControl(el)) continue;
+    if (!isClickableAxControl(el) || (owner && isControlText(el, owner)))
+      continue;
     const [bx, by, bw, bh] = el.bounds;
     if (gx >= bx && gx <= bx + bw && gy >= by && gy <= by + bh) {
       const area = bw * bh;
@@ -880,7 +889,7 @@ export class CompanionExecutor implements LiveExecutor {
   #latestAx: AxElementsData | undefined;
   // One-use local binding. Any new observation invalidates the old reference,
   // even if its producer reused frame sequence, table id and element index.
-  #tabBinding: LiveCommand["exactTab"];
+  #controlBinding: LiveCommand["exactControl"];
   #everReceivedAx = false;
   readonly #axByCompanionSeq = new Map<number, AxElementsData>();
   #secureInputFlag = false;
@@ -1042,7 +1051,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onFrameMeta(meta: MediaFrameMetaData): void {
-    this.#tabBinding = undefined;
+    this.#controlBinding = undefined;
     this.#secureInputFlag = Boolean(meta.secure_input);
     if (this.#pendingConfirm) {
       const pending = this.#pendingConfirm;
@@ -1095,7 +1104,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onAxElements(ax: AxElementsData): void {
-    this.#tabBinding = undefined;
+    this.#controlBinding = undefined;
     if (isProtectedBundleId(ax.target_bundle_id)) return;
     const sanitized = sanitizeAxElements(ax);
     this.#everReceivedAx = true;
@@ -1122,7 +1131,7 @@ export class CompanionExecutor implements LiveExecutor {
     }
   }
 
-  planExactTab(goal: string, frame: LiveFrame) {
+  planExactControl(goal: string, frame: LiveFrame) {
     if (
       this.#targetOs !== "macos" ||
       this.#getMode() !== "drive" ||
@@ -1132,14 +1141,14 @@ export class CompanionExecutor implements LiveExecutor {
       !this.#transport.isClientConnected
     )
       return;
-    const name = exactTabLabel(goal);
+    const name = exactControlLabel(goal, this.#latestMeta?.frontmost_app);
     if (!name) return;
     const meta = this.#latestMeta,
       ax = this.captureCoalescedClickBaseline(frame)?.ax;
     if (!meta || !ax) return;
-    const tab = exactTab(name, frame, meta, ax);
-    if (!tab) return;
-    const [left, top, w, h] = tab.bounds;
+    const control = exactControl(name, frame, meta, ax);
+    if (!control) return;
+    const [left, top, w, h] = control.bounds;
     const [x, y] = this.#unprojectGlobalPoint(left + w / 2, top + h / 2, frame);
     const norm = this.#getCoordinateSpace() === "norm1000";
     const click = parseLiveCommand(
@@ -1151,54 +1160,99 @@ export class CompanionExecutor implements LiveExecutor {
     if (!click) return;
     const binding = {
       tableId: ax.table_id,
-      index: tab.n,
+      index: control.n,
+      role: control.role,
       seq: meta.seq,
       pid: ax.target_pid,
     };
-    const boundClick = { ...click, exactTab: binding };
+    const boundClick = { ...click, exactControl: binding };
     const built = this.#buildGuiCommands(boundClick, frame);
     const target = built?.cmds[0]?.element;
     if (
       !target ||
       target.table_id !== ax.table_id ||
-      target.index !== tab.n ||
-      !permitsTab(this.assessCommandSafetySync(boundClick, frame, built))
+      target.index !== control.n ||
+      !permitsControl(this.assessCommandSafetySync(boundClick, frame, built))
     )
       return;
-    const alreadySelected = tab.value === "1" || tab.value === "true";
+    const alreadySelected = selectedTab(control);
     const command: LiveCommand = alreadySelected
       ? parseLiveCommand("done")!
       : boundClick;
-    if (!alreadySelected) this.#tabBinding = binding;
+    if (!alreadySelected) this.#controlBinding = binding;
+    // Only a still-bound, safe observation can be pending. A different
+    // window, task epoch or permission state must never be retried.
+    const evidence = (after: LiveFrame) => {
+      const next = this.#latestMeta;
+      if (
+        this.#getMode() !== "drive" ||
+        !this.#transport.isClientConnected ||
+        !next ||
+        this.#isSecureInputActive(after) ||
+        next.frame_gen !== meta.frame_gen ||
+        next.display_id !== meta.display_id ||
+        !next.active_display_rect.every(
+          (v, i) => v === meta.active_display_rect[i],
+        ) ||
+        next.exclusion_epoch !== meta.exclusion_epoch ||
+        next.interruption_revision !== meta.interruption_revision ||
+        next.capture_pid !== ax.target_pid ||
+        next.frontmost_bundle_id !== ax.target_bundle_id ||
+        (!alreadySelected && next.seq <= ax.frame_seq)
+      )
+        return "invalid";
+      if (
+        next.seq > after.companionSeq ||
+        (this.#latestAx?.frame_seq ?? -1) < next.seq
+      )
+        return "waiting";
+      const fresh = this.captureCoalescedClickBaseline(after)?.ax;
+      if (
+        !fresh ||
+        fresh.target_pid !== ax.target_pid ||
+        fresh.target_bundle_id !== ax.target_bundle_id
+      )
+        return "invalid";
+      return controlEvidence(control, frame, ax, after, next, fresh);
+    };
     return {
       command,
-      verified: (after: LiveFrame) => {
-        const next = this.#latestMeta,
-          fresh = this.captureCoalescedClickBaseline(after)?.ax;
-        if (
-          this.#getMode() !== "drive" ||
-          !this.#transport.isClientConnected ||
-          !next ||
-          !fresh ||
-          next.frame_gen !== meta.frame_gen ||
-          next.display_id !== meta.display_id ||
-          next.exclusion_epoch !== meta.exclusion_epoch ||
-          next.interruption_revision !== meta.interruption_revision ||
-          fresh.target_pid !== ax.target_pid ||
-          fresh.target_bundle_id !== ax.target_bundle_id ||
-          (!alreadySelected && fresh.frame_seq <= ax.frame_seq)
-        )
-          return false;
-        const selected = exactTab(name, after, next, fresh);
-        return (
-          !!selected &&
-          selected.window_id === tab.window_id &&
-          selected.ax_identifier === tab.ax_identifier &&
-          selected.bounds.every((v, i) => v === tab.bounds[i]) &&
-          (selected.value === "1" || selected.value === "true")
-        );
+      waitForPostAx: async (after: LiveFrame, signal: AbortSignal) => {
+        const state = evidence(after);
+        // A JPEG may precede its AX snapshot. A link can also briefly
+        // expose the old document. Observe once more, never click twice.
+        if (state === "waiting" || state === "pending") {
+          const minSeq = after.companionSeq + (state === "pending" ? 1 : 0);
+          await this.#waitForPostAx(minSeq, signal);
+        }
       },
+      verified: (after: LiveFrame) => evidence(after) === "confirmed",
     };
+  }
+
+  async #waitForPostAx(minSeq: number, signal: AbortSignal): Promise<void> {
+    const pending = () =>
+      !signal.aborted &&
+      (this.#latestAx?.frame_seq ?? -1) <
+        Math.max(minSeq, this.#latestMeta?.seq ?? -1) &&
+      this.#transport.isClientConnected;
+    if (!pending()) return;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.#axUpdateWaiters.delete(check);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const check = () => {
+        if (pending()) this.#axUpdateWaiters.add(check);
+        else done();
+      };
+      const timer = setTimeout(done, 350);
+      timer.unref?.();
+      this.#axUpdateWaiters.add(check);
+      signal.addEventListener("abort", done, { once: true });
+    });
   }
 
   /**
@@ -1604,7 +1658,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onDisconnected(): void {
-    this.#tabBinding = undefined;
+    this.#controlBinding = undefined;
     this.#stopLeaseHeartbeatTimer();
     this.#cancelPendingConfirm("companion_disconnected");
     this.#flushAllReceipts("companion_disconnected");
@@ -1623,7 +1677,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   beginTask(): void {
-    this.#tabBinding = undefined;
+    this.#controlBinding = undefined;
     this.#safetyGate.beginTurn();
     if (this.#taskActive && this.#taskLease) {
       this.#releaseTaskLease("completed");
@@ -1636,7 +1690,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   async endTask(): Promise<void> {
-    this.#tabBinding = undefined;
+    this.#controlBinding = undefined;
     try {
       this.#cancelPendingConfirm("task_ended");
       const sessionId = this.#getSessionId();
@@ -2097,8 +2151,8 @@ export class CompanionExecutor implements LiveExecutor {
     }
     let built = initialBuilt;
 
-    if (cmd.exactTab && cmd.exactTab !== this.#tabBinding) {
-      return this.#finishResult(cmd, startedAt, false, "stale_tab_target");
+    if (cmd.exactControl && cmd.exactControl !== this.#controlBinding) {
+      return this.#finishResult(cmd, startedAt, false, "stale_control_target");
     }
     const actionId = this.#randomId();
     const safetyVerdict =
@@ -2313,28 +2367,33 @@ export class CompanionExecutor implements LiveExecutor {
       const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
       const cmdsToSend = approvedGrant ? [approvedGrant.command] : built.cmds;
-      // A tab chosen locally is valid only for this live AX table. Never
+      // A control chosen locally is valid only for this live AX table. Never
       // substitute another hit, coordinate fallback, or replay after a nack.
-      const tab = cmd.exactTab;
+      const binding = cmd.exactControl;
       if (
-        tab &&
+        binding &&
         (mode !== "drive" ||
           this.#getMode() !== "drive" ||
-          !permitsTab(safetyVerdict) ||
-          tab !== this.#tabBinding ||
-          this.#latestMeta?.seq !== tab.seq ||
+          !permitsControl(safetyVerdict) ||
+          binding !== this.#controlBinding ||
+          this.#latestMeta?.seq !== binding.seq ||
           this.#latestMeta.frame_gen !== frame?.frameGen ||
-          this.#latestMeta.capture_pid !== tab.pid ||
-          this.#latestAx?.frame_seq !== tab.seq ||
-          this.#latestAx.table_id !== tab.tableId ||
+          this.#latestMeta.capture_pid !== binding.pid ||
+          this.#latestAx?.frame_seq !== binding.seq ||
+          this.#latestAx.table_id !== binding.tableId ||
           this.#isSecureInputActive(frame) ||
           cmdsToSend.length !== 1 ||
-          cmdsToSend[0]?.element?.table_id !== tab.tableId ||
-          cmdsToSend[0].element.index !== tab.index)
+          cmdsToSend[0]?.element?.table_id !== binding.tableId ||
+          cmdsToSend[0].element.index !== binding.index)
       ) {
-        return this.#finishResult(cmd, startedAt, false, "stale_tab_target");
+        return this.#finishResult(
+          cmd,
+          startedAt,
+          false,
+          "stale_control_target",
+        );
       }
-      if (tab) this.#tabBinding = undefined;
+      if (binding) this.#controlBinding = undefined;
       const summary = cmdsToSend.map((c) => c.line).join("; ") || cmd.raw;
       const frameSeq =
         approvedGrant?.frameSeq ??
@@ -2414,7 +2473,7 @@ export class CompanionExecutor implements LiveExecutor {
       const code = receipt.code ?? receipt.error;
 
       if (
-        !tab &&
+        !binding &&
         !receipt.ok &&
         needsLease &&
         !retriedLease &&
@@ -2430,7 +2489,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (
-        !tab &&
+        !binding &&
         !receipt.ok &&
         !retriedAxFallback &&
         !approvedGrant &&
@@ -2449,7 +2508,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (
-        !tab &&
+        !binding &&
         !receipt.ok &&
         !retriedContext &&
         !signal.aborted &&
@@ -3223,7 +3282,7 @@ export class CompanionExecutor implements LiveExecutor {
         const axMatch =
           options?.skipAxSnap || cmd.verb === "right_click" || button !== "left"
             ? undefined
-            : this.#resolveAxHit(pt.gx, pt.gy, cmd.exactTab);
+            : this.#resolveAxHit(pt.gx, pt.gy, cmd.exactControl);
         if (axMatch) {
           const [bx, by, bw, bh] = axMatch.element.bounds;
           const cx = round2(bx + bw / 2);
@@ -3778,7 +3837,7 @@ export class CompanionExecutor implements LiveExecutor {
   #resolveAxHit(
     gx: number,
     gy: number,
-    tab?: LiveCommand["exactTab"],
+    binding?: LiveCommand["exactControl"],
   ):
     | { readonly tableId: string; readonly element: AxElementEntry }
     | undefined {
@@ -3802,16 +3861,16 @@ export class CompanionExecutor implements LiveExecutor {
     if (meta && ax.frame_seq !== meta.seq) {
       return undefined;
     }
-    // A bound tab is already inside the active display and owning window.
-    // Repeat the hit test on all sanitized controls without ranking the page.
-    const element = tab
-      ? hitTestAxControlsDirect(ax, gx, gy)
+    // Keep the native action bound to the control, not its text descendant.
+    const owner = binding
+      ? ax.elements.find(
+          (el) => el.n === binding.index && el.role === binding.role,
+        )
+      : undefined;
+    const element = binding
+      ? hitTestAxControlsDirect(ax, gx, gy, owner)
       : hitTestAxSnapshot(ax, gx, gy, meta);
-    if (
-      !element ||
-      (tab && (element.n !== tab.index || element.role !== "AXTab"))
-    )
-      return undefined;
+    if (!element || (binding && element !== owner)) return undefined;
     return { tableId: ax.table_id, element };
   }
 
@@ -4528,7 +4587,7 @@ export class CompanionExecutor implements LiveExecutor {
     const pt = parsed.targetPoint;
     const hitClickable =
       pt !== undefined
-        ? this.#resolveAxHit(pt[0], pt[1], cmd.exactTab)?.element
+        ? this.#resolveAxHit(pt[0], pt[1], cmd.exactControl)?.element
         : undefined;
     const hitObserved =
       pt !== undefined ? this.#resolveRawAxElementAt(pt[0], pt[1]) : undefined;

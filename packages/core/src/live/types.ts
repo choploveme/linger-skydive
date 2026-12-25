@@ -67,9 +67,10 @@ export interface LiveCommand {
   verb: string;
   kind: LiveCommandKind;
   args: Record<string, LiveCommandArgValue>;
-  /** Local tab commands cannot degrade into an unbound coordinate click. */
-  readonly exactTab?: {
+  /** Local control commands cannot degrade into an unbound coordinate click. */
+  readonly exactControl?: {
     readonly tableId: string;
+    readonly role: "AXTab" | "AXLink";
     readonly index: number;
     readonly seq: number;
     readonly pid: number;
@@ -120,12 +121,13 @@ export interface LiveActionResult {
 }
 
 export interface LiveExecutor {
-  planExactTab?(
+  planExactControl?(
     goal: string,
     frame: LiveFrame,
   ):
     | {
         command: LiveCommand;
+        waitForPostAx: (frame: LiveFrame, signal: AbortSignal) => Promise<void>;
         verified: (frame: LiveFrame) => boolean;
       }
     | undefined;

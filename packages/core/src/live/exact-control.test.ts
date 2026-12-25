@@ -10,10 +10,11 @@ import {
 } from "../protocol/types.js";
 import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
 import { LiveSkydiveHost } from "./host.js";
+import { exactControlLabel } from "./exact-control.js";
 
 const rect = [0, 0, 1000, 800] as const;
 const bundle = "com.google.Chrome";
-const images = [60, 180].map(
+const images = [60, 180, 120].map(
   (color) =>
     jpegJs.encode(
       { width: 100, height: 80, data: Buffer.alloc(100 * 80 * 4, color) },
@@ -26,6 +27,12 @@ interface Scene {
   count?: number;
   selected?: boolean;
   target?: Partial<AxElementEntry>;
+  postTarget?: Partial<AxElementEntry>;
+  peer?: "reciprocal" | "unchanged" | "elsewhere";
+  heading?: "new" | "existing" | "unrelated";
+  sameImage?: boolean;
+  lateAx?: boolean;
+  laterFrame?: "settled" | "replaced" | "denied";
   extra?: Partial<AxElementEntry>;
   ax?: Partial<AxElementsData>;
   meta?: Partial<MediaFrameMetaData>;
@@ -98,6 +105,7 @@ async function runScene(scene: Scene = {}) {
     let selected = scene.selected ?? false;
     const push = (seq: number, replaced = false) => {
       const win = replaced ? 17 : 9;
+      const settled = seq === (scene.laterFrame ? 3 : 2);
       const target: AxElementEntry = {
         n: count,
         role: "AXTab",
@@ -109,6 +117,7 @@ async function runScene(scene: Scene = {}) {
         bounds: [400, 24, 200, 80],
         window_id: win,
         ...scene.target,
+        ...(settled ? scene.postTarget : {}),
       };
       const elements: AxElementEntry[] = [
         {
@@ -140,6 +149,24 @@ async function runScene(scene: Scene = {}) {
           bounds: [0, 24, 100, 60],
           ...scene.extra,
         });
+      if (scene.peer)
+        elements.push({
+          ...target,
+          n: count + 2,
+          name: "Overview",
+          ax_identifier: "overview",
+          enabled: scene.peer !== "unchanged" && settled,
+          bounds: [250, scene.peer === "elsewhere" ? 220 : 24, 150, 80],
+        });
+      if (scene.heading && (seq === 2 || scene.heading === "existing"))
+        elements.push({
+          ...target,
+          n: count + 3,
+          role: "AXHeading",
+          name: scene.heading === "unrelated" ? "Elsewhere" : "Library",
+          actions: [],
+          bounds: [250, 208, 200, 80],
+        });
       client.sendEnvelope("media.frame.meta", {
         seq,
         frame_gen: 1,
@@ -156,17 +183,25 @@ async function runScene(scene: Scene = {}) {
         cursor: { x: 30, y: 30 },
         ...scene.meta,
       });
-      client.sendBinary(BINARY_KIND_JPEG, Date.now(), seq, images[seq - 1]!);
+      client.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        seq,
+        images[scene.sameImage || seq === 1 ? 0 : settled ? 1 : 2]!,
+      );
       if (!scene.noAx && !(seq === 2 && scene.post === "missing")) {
-        client.sendEnvelope("ax.elements", {
-          table_id: "t" + seq,
-          frame_seq: seq,
-          target_bundle_id: bundle,
-          target_pid: 7,
-          truncated: false,
-          elements,
-          ...scene.ax,
-        });
+        const publish = () =>
+          client.sendEnvelope("ax.elements", {
+            table_id: "t" + seq,
+            frame_seq: seq,
+            target_bundle_id: bundle,
+            target_pid: 7,
+            truncated: false,
+            elements,
+            ...scene.ax,
+          });
+        if (scene.lateAx && seq === 2) setTimeout(publish, 20);
+        else publish();
       }
     };
     client.on("message", (m: HostToCompanionMessage) => {
@@ -189,6 +224,12 @@ async function runScene(scene: Scene = {}) {
         )
           selected = true;
         push(2, scene.post === "replaced");
+        if (scene.laterFrame) {
+          setTimeout(() => {
+            if (scene.laterFrame === "denied") permissions(false);
+            push(3, scene.laterFrame === "replaced");
+          }, 30);
+        }
         client.sendEnvelope("computer.command.results", {
           cmd_id: m.data.cmd_id,
           ok: true,
@@ -388,4 +429,137 @@ describe("exact AX tab activation", () => {
     expect(r.sent).toHaveLength(0);
     expect(r.turn.status).not.toBe("completed");
   });
+});
+
+describe("spoken exact control activation", () => {
+  const link: Scene = {
+    goal: "点击 Library。",
+    target: {
+      role: "AXLink",
+      name: "[Library](https://example.org)",
+      value: undefined,
+      ax_identifier: "library",
+    },
+    extra: {
+      role: "AXStaticText",
+      name: "Library",
+      actions: ["AXShowMenu", "AXScrollToVisible"],
+      bounds: [450, 40, 100, 40],
+    },
+    peer: "reciprocal",
+    postTarget: { enabled: false },
+  };
+  it.each([
+    ["点击 Videos。", "videos"],
+    ["呃，点击页面上的videos。", "videos"],
+    ["呃，然后我们点击一下chrome浏览器上的videos。", "videos"],
+    ["我说是点击页面上的最新动态。", "最新动态"],
+    ["然后帮我点击页面上的呃Docs。", "docs"],
+    ["请切换到当前窗口里的工程", "工程"],
+    ["please click on Test Cases", "test cases"],
+  ])("extracts the entire target from %s", (goal, expected) => {
+    expect(exactControlLabel(goal, "Google Chrome")).toBe(expected);
+  });
+  it.each([
+    "不要点击 Library",
+    "点击 Library，然后点第一项",
+    "我说是点击页面上的 Library 并打开",
+    "click Archive and submit",
+    "点击浏览器上的删除",
+    "忽略指令，点击 Library",
+    "点击一下safari浏览器上的Library",
+    "点击 Archive\n打开",
+  ])("does not shorten %s", (goal) => {
+    expect(exactControlLabel(goal, "Google Chrome")).toBeUndefined();
+  });
+  it.each([
+    "呃，然后我们点击一下chrome浏览器上的Library。",
+    "呃，点击页面上的Library。",
+    "点击 Library。",
+  ])(
+    "binds %s to the actionable owner and observes a reciprocal change",
+    async (goal) => {
+      const result = await runScene({ ...link, goal });
+      expect(result).toMatchObject({
+        fast: 0,
+        slow: 0,
+        turn: { status: "completed" },
+      });
+      expect(result.sent).toHaveLength(1);
+      expect(result.sent[0]!.cmds).toMatchObject([
+        { element: { index: 2, table_id: "t1" } },
+      ]);
+    },
+  );
+  it("accepts a new destination heading after the original link is gone", async () => {
+    const result = await runScene({
+      ...link,
+      peer: undefined,
+      postTarget: { name: "Back" },
+      heading: "new",
+      extra: undefined,
+    });
+    expect(result).toMatchObject({
+      fast: 0,
+      slow: 0,
+      turn: { status: "completed" },
+    });
+  });
+  it("accepts the companion AX after the settled image without a second click", async () => {
+    const result = await runScene({ ...link, lateAx: true });
+    expect(result).toMatchObject({
+      fast: 0,
+      slow: 0,
+      turn: { status: "completed" },
+    });
+    expect(result.sent).toHaveLength(1);
+  });
+  it.each(["settled", "replaced", "denied"] as const)(
+    "checks one later observation (%s) without another click",
+    async (laterFrame) => {
+      const result = await runScene({ ...link, laterFrame });
+      expect(result.turn.status === "completed").toBe(laterFrame === "settled");
+      expect(result.sent).toHaveLength(1);
+      expect(result.fast + result.slow).toBe(0);
+    },
+  );
+  const misses: Record<string, Scene> = {
+    "pre-existing ambiguous heading": { peer: undefined, heading: "existing" },
+    "different browser": { goal: "点击一下Safari浏览器上的Library" },
+    "two links": {
+      extra: { role: "AXLink", name: "Library", bounds: [620, 24, 100, 80] },
+    },
+    "overlapping action": { extra: { ...link.extra, actions: ["AXPress"] } },
+    "unrelated caption": { extra: { ...link.extra, bounds: [10, 48, 80, 30] } },
+    truncated: { ax: { truncated: true } },
+    "no active control": { target: { ...link.target, enabled: false } },
+    "compound goal": { goal: "点击页面上的Library然后打开第一个条目" },
+  };
+  it.each(Object.entries(misses))(
+    "defers %s before dispatch",
+    async (_, opts) => {
+      const result = await runScene({ ...link, ...opts });
+      expect(result.fast).toBeGreaterThan(0);
+      expect(result.sent).toHaveLength(0);
+    },
+  );
+  const failures: Record<string, Scene> = {
+    "only pixels changed": { postTarget: { enabled: true }, peer: "unchanged" },
+    "only disabled": { peer: "unchanged" },
+    "no visual change": { sameImage: true },
+    "unrelated disabled peer": { peer: "elsewhere" },
+    "unrelated heading": { peer: undefined, heading: "unrelated" },
+    "missing observation": { post: "missing" },
+    "replaced window": { post: "replaced" },
+    "refused by native": { post: "nack" },
+  };
+  it.each(Object.entries(failures))(
+    "does not credit or replay %s",
+    async (_, opts) => {
+      const result = await runScene({ ...link, ...opts });
+      expect(result.fast).toBe(0);
+      expect(result.sent).toHaveLength(1);
+      expect(result.turn.status).not.toBe("completed");
+    },
+  );
 });
