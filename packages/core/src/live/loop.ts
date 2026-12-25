@@ -1987,7 +1987,18 @@ export class LiveLoop {
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
       const executionFrame = currentFrame;
+      const scroll =
+        step === 1 &&
+        this.#os === "macos" &&
+        this.#getMode() === "drive" &&
+        this.#params.reflectMode === "smart" &&
+        !this.#softPaused &&
+        !drainedNotes.length &&
+        executionFrame
+          ? this.#executor.prepareScroll?.(effectiveGoal, executionFrame)
+          : undefined;
       const stepRes = await this.#runFastStep({
+        ...(scroll ? { localCommand: scroll.command } : {}),
         handle,
         step,
         taskStartedAt,
@@ -2054,6 +2065,18 @@ export class LiveLoop {
           !stepRes.sawDone &&
           !stepRes.sawEscalate);
 
+      if (
+        scroll &&
+        (stepHadError ||
+          stepRes.results[0]?.preempted ||
+          succeededGuiResults.length !== 1)
+      ) {
+        return {
+          steps: step,
+          status: "paused",
+          reason: stepRes.results[0]?.error ?? "scroll_interrupted",
+        };
+      }
       if (hasGuiAction) taskHadAnyGuiAction = true;
       if (stepRes.results.some((r) => r.command.kind === "overlay")) {
         taskHadAnyOverlayAction = true;
@@ -2163,7 +2186,7 @@ export class LiveLoop {
       }
 
       const stepHadPreempted =
-        this.#model.lastStepPreempted === true ||
+        (!scroll && this.#model.lastStepPreempted === true) ||
         stepRes.results.some((r) => r.preempted === true);
       const onlyWaits =
         !stepHadPreempted &&
@@ -2309,6 +2332,29 @@ export class LiveLoop {
       } else {
         prevLanding = undefined;
         prevLandingDims = undefined;
+      }
+
+      // This entire goal authorizes one wheel gesture. A receipt alone does
+      // not prove movement, and an ambiguous effect never licenses a replay.
+      if (scroll) {
+        if (signal.aborted)
+          return {
+            steps: step,
+            status: handle.interruptStatus ?? "cancelled",
+            reason: handle.interruptReason,
+          };
+        const moved = !prevStale && postFrame && scroll.verified(postFrame);
+        this.#logger?.info("skydive.live.explicit_scroll", {
+          verified: !!moved,
+        });
+        if (!this.#goalAmendments.length && !this.#hasUrgentLiveSpeech) {
+          return moved
+            ? { steps: step, status: "completed" }
+            : { steps: step, status: "paused", reason: "scroll_unconfirmed" };
+        }
+        nextTurnWarnings.push(
+          "One scroll was already dispatched. Do not repeat it. Address the new user update.",
+        );
       }
 
       // Drain live motion frames accumulated during the step / wait.
@@ -2722,6 +2768,7 @@ export class LiveLoop {
     readonly attachFrames: readonly LiveFrame[];
     readonly appendOptions?: LedgerAppendOptions;
     readonly executionFrame: LiveFrame | undefined;
+    readonly localCommand?: LiveCommand;
     readonly ephemeral: boolean;
     readonly speculative: boolean;
     readonly onFirstAction: (atMs: number) => void;
@@ -3038,29 +3085,33 @@ export class LiveLoop {
     let streamError: unknown;
     let abortedMidStream = false;
 
-    this.#metrics?.increment("dualGearTurns");
-
     try {
-      const iterable = this.#model.streamFast(requestMessages, signal);
-      const iterator = iterable[Symbol.asyncIterator]();
-      try {
-        while (true) {
-          const next = await nextChunkOrAbort(iterator, signal);
-          if (next === "aborted") {
-            abortedMidStream = true;
+      if (input.localCommand) {
+        rawChunks.push(input.localCommand.raw);
+        enqueue([input.localCommand]);
+      } else {
+        this.#metrics?.increment("dualGearTurns");
+        const iterable = this.#model.streamFast(requestMessages, signal);
+        const iterator = iterable[Symbol.asyncIterator]();
+        try {
+          while (true) {
+            const next = await nextChunkOrAbort(iterator, signal);
+            if (next === "aborted") {
+              abortedMidStream = true;
+              void iterator.return?.().catch(() => {});
+              break;
+            }
+            if (next.done) break;
+            const delta = next.value;
+            if (delta) {
+              rawChunks.push(delta);
+              enqueue(parser.feed(delta));
+            }
+          }
+        } finally {
+          if (signal.aborted) {
             void iterator.return?.().catch(() => {});
-            break;
           }
-          if (next.done) break;
-          const delta = next.value;
-          if (delta) {
-            rawChunks.push(delta);
-            enqueue(parser.feed(delta));
-          }
-        }
-      } finally {
-        if (signal.aborted) {
-          void iterator.return?.().catch(() => {});
         }
       }
     } catch (err) {
@@ -3090,12 +3141,12 @@ export class LiveLoop {
       signal.removeEventListener("abort", onSignalAbort);
     }
 
-    const ttftMs = this.#model.lastTtftMs;
+    const ttftMs = input.localCommand ? undefined : this.#model.lastTtftMs;
     if (ttftMs !== undefined) {
       this.#metrics?.recordTtft?.(ttftMs);
     }
-    const usage = this.#model.lastUsage;
-    this.#ledger.recordUsage(usage);
+    const usage = input.localCommand ? undefined : this.#model.lastUsage;
+    if (!input.localCommand) this.#ledger.recordUsage(usage);
     if (usage) {
       this.#metrics?.recordUsage?.(usage);
     }

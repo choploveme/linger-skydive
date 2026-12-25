@@ -52,6 +52,7 @@ import {
   type SafetyVerdict,
 } from "../safety/safety-gate.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
+import { planExplicitScroll } from "./explicit-scroll.js";
 import type { LiveMetrics } from "./metrics.js";
 import { LIVE_PARAMS } from "./params.js";
 import type {
@@ -962,6 +963,57 @@ export class CompanionExecutor implements LiveExecutor {
 
   get activeLease(): DesktopActuatorLease | undefined {
     return this.#taskLease;
+  }
+
+  // Only commands prepared here carry a binding. Never infer one from model text.
+  readonly #localScroll = new WeakMap<
+    LiveCommand,
+    { pid: number; current: (frame: LiveFrame | undefined) => boolean }
+  >();
+
+  prepareScroll(goal: string, frame: LiveFrame, permitted = () => true) {
+    const meta = this.#latestMeta,
+      ax = this.#latestAx;
+    const space = this.#getCoordinateSpace();
+    if (!meta?.capture_pid || !ax || this.#targetOs !== "macos") return;
+    const eligible = () => {
+      const now = this.#clock();
+      return (
+        this.#getMode() === "drive" &&
+        !this.#isSecureInputActive(frame) &&
+        this.#isScreenCaptureAvailable?.() !== false &&
+        this.#transport.isClientConnected &&
+        now - frame.ts <= 500 &&
+        now >= frame.ts &&
+        (meta.capture_ntp_ms === undefined ||
+          Math.abs(now - meta.capture_ntp_ms) <= 500) &&
+        !this.hasPendingConfirmation &&
+        !this.hasHeldInput &&
+        permitted()
+      );
+    };
+    if (!eligible()) return;
+    const plan = planExplicitScroll(goal, frame, meta, ax, space);
+    if (!plan) return;
+    this.#localScroll.set(plan.command, {
+      pid: meta.capture_pid,
+      current: (executionFrame) =>
+        executionFrame === frame &&
+        eligible() &&
+        this.#latestMeta === meta &&
+        this.#latestAx === ax &&
+        this.#getCoordinateSpace() === space,
+    });
+    return {
+      command: plan.command,
+      verified: (after: LiveFrame) =>
+        !!this.#latestMeta &&
+        !!this.#latestAx &&
+        !this.#isSecureInputActive(after) &&
+        this.#isScreenCaptureAvailable?.() !== false &&
+        permitted() &&
+        plan.verified(after, this.#latestMeta, this.#latestAx),
+    };
   }
 
   get latestFrameMeta(): MediaFrameMetaData | undefined {
@@ -2218,6 +2270,10 @@ export class CompanionExecutor implements LiveExecutor {
         );
       }
 
+      const localScroll = this.#localScroll.get(cmd);
+      if (localScroll && !localScroll.current(frame)) {
+        return this.#finishResult(cmd, startedAt, false, "stale_scroll_target");
+      }
       const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
       const cmdsToSend = approvedGrant ? [approvedGrant.command] : built.cmds;
@@ -2241,7 +2297,9 @@ export class CompanionExecutor implements LiveExecutor {
         ...(approvedGrant ? { check_id: approvedGrant.checkId } : {}),
         ...(approvedGrant?.inputCapturePid !== undefined
           ? { input_capture_pid: approvedGrant.inputCapturePid }
-          : {}),
+          : localScroll
+            ? { input_capture_pid: localScroll.pid }
+            : {}),
         mode,
         frame_seq: frameSeq,
         frame_gen: frameGen,
@@ -2301,6 +2359,7 @@ export class CompanionExecutor implements LiveExecutor {
 
       if (
         !receipt.ok &&
+        !localScroll &&
         needsLease &&
         !retriedLease &&
         !signal.aborted &&
@@ -2316,6 +2375,7 @@ export class CompanionExecutor implements LiveExecutor {
 
       if (
         !receipt.ok &&
+        !localScroll &&
         !retriedAxFallback &&
         !approvedGrant &&
         !signal.aborted &&
@@ -2334,6 +2394,7 @@ export class CompanionExecutor implements LiveExecutor {
 
       if (
         !receipt.ok &&
+        !localScroll &&
         !retriedContext &&
         !signal.aborted &&
         (code === "stale_context" ||

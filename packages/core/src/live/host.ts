@@ -3158,11 +3158,7 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
-  async *#guardedStreamFast(
-    baseModel: LiveModel,
-    messages: ChatMessage[],
-    signal: AbortSignal,
-  ): AsyncIterable<string> {
+  #beginFastStep(): void {
     this.#fastStepSpeechEpoch = this.#liveSpeechEpoch;
     this.#fastStepActionCount = 0;
     this.#fastStepMoveCount = 0;
@@ -3182,7 +3178,14 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#fastStepCoalesceWindowId = undefined;
     this.#fastStepPrevClickAx = undefined;
     this.#fastStepPrevClickMetaSeq = -1;
+  }
 
+  async *#guardedStreamFast(
+    baseModel: LiveModel,
+    messages: ChatMessage[],
+    signal: AbortSignal,
+  ): AsyncIterable<string> {
+    this.#beginFastStep();
     const stepAbort = new AbortController();
     this.#fastStepStreamAbort = stepAbort;
     const onOuterAbort = (): void => {
@@ -3589,6 +3592,25 @@ export class LiveSkydiveHost extends EventEmitter {
       },
       endTask: () => baseExecutor.endTask(),
       releaseAll: () => baseExecutor.releaseAll(),
+      prepareScroll: (goal, frame) => {
+        if (baseExecutor !== this.#executor) return;
+        const epoch = this.#liveSpeechEpoch;
+        const plan = this.#executor.prepareScroll(goal, frame, () => {
+          const { known, status } = this.#resolveEffectivePermissions();
+          return (
+            known &&
+            status.accessibility === "granted" &&
+            status.screen_recording === "granted" &&
+            !status.relaunch_required &&
+            !this.#speechHeld &&
+            this.#liveSpeechEpoch === epoch &&
+            !this.#privacyHoldActive &&
+            !this.#screenSuspended
+          );
+        });
+        if (plan) this.#beginFastStep();
+        return plan;
+      },
       execute: async (cmd, frame, signal): Promise<LiveActionResult> => {
         if (cmd.kind === "gui" || cmd.kind === "overlay") {
           const isOverlay = cmd.kind === "overlay";

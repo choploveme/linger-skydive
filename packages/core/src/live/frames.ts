@@ -1563,3 +1563,80 @@ export class LiveFrameStore implements LiveFrameSource {
     }
   }
 }
+
+// Match textured blocks inside the receiving viewport. A positive wheel delta
+// moves content in the negative direction. Count separated agreeing blocks,
+// not just changed pixels (a blinking caret or a moving HUD is insufficient).
+export function scrollProbe(
+  before: LiveFrame,
+  pane: readonly [number, number, number, number],
+  horizontal: boolean,
+  sign: number,
+): ((after: LiveFrame) => boolean) | undefined {
+  const rect = before.activeDisplayRect;
+  const a = lumaGridCache.get(before.jpeg);
+  if (!rect || !a) return;
+  const [x, y, w, h] = pane,
+    [ox, oy, dw, dh] = rect;
+  const left = Math.ceil(((x - ox) * DIFF_GRID_COLS) / dw);
+  const right = Math.floor(((x + w - ox) * DIFF_GRID_COLS) / dw);
+  const top = Math.max(1, Math.ceil(((y - oy) * DIFF_GRID_ROWS) / dh));
+  const bottom = Math.floor(((y + h - oy) * DIFF_GRID_ROWS) / dh);
+  const range = Math.ceil((horizontal ? right - left : bottom - top) / 2);
+  if (right - left < 12 || bottom - top < 10) return;
+  return (after) => {
+    if (
+      before.width !== after.width ||
+      before.height !== after.height ||
+      before.frameGen !== after.frameGen ||
+      before.activeDisplayId !== after.activeDisplayId ||
+      before.companionSeq >= after.companionSeq ||
+      !after.activeDisplayRect ||
+      rect.some((v, i) => v !== after.activeDisplayRect![i])
+    )
+      return false;
+    const b = lumaGridCache.get(after.jpeg);
+    if (!b) return false;
+    const votes = new Map<number, number>();
+    for (let row = top; row + 5 <= bottom; row += 5) {
+      for (let col = left; col + 6 <= right; col += 6) {
+        let still = 0,
+          best = Infinity,
+          opposite = Infinity,
+          shift = 0;
+        for (let d = -range; d <= range; d++) {
+          const dx = horizontal ? d : 0,
+            dy = horizontal ? 0 : d;
+          if (
+            col + dx < left ||
+            col + dx + 6 > right ||
+            row + dy < top ||
+            row + dy + 5 > bottom
+          )
+            continue;
+          let error = 0;
+          for (let i = row; i < row + 5; i++)
+            for (let j = col; j < col + 6; j++) {
+              error += Math.min(
+                55,
+                Math.abs(
+                  a[i * DIFF_GRID_COLS + j]! -
+                    b[(i + dy) * DIFF_GRID_COLS + j + dx]!,
+                ),
+              );
+            }
+          if (!d) still = error;
+          else if (d * sign > 0) opposite = Math.min(opposite, error);
+          else if (error < best) {
+            best = error;
+            shift = d;
+          }
+        }
+        if (still > 150 && best < still * 0.65 && best < opposite * 0.85) {
+          votes.set(shift, (votes.get(shift) ?? 0) + 1);
+        }
+      }
+    }
+    return [...votes.values()].some((n) => n >= 4);
+  };
+}

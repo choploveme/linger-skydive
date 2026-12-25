@@ -113,6 +113,16 @@ export interface LiveActionResult {
 }
 
 export interface LiveExecutor {
+  /** Optional, synchronous, evidence-bound proposal for an explicit wheel gesture. */
+  prepareScroll?(
+    goal: string,
+    frame: LiveFrame,
+  ):
+    | {
+        command: LiveCommand;
+        verified(after: LiveFrame): boolean;
+      }
+    | undefined;
   execute(
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
