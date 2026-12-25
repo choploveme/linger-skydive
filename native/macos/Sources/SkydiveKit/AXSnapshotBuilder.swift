@@ -558,6 +558,8 @@ public struct AXSnapshotResult: Sendable {
             if let shortcut = item.shortcut, !shortcut.isEmpty {
                 obj["shortcut"] = .string(shortcut)
             }
+            if let x = item.scrollX { obj["scroll_x"] = .double(x) }
+            if let y = item.scrollY { obj["scroll_y"] = .double(y) }
             if item.isSelectableRow == true { obj["is_selectable_row"] = .bool(true) }
             if item.isFocusedEditable == true { obj["is_focused_editable"] = .bool(true) }
             return .object(obj)
@@ -648,7 +650,20 @@ struct AXObservationQueue {
         generation == request.generation && snapshot.tableId == published?.tableId
     }
 
-    mutating func accept(_ snapshot: AXSnapshotResult, for request: Request, force: Bool = false) -> Bool {
+    // Only the original table owns native handles. A duplicate scan can attest
+    // geometry for scrolling without publishing a new table or any AX text.
+    func unchangedMessage(for request: Request, table: AXSnapshotResult) -> [String: JSONValue]? {
+        guard request == latest, canPublish(table, for: request), !request.target.background,
+              !table.truncated, table.frameSeq < request.frameSeq,
+              table.elements.contains(where: { $0.role == "AXScrollArea" || $0.role == "AXWebArea" })
+        else { return nil }
+        return ["table_id": .string(table.tableId), "table_frame_seq": .int(Int64(table.frameSeq)),
+                "frame_seq": .int(Int64(request.frameSeq)), "target_pid": .int(Int64(table.targetPID)),
+                "target_bundle_id": .string(table.targetBundleID)]
+    }
+
+    mutating func accept(_ snapshot: AXSnapshotResult, for request: Request, force: Bool = false,
+                         onDuplicate: (AXSnapshotResult) -> Void = { _ in }) -> Bool {
         guard request.generation == generation,
               request.frameSeq == snapshot.frameSeq,
               request.target.bundleID == snapshot.targetBundleID,
@@ -661,6 +676,7 @@ struct AXObservationQueue {
                   (snapshot.frameSeq == published.frameSeq && refresh) else { return false }
             if !force && published.targetPID == snapshot.targetPID && published.truncated == snapshot.truncated &&
                 published.elements == snapshot.elements {
+                if request == latest { onDuplicate(published) }
                 return false
             }
         }
@@ -1323,6 +1339,9 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         let itemApp = !truncated && Self.itemEditorBundles.contains(bundleID)
         let inputFocus = browser || itemApp ? currentWindowFocus(pid: pid) : nil
         var input: (index: Int, focus: FocusIdentity<AXUIElement>, value: String?)?
+        // Read only the scroll bars owned by a single unambiguous pane.
+        let panes = selected.filter { $0.role == "AXScrollArea" || $0.role == "AXWebArea" }
+        let scrollPane = !truncated && panes.count == 1 ? panes.first : nil
         let rowCounts = mailFocus == nil ? [:] : Dictionary(
             selected.filter { $0.role == "AXRow" || $0.role == "AXCell" }
                 .map { ($0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), 1) },
@@ -1360,6 +1379,24 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 }
                 if editable { input = (n, focus, value) }
             }
+            var scrollX: Double?, scrollY: Double?
+            if let pane = scrollPane, CFEqual(pane.element, item.element), item.enabled,
+               !item.inDialog, item.windowId != nil, selectionAllowed.contains(item.element) {
+                let bars = attributes(of: item.element, [kAXHorizontalScrollBarAttribute, kAXVerticalScrollBarAttribute])
+                func position(_ bar: CFTypeRef?) -> Double? {
+                    guard let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return nil }
+                    let control = bar as! AXUIElement
+                    guard access.permits(control, pid: pid),
+                          copyStringAttribute(control, kAXRoleAttribute as CFString) == "AXScrollBar" else { return nil }
+                    var raw: CFTypeRef?
+                    guard AXUIElementCopyAttributeValue(control, kAXValueAttribute as CFString, &raw) == .success,
+                          let raw, CFGetTypeID(raw) == CFNumberGetTypeID(),
+                          let number = raw as? NSNumber, (0.0...1.0).contains(number.doubleValue) else { return nil }
+                    return number.doubleValue
+                }
+                scrollX = position(bars[0])
+                scrollY = position(bars[1])
+            }
             entries.append(
                 AXElementEntry(
                     n: n,
@@ -1376,7 +1413,8 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                     inDialog: item.inDialog ? true : nil,
                     shortcut: item.shortcut,
                     isSelectableRow: selectable ? true : nil,
-                    isFocusedEditable: editable ? true : nil
+                    isFocusedEditable: editable ? true : nil,
+                    scrollX: scrollX, scrollY: scrollY
                 )
             )
             elementMap[n] = StoredElement(

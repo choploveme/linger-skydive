@@ -32,6 +32,7 @@ import {
   isSecureTextRole,
   type AxElementEntry,
   type AxElementsData,
+  type AxUnchangedData,
   type ComputerCommandItem,
   type ComputerCommandResultsData,
   type ComputerCommandTargetPoint,
@@ -52,7 +53,7 @@ import {
   type SafetyVerdict,
 } from "../safety/safety-gate.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
-import { planExplicitScroll } from "./explicit-scroll.js";
+import { planExplicitScroll, sameScrollSurface } from "./explicit-scroll.js";
 import type { LiveMetrics } from "./metrics.js";
 import { LIVE_PARAMS } from "./params.js";
 import type {
@@ -965,6 +966,30 @@ export class CompanionExecutor implements LiveExecutor {
     return this.#taskLease;
   }
 
+  // A duplicate scan confirms a frame only for the scroll shortcut. Never
+  // relabel the original table or grant freshness to AX presses / typing.
+  #scrollMeta?: MediaFrameMetaData;
+
+  onAxUnchanged(proof: AxUnchangedData): void {
+    const meta = this.#latestMeta,
+      ax = this.#latestAx;
+    if (
+      !meta ||
+      !ax ||
+      !this.#scrollMeta ||
+      ax.truncated ||
+      meta.seq !== proof.frame_seq ||
+      ax.frame_seq !== proof.table_frame_seq ||
+      ax.table_id !== proof.table_id ||
+      ax.frame_seq >= meta.seq ||
+      ax.target_pid !== proof.target_pid ||
+      ax.target_bundle_id !== proof.target_bundle_id ||
+      !sameScrollSurface(this.#scrollMeta, meta)
+    )
+      return;
+    this.#scrollMeta = meta;
+  }
+
   // Only commands prepared here carry a binding. Never infer one from model text.
   readonly #localScroll = new WeakMap<
     LiveCommand,
@@ -975,7 +1000,13 @@ export class CompanionExecutor implements LiveExecutor {
     const meta = this.#latestMeta,
       ax = this.#latestAx;
     const space = this.#getCoordinateSpace();
-    if (!meta?.capture_pid || !ax || this.#targetOs !== "macos") return;
+    if (
+      !meta?.capture_pid ||
+      meta !== this.#scrollMeta ||
+      !ax ||
+      this.#targetOs !== "macos"
+    )
+      return;
     const eligible = () => {
       const now = this.#clock();
       return (
@@ -993,7 +1024,7 @@ export class CompanionExecutor implements LiveExecutor {
       );
     };
     if (!eligible()) return;
-    const plan = planExplicitScroll(goal, frame, meta, ax, space);
+    const plan = planExplicitScroll(goal, frame, this.#scrollMeta, ax, space);
     if (!plan) return;
     this.#localScroll.set(plan.command, {
       pid: meta.capture_pid,
@@ -1001,6 +1032,7 @@ export class CompanionExecutor implements LiveExecutor {
         executionFrame === frame &&
         eligible() &&
         this.#latestMeta === meta &&
+        this.#scrollMeta === meta &&
         this.#latestAx === ax &&
         this.#getCoordinateSpace() === space,
     });
@@ -1012,7 +1044,12 @@ export class CompanionExecutor implements LiveExecutor {
         !this.#isSecureInputActive(after) &&
         this.#isScreenCaptureAvailable?.() !== false &&
         permitted() &&
-        plan.verified(after, this.#latestMeta, this.#latestAx),
+        plan.verified(
+          after,
+          this.#latestMeta,
+          this.#latestAx,
+          this.#scrollMeta === this.#latestMeta,
+        ),
     };
   }
 
@@ -1108,6 +1145,8 @@ export class CompanionExecutor implements LiveExecutor {
       // ROI crop inspect frames do not replace the full-screen click-authorizing snapshot.
       return;
     }
+    if (this.#scrollMeta && !sameScrollSurface(this.#scrollMeta, meta))
+      this.#scrollMeta = undefined;
     this.#latestMeta = meta;
     if (
       this.#latestAx &&
@@ -1145,6 +1184,10 @@ export class CompanionExecutor implements LiveExecutor {
     const sanitized = sanitizeAxElements(ax);
     this.#everReceivedAx = true;
     this.#latestAx = sanitized;
+    this.#scrollMeta =
+      this.#latestMeta?.seq === sanitized.frame_seq
+        ? this.#latestMeta
+        : undefined;
     this.#rememberAxForSeq(sanitized.frame_seq, sanitized);
     if (this.#latestMeta && this.#latestMeta.seq !== sanitized.frame_seq) {
       this.#rememberAxForSeq(this.#latestMeta.seq, sanitized);
@@ -1582,6 +1625,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#calculatorEvaluatedByTypeAtMs = undefined;
     this.#heldModifiers.clear();
     this.#latestMeta = undefined;
+    this.#scrollMeta = undefined;
     this.#latestAx = undefined;
     this.#everReceivedAx = false;
     this.#axByCompanionSeq.clear();

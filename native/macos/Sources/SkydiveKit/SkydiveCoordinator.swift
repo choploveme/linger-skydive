@@ -266,6 +266,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var audioSeq: UInt32 = 0
     private var lastObservedFrameGen: UInt64 = 0
     private var axObservations = AXObservationQueue()
+    private var supportsAXUnchanged = false
     private var activeSettler: ActionReceiptWaiter?
     private var activeOpen: WorkspaceOpenTarget?
     private var activeCommandId: String?
@@ -2017,6 +2018,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let initialVisible = data["visible"]?.boolValue ?? (anchor != nil)
         stateLock.withLock {
             sessionId = sid
+            supportsAXUnchanged = capabilities?.contains(.string("ax.unchanged_v1")) == true
             hasSpeechHoldV2 = capabilities?.contains(.string("speech_hold_v2")) == true
             hasTsSpeechGate = capabilities?.contains(.string("speech_gate_ts_v1")) == true
             hasPartialStop = capabilities?.contains(.string("voice.partial_stop_v1")) == true
@@ -2459,17 +2461,27 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             guard let self, self.stateLock.withLock({ self.axObservations.shouldScan(request) }) else { return }
             // Foreground scans follow the actual active process, never an app
             // remembered from the input that triggered this observation.
+            var duplicate: AXSnapshotResult?
             let snapshot = self.axBuilder.captureFrontmostSnapshot(
                 frameSeq: request.frameSeq,
                 preferredPID: target.background ? target.pid : nil,
                 windowGeneration: target.windowAccess.generation,
                 shouldPublish: { observation in
-                    self.stateLock.withLock { self.axObservations.accept(observation, for: request, force: force) }
+                    self.stateLock.withLock {
+                        self.axObservations.accept(observation, for: request, force: force) { duplicate = $0 }
+                    }
                 }
             )
-            guard let snapshot, !PrivacyPolicy.desktopUnavailable() else { return }
+            guard snapshot != nil || duplicate != nil, !PrivacyPolicy.desktopUnavailable() else { return }
             self.captureManager.publishAX(ifCurrent: target) {
-                guard self.stateLock.withLock({ self.axObservations.canPublish(snapshot, for: request) }) else { return }
+                if let duplicate {
+                    let data = self.stateLock.withLock {
+                        self.supportsAXUnchanged ? self.axObservations.unchangedMessage(for: request, table: duplicate) : nil
+                    }
+                    if let data { self.socketClient.sendAXElements(data, unchanged: true) }
+                    return
+                }
+                guard let snapshot, self.stateLock.withLock({ self.axObservations.canPublish(snapshot, for: request) }) else { return }
                 if !self.socketClient.sendAXElements(snapshot.toJSONObject()) {
                     self.axBuilder.forceNextKeyframe()
                 }

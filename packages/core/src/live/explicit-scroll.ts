@@ -40,6 +40,29 @@ function inside([x, y, w, h]: Rect, [l, t, width, height]: Rect) {
   );
 }
 
+export function sameScrollSurface(
+  a: MediaFrameMetaData,
+  b: MediaFrameMetaData,
+) {
+  return (
+    a.seq < b.seq &&
+    !a.secure_input &&
+    !b.secure_input &&
+    a.resume_ready !== false &&
+    b.resume_ready !== false &&
+    !b.roi_rect &&
+    !b.roi_native_1x &&
+    a.frame_gen === b.frame_gen &&
+    a.display_id === b.display_id &&
+    a.capture_pid === b.capture_pid &&
+    a.capture_bundle_id === b.capture_bundle_id &&
+    a.frontmost_bundle_id === b.frontmost_bundle_id &&
+    a.exclusion_epoch === b.exclusion_epoch &&
+    a.interruption_revision === b.interruption_revision &&
+    a.active_display_rect.every((v, i) => v === b.active_display_rect[i])
+  );
+}
+
 function viewport(meta: MediaFrameMetaData, ax: AxElementsData) {
   if (
     meta.secure_input ||
@@ -53,7 +76,6 @@ function viewport(meta: MediaFrameMetaData, ax: AxElementsData) {
     meta.frontmost_bundle_id !== ax.target_bundle_id ||
     (meta.capture_bundle_id &&
       meta.capture_bundle_id !== ax.target_bundle_id) ||
-    ax.truncated ||
     getStrippedSecureIndices(ax).size ||
     ax.elements.some((e) => e.in_dialog || e.is_focused_editable)
   )
@@ -80,7 +102,7 @@ function viewport(meta: MediaFrameMetaData, ax: AxElementsData) {
 }
 
 // Scroll under the current pointer only. Never start AX look-up, OCR or a
-// fresh-frame wait on a miss. Old AX snapshots cannot authorize dispatch.
+// fresh-frame wait on a miss. An older table needs a native scan for this frame.
 export function planExplicitScroll(
   goal: string,
   frame: LiveFrame,
@@ -92,10 +114,11 @@ export function planExplicitScroll(
   const display = meta.active_display_rect;
   if (
     !axis ||
+    ax.truncated ||
     frame.secureInput ||
     frame.companionSeq !== meta.seq ||
     frame.frameGen !== meta.frame_gen ||
-    ax.frame_seq !== meta.seq ||
+    ax.frame_seq > meta.seq ||
     frame.activeDisplayId !== meta.display_id ||
     !frame.activeDisplayRect ||
     display.some((v, i) => v !== frame.activeDisplayRect![i])
@@ -136,34 +159,47 @@ export function planExplicitScroll(
   );
 
   if (!command) return;
-  const moved = scrollProbe(frame, pane.bounds, horizontal, Math.sign(delta));
-  if (!moved) return;
+  const moved = scrollProbe(frame, pane.bounds, horizontal, delta);
+  const offset = horizontal ? "scroll_x" : "scroll_y";
+  const position = pane[offset];
+  if (!moved && position === undefined) return;
   return {
     command,
-    verified(after: LiveFrame, next: MediaFrameMetaData, live: AxElementsData) {
-      // Native may omit duplicate AX after scrolling. Never attribute a
-      // change to another pane, window, application or capture epoch.
+    verified(
+      after: LiveFrame,
+      next: MediaFrameMetaData,
+      live: AxElementsData,
+      confirmed: boolean,
+    ) {
+      // A truncated table cannot authorize a gesture. After dispatch it can
+      // still corroborate the *known* window and pane on this exact frame.
+      // A missing target is never sufficient, even if the image moved.
+      if (live.truncated && live.frame_seq !== next.seq) return false;
       const current = viewport(next, live);
-      return (
-        !!current &&
-        live.frame_seq >= ax.frame_seq &&
-        live.frame_seq <= next.seq &&
-        current.win.window_id === win.window_id &&
-        current.pane.role === pane.role &&
-        current.win.bounds.every((v, i) => v === win.bounds[i]) &&
-        current.pane.bounds.every((v, i) => v === pane.bounds[i]) &&
-        !after.secureInput &&
-        next.seq === after.companionSeq &&
-        next.display_id === meta.display_id &&
-        next.frame_gen === meta.frame_gen &&
-        next.capture_pid === meta.capture_pid &&
-        next.frontmost_bundle_id === meta.frontmost_bundle_id &&
-        next.capture_bundle_id === meta.capture_bundle_id &&
-        next.exclusion_epoch === meta.exclusion_epoch &&
-        next.interruption_revision === meta.interruption_revision &&
-        next.active_display_rect.every((v, i) => v === display[i]) &&
-        moved(after)
-      );
+      if (
+        !current ||
+        !sameScrollSurface(meta, next) ||
+        after.secureInput ||
+        after.companionSeq !== next.seq ||
+        after.frameGen !== next.frame_gen ||
+        after.activeDisplayId !== next.display_id ||
+        live.frame_seq < ax.frame_seq ||
+        live.frame_seq > next.seq ||
+        current.win.window_id !== win.window_id ||
+        current.pane.role !== pane.role ||
+        current.pane.ax_identifier !== pane.ax_identifier ||
+        current.win.bounds.some((v, i) => v !== win.bounds[i]) ||
+        current.pane.bounds.some((v, i) => v !== pane.bounds[i])
+      )
+        return false;
+
+      // Only a post-action reading can prove the effect. An unchanged or
+      // opposite scroll bar must not be overruled by unrelated animations.
+      const end = current.pane[offset];
+      if (confirmed && position !== undefined && end !== undefined) {
+        return (end - position) * Math.sign(delta) > 1e-6;
+      }
+      return moved?.(after) ?? false;
     },
   };
 }

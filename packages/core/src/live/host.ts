@@ -4663,6 +4663,7 @@ export class LiveSkydiveHost extends EventEmitter {
         break;
       }
 
+      case "ax.unchanged":
       case "ax.elements": {
         if (
           this.#privacyHoldActive ||
@@ -4679,6 +4680,14 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#composition.secureInput
         ) {
           return;
+        }
+        if (msg.type === "ax.unchanged") {
+          if (
+            this.#negotiatedCapabilities.negotiated.includes("ax.unchanged_v1")
+          ) {
+            this.#executor.onAxUnchanged(msg.data);
+          }
+          break;
         }
         const sanitizedAx = this.#frameRing.setAxElements(msg.data);
         this.#executor.onAxElements(sanitizedAx);

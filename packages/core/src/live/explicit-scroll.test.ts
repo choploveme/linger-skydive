@@ -1,4 +1,6 @@
+import * as jpegJs from "jpeg-js";
 import { describe, expect, it } from "vitest";
+import { validateCompanionMessage } from "../protocol/codec.js";
 import type {
   AxElementsData,
   ComputerCommandsData,
@@ -40,7 +42,9 @@ function harness(
     meta?: Partial<MediaFrameMetaData>;
     ax?: Partial<AxElementsData>;
     after?: Partial<MediaFrameMetaData>;
+    afterAx?: Partial<AxElementsData>;
     movement?: [number, number];
+    textureShift?: number;
     modelCommand?: string;
     reject?: "stale_context" | "stale_lease_epoch";
     stop?: boolean;
@@ -96,7 +100,7 @@ function harness(
       },
     },
   });
-  function present(seq: number) {
+  function present(seq: number, publish = true) {
     const meta: MediaFrameMetaData = {
       seq,
       frame_gen: 1,
@@ -118,16 +122,32 @@ function harness(
       ...(seq > 1 ? options.after : {}),
     };
     executor.onFrameMeta(meta);
-    executor.onAxElements({
-      frame_seq: seq,
-      table_id: "t" + seq,
-      target_pid: 42,
-      target_bundle_id: bundle,
-      truncated: false,
-      elements,
-      ...options.ax,
-    });
-    return frames.ingestCompanionFrame(meta, Uint8Array.of(1, seq, 3)).frame;
+    if (publish)
+      executor.onAxElements({
+        frame_seq: seq,
+        table_id: "t" + seq,
+        target_pid: 42,
+        target_bundle_id: bundle,
+        truncated: false,
+        elements,
+        ...options.ax,
+        ...(seq > 1 ? options.afterAx : {}),
+      });
+    let image: Uint8Array = Uint8Array.of(1, seq, 3);
+    if (options.textureShift !== undefined) {
+      const width = meta.width,
+        height = meta.height;
+      const data = Buffer.alloc(width * height * 4, 255);
+      for (let y = 0; y < height; y++)
+        for (let x = 0; x < width; x++) {
+          const row = y + (seq > 1 ? options.textureShift : 0);
+          const luminance = (x * 13 + row * 29 + (x ^ row) * 7) & 255;
+          const idx = (y * width + x) * 4;
+          data[idx] = data[idx + 1] = data[idx + 2] = luminance;
+        }
+      image = jpegJs.encode({ width, height, data }, 85).data;
+    }
+    return frames.ingestCompanionFrame(meta, image).frame;
   }
   const first = present(1);
   const loop = new LiveLoop({
@@ -360,6 +380,177 @@ describe("explicit wheel gesture", () => {
     },
   );
 
+  const proof = {
+    table_id: "t1",
+    table_frame_seq: 1,
+    frame_seq: 2,
+    target_pid: 42,
+    target_bundle_id: bundle,
+  };
+  it("accepts a fresh identical native scan for one scroll frame only", async () => {
+    const h = harness();
+    try {
+      const f = h.present(2, false);
+      expect(h.executor.prepareScroll("往下滑", f)).toBeUndefined();
+      h.executor.onAxUnchanged(proof);
+      expect(h.executor.prepareScroll("往下滑", f)?.command.verb).toBe(
+        "scroll",
+      );
+      expect(h.executor.latestAxElements?.frame_seq).toBe(1);
+      const newer = h.present(3, false);
+      h.executor.onAxUnchanged(proof);
+      expect(h.executor.prepareScroll("往下滑", newer)).toBeUndefined();
+      h.executor.onAxUnchanged({ ...proof, frame_seq: 3 });
+      expect(h.executor.prepareScroll("往上滑", newer)).toBeDefined();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it.each([
+    { table_id: "wrong" },
+    { table_frame_seq: 0 },
+    { target_pid: 55 },
+    { target_bundle_id: "other" },
+    { frame_seq: 3 },
+  ])("rejects mismatched revalidation %o", async (change) => {
+    const h = harness();
+    try {
+      const f = h.present(2, false);
+      h.executor.onAxUnchanged({ ...proof, ...change });
+      expect(h.executor.prepareScroll("往下滑", f)).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
+  it.each([
+    { frame_gen: 2 },
+    { display_id: 2 },
+    { exclusion_epoch: 1 },
+    { interruption_revision: 1 },
+    { resume_ready: false },
+    { capture_pid: 43 },
+    { secure_input: true },
+  ])("invalidates revalidation across a surface change %o", async (after) => {
+    const h = harness({ after });
+    try {
+      const f = h.present(2, false);
+      h.executor.onAxUnchanged(proof);
+      expect(h.executor.prepareScroll("往下滑", f)).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("validates message chronology and numeric scrollbar positions", () => {
+    const env = { type: "ax.unchanged", id: "a", seq: 3, ts: 123, data: proof };
+    expect(validateCompanionMessage(env).type).toBe("ax.unchanged");
+    expect(() =>
+      validateCompanionMessage({ ...env, data: { ...proof, frame_seq: 1 } }),
+    ).toThrow();
+    expect(() =>
+      validateCompanionMessage({
+        ...env,
+        type: "ax.elements",
+        data: {
+          ...proof,
+          truncated: false,
+          elements: [{ ...pane, scroll_y: 2 }],
+        },
+      }),
+    ).toThrow();
+  });
+  it.each([
+    [0.6, 0, "completed"],
+    [0.4, 9, "paused"],
+    [0.5, 9, "paused"],
+  ] as const)(
+    "prefers a fresh, bound scrollbar reading of %s over grid motion",
+    async (value, dy, status) => {
+      const h = harness({
+        movement: [0, dy],
+        ax: { elements: [windowEntry, { ...pane, scroll_y: 0.5 }] },
+        afterAx: { elements: [windowEntry, { ...pane, scroll_y: value }] },
+      });
+      try {
+        expect((await h.loop.submitTask("往下滑", "voice")).status).toBe(
+          status,
+        );
+        expect(h.sent).toHaveLength(1);
+      } finally {
+        await h.close();
+      }
+    },
+  );
+  it.each([
+    [elements, 9, "completed"],
+    [elements, -9, "paused"],
+    [elements, 0, "paused"],
+    [[windowEntry], 9, "paused"],
+    [
+      [
+        { ...windowEntry, window_id: 8 },
+        { ...pane, window_id: 8 },
+      ],
+      9,
+      "paused",
+    ],
+  ] as const)(
+    "checks movement and the original binding when post-scroll AX is truncated",
+    async (rows, dy, status) => {
+      const h = harness({
+        movement: [0, dy],
+        afterAx: { truncated: true, elements: rows },
+      });
+      try {
+        expect((await h.loop.submitTask("往下滑", "voice")).status).toBe(
+          status,
+        );
+        expect(h.sent).toHaveLength(1);
+      } finally {
+        await h.close();
+      }
+    },
+  );
+  it("rejects equally strong opposite motion in a split viewport", async () => {
+    const down = Buffer.from(grid(0, 9), "base64"),
+      up = Buffer.from(grid(0, -9), "base64");
+    for (let i = 0; i < down.length; i++) if (i % 64 >= 30) down[i] = up[i]!;
+    const h = harness({
+      after: { luma_grid_64x36_b64: down.toString("base64") },
+    });
+    try {
+      expect((await h.loop.submitTask("往下滑", "voice")).status).toBe(
+        "paused",
+      );
+      expect(h.sent).toHaveLength(1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it.each([
+    [36, "completed"],
+    [-36, "paused"],
+    [0, "paused"],
+  ] as const)(
+    "checks full-resolution direction when repeated rows alias on the grid (%s pixels)",
+    async (textureShift, status) => {
+      const h = harness({
+        meta: { width: 256, height: 144 },
+        movement: [0, -1],
+        textureShift,
+      });
+      try {
+        expect((await h.loop.submitTask("往下滑", "voice")).status).toBe(
+          status,
+        );
+        expect(h.sent).toHaveLength(1);
+      } finally {
+        await h.close();
+      }
+    },
+  );
   it("honors a stop even with a late successful receipt", async () => {
     const h = harness({ stop: true });
     try {

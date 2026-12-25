@@ -1571,7 +1571,7 @@ export function scrollProbe(
   before: LiveFrame,
   pane: readonly [number, number, number, number],
   horizontal: boolean,
-  sign: number,
+  delta: number,
 ): ((after: LiveFrame) => boolean) | undefined {
   const rect = before.activeDisplayRect;
   const a = lumaGridCache.get(before.jpeg);
@@ -1601,8 +1601,8 @@ export function scrollProbe(
     for (let row = top; row + 5 <= bottom; row += 5) {
       for (let col = left; col + 6 <= right; col += 6) {
         let still = 0,
-          best = Infinity,
-          opposite = Infinity,
+          negative = Infinity,
+          positive = Infinity,
           shift = 0;
         for (let d = -range; d <= range; d++) {
           const dx = horizontal ? d : 0,
@@ -1626,17 +1626,84 @@ export function scrollProbe(
               );
             }
           if (!d) still = error;
-          else if (d * sign > 0) opposite = Math.min(opposite, error);
-          else if (error < best) {
-            best = error;
-            shift = d;
+          else {
+            if (error < Math.min(negative, positive)) shift = d;
+            if (d < 0) negative = Math.min(negative, error);
+            else positive = Math.min(positive, error);
           }
         }
-        if (still > 150 && best < still * 0.65 && best < opposite * 0.85) {
+        const best = Math.min(negative, positive);
+        const other = Math.max(negative, positive);
+        if (still > 150 && best < still * 0.65 && best < other * 0.85) {
           votes.set(shift, (votes.get(shift) ?? 0) + 1);
         }
       }
     }
-    return [...votes.values()].some((n) => n >= 4);
+    // Repeated rows can match at several offsets in both directions.
+    // Compare the strongest signed clusters, allowing sub-cell rounding.
+    const cells =
+      delta * (horizontal ? DIFF_GRID_COLS / dw : DIFF_GRID_ROWS / dh);
+    let expected = 0,
+      reverse = 0;
+    for (const [shift, n] of votes) {
+      const support =
+        n + (votes.get(shift - 1) ?? 0) + (votes.get(shift + 1) ?? 0);
+      if (Math.abs(shift + cells) <= 1) expected = Math.max(expected, support);
+      if (shift * delta > 0) reverse = Math.max(reverse, support);
+    }
+    if (expected >= 4 && expected > reverse * 1.25) return true;
+
+    // Repeated lines can alias to one cell in the opposite direction. On an
+    // ambiguous grid only, check the actual requested translation in pixels.
+    if (!votes.size || before.width * before.height > 1920 * 1080) return false;
+    for (const frame of [before, after]) {
+      const dims = readJpegDimensions(frame.jpeg);
+      if (dims?.width !== frame.width || dims.height !== frame.height)
+        return false;
+    }
+    const first = decodeJpegSafe(before.jpeg),
+      last = decodeJpegSafe(after.jpeg);
+    if (!first || !last) return false;
+    const sx = before.width / dw,
+      sy = before.height / dh;
+    const dx = horizontal ? Math.round(delta * sx) : 0,
+      dy = horizontal ? 0 : Math.round(delta * sy);
+    const x0 = Math.ceil((x - ox) * sx) + Math.abs(dx),
+      y0 = Math.ceil((y - oy) * sy) + Math.abs(dy);
+    const x1 = Math.floor((x + w - ox) * sx) - Math.abs(dx),
+      y1 = Math.floor((y + h - oy) * sy) - Math.abs(dy);
+    let forward = 0,
+      backward = 0;
+    // Compare both directions against the same stationary reference. A
+    // single blinking caret, moving pointer or animated tile cannot win.
+    for (let row = 0; row < 4; row++)
+      for (let col = 0; col < 4; col++) {
+        let still = 0,
+          correct = 0,
+          opposite = 0,
+          samples = 0;
+        for (let j = 0; j < 24; j++)
+          for (let i = 0; i < 24; i++) {
+            const px = Math.floor(
+              x0 + ((col + (i + 0.5) / 24) * (x1 - x0)) / 4,
+            );
+            const py = Math.floor(
+              y0 + ((row + (j + 0.5) / 24) * (y1 - y0)) / 4,
+            );
+            const now = sampleBilinearLuma(last, px, py);
+            still += Math.abs(now - sampleBilinearLuma(first, px, py));
+            correct += Math.abs(
+              now - sampleBilinearLuma(first, px + dx, py + dy),
+            );
+            opposite += Math.abs(
+              now - sampleBilinearLuma(first, px - dx, py - dy),
+            );
+            samples++;
+          }
+        if (still < samples * 3) continue;
+        if (correct < Math.min(still, opposite) * 0.65) forward++;
+        if (opposite < Math.min(still, correct) * 0.65) backward++;
+      }
+    return forward >= 4 && forward > backward * 2;
   };
 }
