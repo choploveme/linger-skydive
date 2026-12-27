@@ -276,6 +276,23 @@ public enum AXTreeCompactor {
         guard selectableRoles.contains(node.role), !kids.isEmpty, !kids.contains(where: containsControl) else {
             return node.replacing(children: kids)
         }
+        // A link can expose a short visible title and a separate description.
+        // Keep a real passive title leaf only when it adds an exact label.
+        // Do not manufacture a prefix or expand duplicate caption nodes.
+        if node.role == "AXLink", var title = kids.first {
+            func passive(_ item: AXRawNode) -> Bool {
+                item.actions.allSatisfy { $0 == "AXScrollToVisible" || $0 == "AXShowMenu" }
+            }
+            while title.role == "AXGroup", title.children.count == 1, passive(title) {
+                title = title.children[0]
+            }
+            let text = (title.name.isEmpty ? title.value ?? "" : title.name)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if title.role == "AXStaticText", title.sourceIndex != nil, passive(title), !text.isEmpty,
+               node.name.hasPrefix(text), node.name.dropFirst(text.count).first?.isWhitespace == true {
+                return node.replacing(children: [title.replacing(name: text)])
+            }
+        }
         let name = node.name.isEmpty ? collectText(in: kids).joined(separator: " ") : node.name
         return node.replacing(name: String(name.prefix(120)), children: [])
     }
@@ -546,6 +563,7 @@ public struct AXSnapshotResult: Sendable {
             if let windowId = item.windowId {
                 obj["window_id"] = .int(Int64(windowId))
             }
+            if let parent = item.parentN { obj["parent_n"] = .int(Int64(parent)) }
             if let group = item.selectionGroup { obj["selection_group"] = .int(Int64(group)) }
             if let isDefault = item.isDefault, isDefault {
                 obj["is_default"] = .bool(true)
@@ -782,6 +800,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         let inDialog: Bool
         let shortcut: String?
         var promptName: String?
+        var parentIndex: Int?
         var selectionGroup: Int?
         var traversalIndex = 0
     }
@@ -1226,15 +1245,18 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         }
         markChoices(rawRoot, toolbar: false)
         var compacted: [CandidateNode] = []
-        func appendNode(_ node: AXRawNode) {
+        // Relate the emitted controls by the actual compacted tree, not
+        // by geometry. A dropped parent deliberately leaves no proof.
+        func appendNode(_ node: AXRawNode, parent: Int? = nil) {
             if let index = node.sourceIndex {
                 var candidate = candidates[index]
                 candidate.value = node.value
                 candidate.promptName = node.name
+                candidate.parentIndex = parent
                 candidate.traversalIndex = index
                 compacted.append(candidate)
             }
-            for child in node.children { appendNode(child) }
+            for child in node.children { appendNode(child, parent: node.sourceIndex ?? parent) }
         }
         if let root = AXTreeCompactor.compact(root: rawRoot) { appendNode(root) }
         candidates = compacted
@@ -1343,6 +1365,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                                             elements: selected.map(\.element), forceKeyframe: forced)
         }) else { return nil }
 
+        let handles = Dictionary(uniqueKeysWithValues: zip(selected.map(\.traversalIndex), stableIDs))
         var entries: [AXElementEntry] = []
         var elementMap: [Int: StoredElement] = [:]
         entries.reserveCapacity(selected.count)
@@ -1406,6 +1429,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                     isCancel: item.isCancel ? true : nil,
                     inDialog: item.inDialog ? true : nil,
                     shortcut: item.shortcut,
+                    parentN: item.parentIndex.flatMap { handles[$0] },
                     selectionGroup: item.selectionGroup,
                     isSelectableRow: selectable ? true : nil,
                     isFocusedEditable: editable ? true : nil

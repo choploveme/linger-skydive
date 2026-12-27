@@ -502,6 +502,7 @@ describe("spoken exact control activation", () => {
     },
     extra: {
       role: "AXStaticText",
+      parent_n: 2,
       name: "Library",
       actions: ["AXShowMenu", "AXScrollToVisible"],
       bounds: [450, 40, 100, 40],
@@ -583,7 +584,57 @@ describe("spoken exact control activation", () => {
       expect(result.fast + result.slow).toBe(0);
     },
   );
+  const group = {
+    role: "AXGroup",
+    parent_n: 1,
+    name: "Layout",
+    bounds: [100, 10, 700, 150] as const,
+    actions: ["AXPress"],
+  };
+  it("allows an enclosing pressable layout only via the native ancestor chain", async () => {
+    const result = await runScene({
+      ...link,
+      target: { ...link.target, parent_n: 3 },
+      extra: group,
+    });
+    expect(result.fast).toBe(0);
+    expect(result.sent[0]?.cmds[0]?.element?.index).toBe(2);
+  });
+  it("accepts a verbatim leaf under a safe link with a longer accessible name", async () => {
+    const result = await runScene({
+      ...link,
+      target: {
+        ...link.target,
+        name: "[Library 145 books](https://example.org)",
+      },
+      peer: undefined,
+      heading: "new",
+    });
+    expect(result.fast).toBe(0);
+    expect(result.sent[0]?.cmds[0]?.element?.index).toBe(2);
+  });
   const misses: Record<string, Scene> = {
+    "overlapping sibling": { extra: group },
+    "foreign parent": {
+      target: { ...link.target, parent_n: 3 },
+      extra: { ...group, window_id: 87 },
+    },
+    "missing parent": {
+      target: { ...link.target, parent_n: 77 },
+      extra: group,
+    },
+    cycle: {
+      target: { ...link.target, parent_n: 3 },
+      extra: { ...group, parent_n: 2 },
+    },
+    "dangerous owner": {
+      target: { ...link.target, name: "Library delete account" },
+    },
+    "unowned text": { extra: { ...link.extra, parent_n: undefined } },
+    "similar name without matching leaf": {
+      target: { ...link.target, name: "Library 145 books" },
+      extra: undefined,
+    },
     "pre-existing ambiguous heading": { peer: undefined, heading: "existing" },
     "different browser": { goal: "点击一下Safari浏览器上的Library" },
     "two links": {

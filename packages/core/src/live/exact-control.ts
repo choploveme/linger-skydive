@@ -61,15 +61,18 @@ export function exactControlLabel(
   }
   name = name.replace(/^(?:呃|嗯)\s*,?\s*/u, "").trim();
   if (request.startsWith("切")) name = name.replace(/^(?:那个|这个)\s*/u, "");
-  if (
-    !/^[\p{L}\p{N}][\p{L}\p{N} _-]{0,47}$/u.test(name) ||
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} _-]{0,47}$/u.test(name) || unsafeLabel(name))
+    return;
+  return name;
+}
+
+function unsafeLabel(name: string) {
+  return (
     isSensitiveOperation(name) ||
     /然后|接着|同时|再点|并|之后|顺便|取消|删除|支付|购买|转账|退出|重置|清空|提交|发送|确认|卸载|\b(?:and|then|or|cancel|delete|buy|pay|submit|confirm|erase|reset|remove|install|quit|send|sign out|log out)\b/u.test(
       name,
     )
-  )
-    return;
-  return name;
+  );
 }
 
 function label(el: AxElementEntry): string {
@@ -127,10 +130,15 @@ export function isControlText(
 ): boolean {
   return (
     el.role === "AXStaticText" &&
+    el.parent_n === owner.n &&
     el.window_id === owner.window_id &&
     el.actions.every((a) => a === "AXShowMenu" || a === "AXScrollToVisible") &&
     inside(el.bounds, owner.bounds) &&
-    label(el) === label(owner)
+    (label(el) === label(owner) ||
+      (owner.role === "AXLink" &&
+        !!label(el) &&
+        label(owner).startsWith(label(el) + " ") &&
+        !unsafeLabel(label(owner))))
   );
 }
 
@@ -155,24 +163,51 @@ function surface(
   return win?.window_id && win.window_id > 0 ? win : undefined;
 }
 
+// Only containing ancestors can explain an overlapping AXPress. A sibling
+// overlay, a detached node or an ambiguous table must still block delivery.
+function ancestry(target: AxElementEntry, byId: Map<number, AxElementEntry>) {
+  const ancestors = new Set<AxElementEntry>();
+  let node = target;
+  while (node.role !== "AXWindow" && node.parent_n !== undefined) {
+    const parent = byId.get(node.parent_n);
+    if (
+      !parent ||
+      parent === target ||
+      ancestors.has(parent) ||
+      parent.window_id !== target.window_id
+    )
+      return;
+    ancestors.add(parent);
+    node = parent;
+  }
+  return ancestors;
+}
+
 function uniqueControl(
   name: string,
   win: AxElementEntry,
   rect: Rect,
   ax: AxElementsData,
 ): Control | undefined {
+  const byId = new Map(ax.elements.map((el) => [el.n, el]));
+  if (byId.size !== ax.elements.length) return;
   let target: AxElementEntry | undefined;
   for (const el of ax.elements) {
-    if (el === win || el.role === "AXStaticText" || label(el) !== name)
-      continue;
+    if (el === win || label(el) !== name) continue;
+    const candidate =
+      el.role === "AXStaticText" && el.parent_n !== undefined
+        ? byId.get(el.parent_n)
+        : el;
     if (
-      target ||
-      (el.role !== "AXTab" &&
-        el.role !== "AXLink" &&
-        el.role !== "AXRadioButton")
+      !candidate ||
+      (candidate !== el && !isControlText(el, candidate)) ||
+      (target && target !== candidate) ||
+      (candidate.role !== "AXTab" &&
+        candidate.role !== "AXLink" &&
+        candidate.role !== "AXRadioButton")
     )
       return;
-    target = el;
+    target = candidate;
   }
   if (
     !target ||
@@ -183,14 +218,27 @@ function uniqueControl(
     target.is_default
   )
     return;
+  const ancestors = ancestry(target, byId);
+  if (!ancestors) return;
   const [l, t, w, h] = target.bounds,
     cx = l + w / 2,
     cy = t + h / 2;
   for (const el of ax.elements) {
     if (el === target) continue;
-    if (el.n === target.n) return;
     if (el === win || isControlText(el, target)) continue;
     if (label(el) === name) return;
+    if (
+      el.role === "AXGroup" &&
+      ancestors.has(el) &&
+      inside(target.bounds, el.bounds) &&
+      !el.is_cancel &&
+      !el.is_default &&
+      !unsafeLabel(label(el)) &&
+      el.actions.every((a) =>
+        ["AXPress", "AXScrollToVisible", "AXShowMenu"].includes(a),
+      )
+    )
+      continue;
     const [x, y, width, height] = el.bounds;
     if (
       cx >= x &&

@@ -704,6 +704,8 @@ export interface AxElementEntry {
   readonly window_id?: number;
   /** Native-only proof for the current snapshot, never derived from model text. */
   readonly is_focused_editable?: boolean;
+  /** Nearest emitted ancestor in this table, never a cross-frame reference. */
+  readonly parent_n?: number;
   /** Snapshot-local toolbar radio group, before empty AX wrappers are removed. */
   readonly selection_group?: number;
   readonly is_selectable_row?: boolean;

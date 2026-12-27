@@ -465,6 +465,25 @@ final class ObservationTests: XCTestCase {
         XCTAssertEqual(published, ["table-1", "table-12"])
     }
 
+    func testLinkKeepsOnlyARealDistinctTitle() throws {
+        let title = AXRawNode(role: "AXStaticText", name: "Library", bounds: [30, 20, 80, 20], sourceIndex: 2)
+        func link(_ label: String) -> AXRawNode {
+            AXRawNode(role: "AXLink", name: label, bounds: [20, 10, 100, 60], actions: ["AXPress"],
+                      children: [title], sourceIndex: 1)
+        }
+        let extended = try XCTUnwrap(AXTreeCompactor.compact(root: link("Library 140 entries")))
+        XCTAssertEqual(extended.children.first?.sourceIndex, 2)
+        let leaf = AXRawNode(role: "AXStaticText", name: "", value: "Library", bounds: title.bounds, sourceIndex: 9)
+        let wrapper = AXRawNode(role: "AXGroup", name: "", children: [leaf])
+        let wrapped = AXRawNode(role: "AXLink", name: "Library 140 entries", bounds: [20, 10, 100, 60],
+                                actions: ["AXPress"], children: [wrapper], sourceIndex: 1)
+        let compacted = try XCTUnwrap(AXTreeCompactor.compact(root: wrapped))
+        XCTAssertEqual(compacted.children.first?.name, "Library")
+        XCTAssertEqual(compacted.children.first?.sourceIndex, 9)
+        XCTAssertEqual(AXTreeCompactor.compact(root: link("Library"))?.children.count, 0)
+        XCTAssertEqual(AXTreeCompactor.compact(root: link("LibraryPlus"))?.children.count, 0)
+    }
+
     func testViewChoicesOnlyRefreshOnCurrentCompleteScans() throws {
         var queue = AXObservationQueue()
         let entry = AXElementEntry(n: 1, role: "AXRadioButton", name: "Board", value: "0",
