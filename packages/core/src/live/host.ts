@@ -1061,9 +1061,6 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#frameStore.sampleMotionAsync(frames, max),
       tokenBudgetGuard,
       isServerIdle: (signal) => this.#probeServerLoadsIdle(signal),
-      onAotCompaction: () => {
-        this.#metrics.increment("prefills");
-      },
       onSoftPauseAutoResume: () => {
         this.#releaseSpeechHold();
       },
