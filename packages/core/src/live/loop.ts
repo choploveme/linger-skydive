@@ -1889,10 +1889,7 @@ export class LiveLoop {
         if (this.#ledger.rolloverIfIdle()) {
           this.#metrics?.increment("evictions");
         }
-        if (this.#ledger.needsPrefill && this.#params.prefillOnRollover) {
-          this.#startBackgroundPrefill();
-          startedPrefill = true;
-        }
+        startedPrefill = this.#maybeStartBackgroundPrefill();
       }
     }
 
@@ -2385,7 +2382,7 @@ export class LiveLoop {
             coordinateSpace: coordSpace,
             surfaceMode,
           });
-          appendOptions = { pinned: true, tag: "first_task", ts: stepTs };
+          appendOptions = { tag: "first_task", ts: stepTs };
         } else {
           userText = newTaskTurn({
             ts: stepTs,
@@ -5582,11 +5579,9 @@ export class LiveLoop {
           !ac.signal.aborted &&
           !this.#closed &&
           this.#state === "idle" &&
-          this.#activeRun === undefined &&
-          this.#ledger.needsPrefill &&
-          this.#params.prefillOnRollover
+          this.#activeRun === undefined
         ) {
-          this.#startBackgroundPrefill();
+          this.#maybeStartBackgroundPrefill();
         }
       }
       return result.compactedImages > 0;
@@ -5734,11 +5729,16 @@ export class LiveLoop {
     }
   }
 
-  #startBackgroundPrefill(): void {
+  #maybeStartBackgroundPrefill(): boolean {
+    if (!this.#params.prefillOnRollover) return false;
+    // A new input can cancel either template. Retrying the batch on every
+    // append would compete with foreground requests for the same prefix.
+    const epoch = this.#ledger.takePrefillRequest();
+    if (epoch === undefined) return false;
+
     this.#cancelPrefill();
     const ac = new AbortController();
     this.#prefillAbort = ac;
-    const epoch = this.#ledger.prefixEpoch;
     const messages = this.#ledger.messages();
     const sessionId = this.#sessionId;
 
@@ -5749,7 +5749,6 @@ export class LiveLoop {
           sessionId,
         });
         if (!ac.signal.aborted && this.#ledger.prefixEpoch === epoch) {
-          this.#ledger.markPrefilled();
           this.#metrics?.increment("prefills");
         }
       } catch {
@@ -5760,5 +5759,6 @@ export class LiveLoop {
         }
       }
     })();
+    return true;
   }
 }

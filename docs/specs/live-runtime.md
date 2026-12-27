@@ -142,18 +142,29 @@ imported from `planner-loop`.
   `messages()`, `messagesWithEphemeralUser(text, frames)` (returns the full
   list plus an extra user turn **without** committing it), `commitEphemeral()`.
 - Token estimate = text chars/3.5 (CJK char = 1 token) + 900 per image.
-- Pinned prefix zone: system prompt + the first task's opening pair (initial
-  screenshot + its reply) is never evicted.
+- LiveLoop pins only the system prompt. The first screenshot follows the same
+  pruning rules as later screenshots, and the opening pair can be summarized.
 - Eviction: when estimate ≥ 0.90 × budget before a call, drop oldest unpinned
   middle pairs down to 0.50 × budget and insert/update **one** compact summary
   pair right after the pinned zone (timestamps + action lines only, no images).
   Eviction happens **only** at these watermarks (hysteresis) so the prefix stays
   stable between evictions.
-- Idle rollover: after a task ends, if estimate ≥ 0.85 × budget, compact to
-  target and schedule a background prefill call (max_tokens=1) of the new
-  prefix; cancel it when new input arrives.
-- Remote (non-loopback, non-RFC1918) endpoints: after a task, if > 6 images are
-  attached, strip images from all but the 3 most recent image-bearing turns.
+- After a task ends, compact to the target if projected usage reaches 85% of
+  the input budget. Below that watermark the local idle path prunes above
+  8 images, keeping the latest 4 image-bearing turns by default.
+- A prefix rewrite can queue one background prefill batch per `prefixEpoch`.
+  Idle rollover and idle frame compaction share this queue. Dispatch consumes
+  the request before either template starts (max_tokens=1 per template).
+  On local dual-template endpoints, LiveLoop warms Fast first. Slow starts
+  only after Fast completes if the batch is still active and the endpoint
+  still supports distinct templates. New input cancels the batch.
+  After a cancellation or failure, the next foreground request computes any
+  missing prefix. Appending turns alone never requeues the batch. The
+  `prefills` counter increments only when an uncancelled batch finishes
+  while its epoch is still current.
+- Remote endpoints also run a separate post-task pruning pass before idle
+  rollover. By default it triggers above 12 images and keeps up to 4 recent
+  image-bearing turns.
 - Record per-call usage (`prompt_tokens`, `cached_tokens` /
   `prompt_tokens_details.cached_tokens`, `completion_tokens`) for cache-hit
   metrics.
@@ -241,7 +252,7 @@ time with ms):
 
 | Turn kind                    | Must contain                                                                                                                                                                                                                                                                                     |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| first task of session        | request + source (`voice`/`text`), initial frame seq, resolution note, `Step: 1/36`, fast output contract reminder; this pair is **pinned**                                                                                                                                                      |
+| first task of session        | request + source (`voice`/`text`), initial frame seq, resolution note, `Step: 1/36`, fast output contract reminder                                                                                                                                                                               |
 | new task                     | `New user request (source)`, resolution note, step                                                                                                                                                                                                                                               |
 | fast continuation            | `Goal`, resolution note, `Step: n/36 (fast b/12)`, `Previous action:` summary with `OK`/`ERR(code)` per line and crosshair landing point, optional motion note (`k chronological frames: seq=…@ts -> …; last image is current`), stale-frame warning (§9.5), live stream notes, active plan line |
 | after slow decision          | `Goal`, resolution, step, "screen updated while planning" note if frames were captured, live notes, `Execute the planner's next_action_plan: …`, recalled excerpts block if any                                                                                                                  |
@@ -596,7 +607,7 @@ results). Required cases:
    capped at 12.
 9. Cancel mid-stream: assistant commit contains executed lines +
    `# interrupted by user`; `release all` sent.
-10. Eviction at 0.90 → 0.50 with pinned zone intact and one summary pair.
+10. Eviction at 0.90 → 0.50 with the system prompt intact and one summary pair.
 11. Provider profile: `http://192.168.10.118:3425/v1` ⇒ `local-vllm`.
 12. Lease: one acquire per task, zero heartbeats; `stale_lease_epoch` ⇒
     re-acquire + single resend.
