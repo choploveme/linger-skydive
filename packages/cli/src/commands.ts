@@ -7,6 +7,7 @@ import {
   BINARY_KIND_JPEG,
   FakeModelAdapter,
   LiveSkydiveHost,
+  voiceIntentFromEnv,
   SkydiveControlClient,
   StdioCompanionTransport,
   buildProvisionModelConfig,
@@ -645,6 +646,7 @@ export async function runServe(
   let requestGracefulShutdown: (() => void) | undefined;
 
   const engine = new LiveSkydiveHost({
+    voiceIntent: voiceIntentFromEnv(env),
     ...storageConfig,
     ...(stdioTransport ? { transport: stdioTransport } : {}),
     allowHardwareVerifiedSpeakerFullDuplex: Boolean(
