@@ -82,6 +82,14 @@ export interface LiveCommand {
   verb: string;
   kind: LiveCommandKind;
   args: Record<string, LiveCommandArgValue>;
+  /** Local control commands cannot degrade into an unbound coordinate click. */
+  readonly exactControl?: {
+    readonly tableId: string;
+    readonly role: "AXTab" | "AXLink" | "AXRadioButton";
+    readonly index: number;
+    readonly seq: number;
+    readonly pid: number;
+  };
   /** The original (normalised) source line. */
   raw: string;
 }
@@ -128,6 +136,19 @@ export interface LiveActionResult {
 }
 
 export interface LiveExecutor {
+  planExactControl?(
+    goal: string,
+    frame: LiveFrame,
+  ):
+    | {
+        command: LiveCommand;
+        waitForPostAx: (
+          latest: () => LiveFrame | undefined,
+          signal: AbortSignal,
+        ) => Promise<void>;
+        verified: (frame: LiveFrame) => boolean;
+      }
+    | undefined;
   /** Optional, synchronous, evidence-bound proposal for an explicit wheel gesture. */
   prepareScroll?(
     goal: string,

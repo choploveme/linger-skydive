@@ -782,6 +782,10 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
     case "ax.elements": {
       assertFields(
         typeof d.table_id === "string" &&
+          (d.arrived_from === undefined ||
+            (isRecord(d.arrived_from) &&
+              typeof d.arrived_from.table_id === "string" &&
+              isNonNegativeSafeInt(d.arrived_from.index))) &&
           (d.chain_id === undefined || typeof d.chain_id === "string") &&
           (d.is_keyframe === undefined || isBoolean(d.is_keyframe)) &&
           isFiniteNumber(d.frame_seq) &&
@@ -813,6 +817,9 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
             ) &&
             (el.is_focused_editable === undefined ||
               isBoolean(el.is_focused_editable)) &&
+            (el.parent_n === undefined || isNonNegativeSafeInt(el.parent_n)) &&
+            (el.selection_group === undefined ||
+              isNonNegativeSafeInt(el.selection_group)) &&
             (el.is_selectable_row === undefined ||
               isBoolean(el.is_selectable_row)) &&
             (el.is_default === undefined || isBoolean(el.is_default)) &&

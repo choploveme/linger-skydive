@@ -112,6 +112,7 @@ public final class DynamicSPI: @unchecked Sendable {
         kAXIdentifierAttribute as String,
         kAXEnabledAttribute as String,
         kAXFocusedAttribute as String,
+        kAXSelectedAttribute as String, // Boolean only. Never AXSelectedText.
         kAXPositionAttribute as String,
         kAXSizeAttribute as String,
         kAXChildrenAttribute as String,

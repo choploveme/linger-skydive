@@ -755,6 +755,10 @@ export interface AxElementEntry {
   readonly window_id?: number;
   /** Native-only proof for the current snapshot, never derived from model text. */
   readonly is_focused_editable?: boolean;
+  /** Nearest emitted ancestor in this table, never a cross-frame reference. */
+  readonly parent_n?: number;
+  /** Snapshot-local toolbar radio group, before empty AX wrappers are removed. */
+  readonly selection_group?: number;
   /** Native AXScrollBar position, normalized to [0,1] for this pane only. */
   readonly scroll_x?: number;
   readonly scroll_y?: number;
@@ -766,6 +770,8 @@ export interface AxElementEntry {
 }
 
 export interface AxElementsData {
+  /** Same-window document arrival for one previously bound AXLink. No URL. */
+  readonly arrived_from?: { readonly table_id: string; readonly index: number };
   readonly table_id: string;
   readonly chain_id?: string;
   readonly is_keyframe?: boolean;

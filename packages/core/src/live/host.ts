@@ -4011,6 +4011,25 @@ export class LiveSkydiveHost extends EventEmitter {
     return false;
   }
 
+  #canActOnControl(): boolean {
+    if (
+      this.#speechHeld ||
+      this.#nativeComputerHeld ||
+      this.#privacyHoldActive ||
+      this.#screenSuspended ||
+      this.#pendingSpeechSeq !== undefined ||
+      this.#settings.mode !== "drive"
+    )
+      return false;
+    const { known, status } = this.#resolveEffectivePermissions();
+    return (
+      known &&
+      !status.relaunch_required &&
+      status.screen_recording === "granted" &&
+      status.accessibility === "granted"
+    );
+  }
+
   #wrapExecutorForFastStepGuard(baseExecutor: LiveExecutor): LiveExecutor & {
     readonly hasHeldInput: boolean;
     hasHighConfidenceAxHit(
@@ -4036,6 +4055,24 @@ export class LiveSkydiveHost extends EventEmitter {
         typeof ext.hasHighConfidenceAxHit === "function"
           ? ext.hasHighConfidenceAxHit(cmd, frame)
           : false,
+      planExactControl: (goal, frame) => {
+        if (this.#customExecutor || !this.#canActOnControl()) return;
+        const plan = this.#executor.planExactControl(goal, frame);
+        if (!plan) return;
+        this.#beginFastStep();
+        const epoch = this.#liveSpeechEpoch;
+        const hold = this.#speechHoldEpoch;
+        const current = () =>
+          this.#canActOnControl() &&
+          this.#liveSpeechEpoch === epoch &&
+          this.#speechHoldEpoch === hold;
+        return {
+          command: plan.command,
+          waitForPostAx: (latest, signal) =>
+            plan.waitForPostAx(() => (current() ? latest() : undefined), signal),
+          verified: (after) => current() && plan.verified(after),
+        };
+      },
       beginTask: () => {
         baseExecutor.beginTask();
       },
@@ -4239,6 +4276,10 @@ export class LiveSkydiveHost extends EventEmitter {
             }
           }
 
+          // A one-frame control choice must not survive a speech hold.
+          if (cmd.exactControl && !this.#canActOnControl()) {
+            preemptReason = "control_context_changed";
+          }
           if (
             preemptReason === undefined &&
             this.#speechHeld &&

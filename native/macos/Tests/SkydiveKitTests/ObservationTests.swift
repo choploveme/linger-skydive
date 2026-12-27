@@ -465,6 +465,68 @@ final class ObservationTests: XCTestCase {
         XCTAssertEqual(published, ["table-1", "table-12"])
     }
 
+    func testNavigationReceiptIsTransientAndContainsNoAddress() throws {
+        let ref = ElementRef(tableId: "t1", index: 2)
+        let from = try XCTUnwrap(URL(string: "https://example.org/"))
+        let to = try XCTUnwrap(URL(string: "https://example.org/guide"))
+        let proof = try XCTUnwrap(AXLinkArrival(ref: ref, pid: 7, from: from, to: to, now: 1))
+        XCTAssertTrue(proof.matches(to, pid: 7, now: 2))
+        let directory = try XCTUnwrap(URL(string: "https://example.org/guide/"))
+        XCTAssertTrue(proof.matches(directory, pid: 7, now: 2))
+        for path in ["guide//", "guide/other", "Guide", "guide?q=1", "guide#x"] {
+            let other = try XCTUnwrap(URL(string: "https://example.org/" + path))
+            XCTAssertFalse(proof.matches(other, pid: 7, now: 2))
+        }
+        XCTAssertFalse(proof.matches(from, pid: 7, now: 2))
+        XCTAssertFalse(proof.matches(to, pid: 9, now: 2))
+        XCTAssertFalse(proof.matches(to, pid: 7, now: 6))
+        for s in ["https://example.org/", "https://u@example.org/a", "file:///a",
+                  "https://example.org/guide?q=1", "https://example.org/guide#x"] {
+            let dest = try XCTUnwrap(URL(string: s))
+            XCTAssertNil(AXLinkArrival(ref: ref, pid: 7, from: from, to: dest, now: 1))
+        }
+        let snapshot = AXSnapshotResult(tableId: "t2", frameSeq: 2, targetBundleID: "app",
+                                        targetPID: 7, truncated: false, elements: [], arrivedFrom: proof.ref)
+        let receipt = try XCTUnwrap(snapshot.toJSONObject()["arrived_from"])
+        XCTAssertEqual(receipt, .object(["table_id": .string("t1"), "index": .int(2)]))
+    }
+
+    func testLinkKeepsOnlyARealDistinctTitle() throws {
+        let title = AXRawNode(role: "AXStaticText", name: "Library", bounds: [30, 20, 80, 20], sourceIndex: 2)
+        func link(_ label: String) -> AXRawNode {
+            AXRawNode(role: "AXLink", name: label, bounds: [20, 10, 100, 60], actions: ["AXPress"],
+                      children: [title], sourceIndex: 1)
+        }
+        let extended = try XCTUnwrap(AXTreeCompactor.compact(root: link("Library 140 entries")))
+        XCTAssertEqual(extended.children.first?.sourceIndex, 2)
+        let leaf = AXRawNode(role: "AXStaticText", name: "", value: "Library", bounds: title.bounds, sourceIndex: 9)
+        let wrapper = AXRawNode(role: "AXGroup", name: "", children: [leaf])
+        let wrapped = AXRawNode(role: "AXLink", name: "Library 140 entries", bounds: [20, 10, 100, 60],
+                                actions: ["AXPress"], children: [wrapper], sourceIndex: 1)
+        let compacted = try XCTUnwrap(AXTreeCompactor.compact(root: wrapped))
+        XCTAssertEqual(compacted.children.first?.name, "Library")
+        XCTAssertEqual(compacted.children.first?.sourceIndex, 9)
+        XCTAssertEqual(AXTreeCompactor.compact(root: link("Library"))?.children.count, 0)
+        XCTAssertEqual(AXTreeCompactor.compact(root: link("LibraryPlus"))?.children.count, 0)
+    }
+
+    func testViewChoicesOnlyRefreshOnCurrentCompleteScans() throws {
+        var queue = AXObservationQueue()
+        let entry = AXElementEntry(n: 1, role: "AXRadioButton", name: "Board", value: "0",
+                                   bounds: [20, 32, 42, 15], actions: ["AXPress"], selectionGroup: 4)
+        func choice(_ seq: UInt64) -> AXSnapshotResult {
+            AXSnapshotResult(tableId: "t\(seq)", frameSeq: seq, targetBundleID: "app", targetPID: 21,
+                             truncated: false, elements: [entry])
+        }
+        let first = try XCTUnwrap(queue.enqueue(frameSeq: 1, captureMs: 1, target: foreground))
+        XCTAssertTrue(queue.accept(choice(1), for: first))
+        let late = try XCTUnwrap(queue.enqueue(frameSeq: 2, captureMs: 2, target: foreground))
+        let now = try XCTUnwrap(queue.enqueue(frameSeq: 3, captureMs: 3, target: foreground))
+        XCTAssertFalse(queue.accept(choice(2), for: late))
+        XCTAssertTrue(queue.accept(choice(3), for: now))
+        XCTAssertFalse(queue.accept(choice(3), for: now))
+    }
+
     func testScrollRevalidationReferencesOnlyTheCurrentUnchangedTable() throws {
         var queue = AXObservationQueue()
         func table(_ seq: UInt64, _ y: Double) -> AXSnapshotResult {

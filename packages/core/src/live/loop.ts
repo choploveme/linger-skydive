@@ -2456,10 +2456,26 @@ export class LiveLoop {
         executionFrame
           ? this.#executor.prepareScroll?.(effectiveGoal, executionFrame)
           : undefined;
-      const shouldSkip4KRoiZoom = skipNext4KRoiZoom;
+      // A synchronous first-step proposal only. A miss has no extra frame
+      // wait and goes straight to the regular Fast / Slow path.
+      const control =
+        !scroll &&
+        step === 1 &&
+        !this.#softPaused &&
+        !drainedNotes.length &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#goalAmendments.length &&
+        this.#params.reflectMode === "smart" &&
+        executionFrame &&
+        stepTs - executionFrame.ts < this.#params.finalVoiceFrameReuseMs &&
+        this.#frames.latest()?.seq === executionFrame.seq
+          ? this.#executor.planExactControl?.(effectiveGoal, executionFrame)
+          : undefined;
+      const localCommand = scroll?.command ?? control?.command;
+      const shouldSkip4KRoiZoom = skipNext4KRoiZoom || !!control;
       skipNext4KRoiZoom = false;
       const stepRes = await this.#runFastStep({
-        ...(scroll ? { localCommand: scroll.command } : {}),
+        ...(localCommand ? { localCommand } : {}),
         handle,
         step,
         taskStartedAt,
@@ -2680,7 +2696,7 @@ export class LiveLoop {
       }
 
       const stepHadPreempted =
-        (!scroll && this.#model.lastStepPreempted === true) ||
+        (!localCommand && this.#model.lastStepPreempted === true) ||
         stepRes.results.some((r) => r.preempted === true);
       const onlyWaits =
         !stepHadPreempted &&
@@ -2884,6 +2900,64 @@ export class LiveLoop {
         }
       } else if (!hasGuiAction) {
         consecutiveWaitSteps = 0;
+      }
+
+      if (
+        control &&
+        postFrame &&
+        !prevStale &&
+        !stepHadError &&
+        !stepHadPreempted &&
+        succeededGuiResults.length === 1 &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#goalAmendments.length &&
+        !this.#softPaused &&
+        !signal.aborted
+      ) {
+        await control.waitForPostAx(
+          () =>
+            !this.#hasPendingLiveSpeech &&
+            !this.#goalAmendments.length &&
+            !this.#softPaused
+              ? this.#frames.latest()
+              : undefined,
+          signal,
+        );
+        const latest = this.#frames.latest();
+        if (latest && latest.seq > postFrame.seq) postFrame = latest;
+      }
+      if (
+        control &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#goalAmendments.length &&
+        !signal.aborted
+      ) {
+        const observed =
+          control.command.verb === "done" ? this.#frames.latest() : postFrame;
+        const confirmed =
+          !stepHadPreempted &&
+          !this.#softPaused &&
+          !prevStale &&
+          !stepHadError &&
+          (control.command.verb === "done"
+            ? stepRes.sawDone
+            : succeededGuiResults.length === 1) &&
+          observed &&
+          observed.seq === this.#frames.latest()?.seq &&
+          control.verified(observed);
+        this.#logger?.info("skydive.live.exact_control", {
+          taskId: handle.taskId,
+          role: control.command.exactControl?.role ?? "AXTab",
+          confirmed: !!confirmed,
+        });
+        if (confirmed) return { steps: step, status: "completed" };
+        // The click may already have landed. Never replay it against the
+        // original screenshot or credit a bare successful transport receipt.
+        return {
+          steps: step,
+          status: "failed",
+          reason: guiResults[0]?.error ?? "control_effect_unconfirmed",
+        };
       }
 
       // Combine chronological live frames + post-action frame (never rewind `currentFrame`).
@@ -3832,6 +3906,19 @@ export class LiveLoop {
           command: effectiveCmd,
           step,
         });
+
+        // Dispatch observers can synchronously stop or amend a task.
+        if (
+          cmd.exactControl &&
+          (signal.aborted ||
+            this.#softPaused ||
+            this.#hasPendingLiveSpeech ||
+            this.#goalAmendments.length ||
+            !input.executionFrame ||
+            this.#clock() - input.executionFrame.ts >=
+              this.#params.finalVoiceFrameReuseMs)
+        )
+          break;
 
         const res = await this.#executor.execute(
           effectiveCmd,

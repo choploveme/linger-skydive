@@ -54,6 +54,15 @@ import {
   type SafetyVerdict,
 } from "../safety/safety-gate.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
+import {
+  exactControl,
+  exactControlLabel,
+  permitsControl,
+  selectedControl,
+  controlEvidence,
+  isControlText,
+} from "./exact-control.js";
+import { parseLiveCommand } from "./grammar.js";
 import { planExplicitScroll, sameScrollSurface } from "./explicit-scroll.js";
 import type { LiveMetrics } from "./metrics.js";
 import { LIVE_PARAMS } from "./params.js";
@@ -715,10 +724,12 @@ function hitTestAxControlsDirect(
   ax: AxElementsData,
   gx: number,
   gy: number,
+  owner?: AxElementEntry,
 ): AxElementEntry | undefined {
   let best: { readonly el: AxElementEntry; readonly area: number } | undefined;
   for (const el of ax.elements) {
-    if (!isClickableAxControl(el)) continue;
+    if (!isClickableAxControl(el) || (owner && isControlText(el, owner)))
+      continue;
     const [bx, by, bw, bh] = el.bounds;
     if (gx >= bx && gx <= bx + bw && gy >= by && gy <= by + bh) {
       const area = bw * bh;
@@ -1010,6 +1021,9 @@ export class CompanionExecutor implements LiveExecutor {
 
   #latestMeta: MediaFrameMetaData | undefined;
   #latestAx: AxElementsData | undefined;
+  // One-use local binding. Any new observation invalidates the old reference,
+  // even if its producer reused frame sequence, table id and element index.
+  #controlBinding: LiveCommand["exactControl"];
   #everReceivedAx = false;
   readonly #axByCompanionSeq = new Map<number, AxElementsData>();
   #secureInputFlag = false;
@@ -1277,6 +1291,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onFrameMeta(meta: MediaFrameMetaData): void {
+    this.#controlBinding = undefined;
     this.#secureInputFlag = Boolean(meta.secure_input);
     if (this.#pendingConfirm) {
       const pending = this.#pendingConfirm;
@@ -1363,6 +1378,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onAxElements(ax: AxElementsData): void {
+    this.#controlBinding = undefined;
     if (isProtectedBundleId(ax.target_bundle_id)) return;
     const sanitized = sanitizeAxElements(ax);
     this.#everReceivedAx = true;
@@ -1391,6 +1407,161 @@ export class CompanionExecutor implements LiveExecutor {
         notify();
       }
     }
+  }
+
+  planExactControl(goal: string, frame: LiveFrame) {
+    if (
+      this.#targetOs !== "macos" ||
+      this.#getMode() !== "drive" ||
+      this.hasPendingConfirmation ||
+      this.#heldModifiers.size ||
+      this.#mouseHeld ||
+      !this.#transport.isClientConnected
+    )
+      return;
+    const name = exactControlLabel(goal, this.#latestMeta?.frontmost_app);
+    if (!name) return;
+    const meta = this.#latestMeta,
+      ax = this.captureCoalescedClickBaseline(frame)?.ax;
+    if (!meta || !ax) return;
+    const control = exactControl(name, frame, meta, ax);
+    if (!control) return;
+    const [left, top, w, h] = control.bounds;
+    const [x, y] = this.#unprojectGlobalPoint(left + w / 2, top + h / 2, frame);
+    const norm = this.#getCoordinateSpace() === "norm1000";
+    const click = parseLiveCommand(
+      "click " +
+        (norm ? Math.round((1000 * x) / frame.width) : x) +
+        " " +
+        (norm ? Math.round((1000 * y) / frame.height) : y),
+    );
+    if (!click) return;
+    const binding = {
+      tableId: ax.table_id,
+      index: control.n,
+      role: control.role,
+      seq: meta.seq,
+      pid: ax.target_pid,
+    };
+    const boundClick = { ...click, exactControl: binding };
+    const built = this.#buildGuiCommands(boundClick, frame);
+    const target = built?.cmds[0]?.element;
+    if (
+      !target ||
+      target.table_id !== ax.table_id ||
+      target.index !== control.n ||
+      !permitsControl(this.assessCommandSafetySync(boundClick, frame, built))
+    )
+      return;
+    const alreadySelected = selectedControl(control);
+    const command: LiveCommand = alreadySelected
+      ? { ...parseLiveCommand("done")!, exactControl: binding }
+      : boundClick;
+    if (!alreadySelected) this.#controlBinding = binding;
+    // Only a still-bound, safe observation can be pending. A different
+    // window, task epoch or permission state must never be retried.
+    const evidence = (after: LiveFrame) => {
+      const next = this.#latestMeta;
+      if (
+        this.#getMode() !== "drive" ||
+        !this.#transport.isClientConnected ||
+        !next ||
+        this.#isSecureInputActive(after) ||
+        next.frame_gen !== meta.frame_gen ||
+        next.display_id !== meta.display_id ||
+        !next.active_display_rect.every(
+          (v, i) => v === meta.active_display_rect[i],
+        ) ||
+        next.exclusion_epoch !== meta.exclusion_epoch ||
+        next.interruption_revision !== meta.interruption_revision ||
+        next.capture_pid !== ax.target_pid ||
+        next.frontmost_bundle_id !== ax.target_bundle_id ||
+        (!alreadySelected && next.seq <= ax.frame_seq)
+      )
+        return "invalid";
+      if (
+        next.seq > after.companionSeq ||
+        (this.#latestAx?.frame_seq ?? -1) < next.seq
+      )
+        return "waiting";
+      const fresh = this.captureCoalescedClickBaseline(after)?.ax;
+      if (
+        !fresh ||
+        fresh.target_pid !== ax.target_pid ||
+        fresh.target_bundle_id !== ax.target_bundle_id
+      )
+        return "invalid";
+      return controlEvidence(control, frame, ax, after, next, fresh);
+    };
+    return {
+      command,
+      waitForPostAx: async (
+        latest: () => LiveFrame | undefined,
+        signal: AbortSignal,
+      ) => {
+        // A burst of paint events must not exhaust the navigation budget
+        // before the destination arrives. Read early, inspect only on timeout.
+        const schedule =
+          control.role === "AXLink" ? [120, 300, 470, 600] : [100, 250, 350];
+        for (const [i, delay] of schedule.entries()) {
+          const deadline = performance.now() + delay;
+          let first = true;
+          while (!signal.aborted && performance.now() < deadline) {
+            const after = latest();
+            if (!after) return;
+            const state = evidence(after);
+            if (state === "confirmed" || state === "invalid") return;
+            const seq = after.companionSeq;
+            if (i > 0 && first) {
+              this.#transport.sendJson("computer.inspect.request", {
+                request_id: this.#randomId(),
+                tier: "standard",
+                ...(state === "waiting" ? { ax_frame_seq: seq } : {}),
+              });
+            }
+            first = false;
+            await this.#waitForPostAx(
+              Math.max(
+                seq + (state === "pending" ? 1 : 0),
+                (this.#latestAx?.frame_seq ?? -1) + 1,
+              ),
+              signal,
+              Math.max(1, deadline - performance.now()),
+            );
+          }
+        }
+      },
+      verified: (after: LiveFrame) => evidence(after) === "confirmed",
+    };
+  }
+
+  async #waitForPostAx(
+    minSeq: number,
+    signal: AbortSignal,
+    delay: number,
+  ): Promise<void> {
+    const pending = () =>
+      !signal.aborted &&
+      (this.#latestAx?.frame_seq ?? -1) <
+        Math.max(minSeq, this.#latestMeta?.seq ?? -1) &&
+      this.#transport.isClientConnected;
+    if (!pending()) return;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.#axUpdateWaiters.delete(check);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const check = () => {
+        if (pending()) this.#axUpdateWaiters.add(check);
+        else done();
+      };
+      const timer = setTimeout(done, delay);
+      timer.unref?.();
+      this.#axUpdateWaiters.add(check);
+      signal.addEventListener("abort", done, { once: true });
+    });
   }
 
   /**
@@ -1948,6 +2119,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onDisconnected(): void {
+    this.#controlBinding = undefined;
     this.#stopLeaseHeartbeatTimer();
     this.#cancelPendingConfirm("companion_disconnected");
     this.#flushAllReceipts("companion_disconnected");
@@ -1967,6 +2139,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   beginTask(): void {
+    this.#controlBinding = undefined;
     this.#safetyGate.beginTurn();
     if (this.#taskActive && this.#taskLease) {
       this.#releaseTaskLease("completed");
@@ -1983,6 +2156,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   async endTask(): Promise<void> {
+    this.#controlBinding = undefined;
     try {
       this.#cancelPendingConfirm("task_ended");
       const sessionId = this.#getSessionId();
@@ -2448,6 +2622,9 @@ export class CompanionExecutor implements LiveExecutor {
     }
     let built = initialBuilt;
 
+    if (cmd.exactControl && cmd.exactControl !== this.#controlBinding) {
+      return this.#finishResult(cmd, startedAt, false, "stale_control_target");
+    }
     const actionId = this.#randomId();
     const safetyVerdict =
       this.assessCommandSafetySync(cmd, frame, built, actionId) ??
@@ -2665,6 +2842,33 @@ export class CompanionExecutor implements LiveExecutor {
       const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
       const cmdsToSend = approvedGrant ? [approvedGrant.command] : built.cmds;
+      // A control chosen locally is valid only for this live AX table. Never
+      // substitute another hit, coordinate fallback, or replay after a nack.
+      const binding = cmd.exactControl;
+      if (
+        binding &&
+        (mode !== "drive" ||
+          this.#getMode() !== "drive" ||
+          !permitsControl(safetyVerdict) ||
+          binding !== this.#controlBinding ||
+          this.#latestMeta?.seq !== binding.seq ||
+          this.#latestMeta.frame_gen !== frame?.frameGen ||
+          this.#latestMeta.capture_pid !== binding.pid ||
+          this.#latestAx?.frame_seq !== binding.seq ||
+          this.#latestAx.table_id !== binding.tableId ||
+          this.#isSecureInputActive(frame) ||
+          cmdsToSend.length !== 1 ||
+          cmdsToSend[0]?.element?.table_id !== binding.tableId ||
+          cmdsToSend[0].element.index !== binding.index)
+      ) {
+        return this.#finishResult(
+          cmd,
+          startedAt,
+          false,
+          "stale_control_target",
+        );
+      }
+      if (binding) this.#controlBinding = undefined;
       const summary = cmdsToSend.map((c) => c.line).join("; ") || cmd.raw;
       const frameSeq =
         approvedGrant?.frameSeq ??
@@ -2746,6 +2950,7 @@ export class CompanionExecutor implements LiveExecutor {
       const code = receipt.code ?? receipt.error;
 
       if (
+        !binding &&
         !receipt.ok &&
         !localScroll &&
         needsLease &&
@@ -2762,6 +2967,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (
+        !binding &&
         !receipt.ok &&
         !localScroll &&
         !retriedAxFallback &&
@@ -2781,6 +2987,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (
+        !binding &&
         !receipt.ok &&
         !localScroll &&
         !retriedContext &&
@@ -3669,7 +3876,7 @@ export class CompanionExecutor implements LiveExecutor {
         const axMatch =
           options?.skipAxSnap || cmd.verb === "right_click" || button !== "left"
             ? undefined
-            : this.#resolveAxHit(pt.gx, pt.gy);
+            : this.#resolveAxHit(pt.gx, pt.gy, cmd.exactControl);
         if (axMatch) {
           const [bx, by, bw, bh] = axMatch.element.bounds;
           const cx = round2(bx + bw / 2);
@@ -4260,6 +4467,7 @@ export class CompanionExecutor implements LiveExecutor {
   #resolveAxHit(
     gx: number,
     gy: number,
+    binding?: LiveCommand["exactControl"],
   ):
     | { readonly tableId: string; readonly element: AxElementEntry }
     | undefined {
@@ -4283,8 +4491,16 @@ export class CompanionExecutor implements LiveExecutor {
     if (meta && ax.frame_seq !== meta.seq) {
       return undefined;
     }
-    const element = hitTestAxSnapshot(ax, gx, gy, meta);
-    if (!element) return undefined;
+    // Keep the native action bound to the control, not its text descendant.
+    const owner = binding
+      ? ax.elements.find(
+          (el) => el.n === binding.index && el.role === binding.role,
+        )
+      : undefined;
+    const element = binding
+      ? hitTestAxControlsDirect(ax, gx, gy, owner)
+      : hitTestAxSnapshot(ax, gx, gy, meta);
+    if (!element || (binding && element !== owner)) return undefined;
     return { tableId: ax.table_id, element };
   }
 
@@ -5040,7 +5256,9 @@ export class CompanionExecutor implements LiveExecutor {
 
     const pt = parsed.targetPoint;
     const hitClickable =
-      pt !== undefined ? this.#resolveAxHit(pt[0], pt[1])?.element : undefined;
+      pt !== undefined
+        ? this.#resolveAxHit(pt[0], pt[1], cmd.exactControl)?.element
+        : undefined;
     const hitObserved =
       pt !== undefined ? this.#resolveRawAxElementAt(pt[0], pt[1]) : undefined;
     const focusedEditable =
