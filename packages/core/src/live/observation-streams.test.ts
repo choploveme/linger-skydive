@@ -211,9 +211,7 @@ describe("admitted observations", () => {
         slow: string[] = [];
       const joins: number[] = [],
         bases: number[] = [];
-      const model: LiveModel & {
-        joinVisionFrame(session: string, jpeg: Uint8Array): Promise<void>;
-      } = {
+      const model: LiveModel = {
         async joinVisionFrame(_session, jpeg) {
           joins.push(jpeg[0]!);
           if (jpeg[0] === 2 && timing === "during-join") add(latest);

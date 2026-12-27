@@ -210,6 +210,12 @@ export interface LiveSlowCompletion {
 }
 
 export interface LiveModel {
+  /** Optional bounded join before the loop freezes a foreground observation. */
+  joinVisionFrame?(
+    sessionId: string,
+    jpeg: Uint8Array,
+    signal: AbortSignal,
+  ): Promise<void>;
   streamFast(m: ChatMessage[], s: AbortSignal): AsyncIterable<string>;
   completeSlow(m: ChatMessage[], s: AbortSignal): Promise<LiveSlowCompletion>;
   prefill(m: ChatMessage[], s: AbortSignal): Promise<void>;

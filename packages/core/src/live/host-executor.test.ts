@@ -2497,6 +2497,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     const { hostTransport, createCompanionClient } =
       createInMemoryCompanionTransportPair();
 
+    const joined: Uint8Array[] = [];
     let fastCallCount = 0;
     const host = new LiveSkydiveHost({
       transport: hostTransport,
@@ -2505,6 +2506,9 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
         postActionFreshTimeoutMs: 150,
       },
       liveModel: {
+        async joinVisionFrame(_session, jpeg) {
+          joined.push(jpeg);
+        },
         async *streamFast(): AsyncIterable<string> {
           fastCallCount += 1;
           if (fastCallCount === 1) {
@@ -2593,6 +2597,8 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
 
     const latest = host.frameStore.latest();
     expect(latest?.pointerMarker).toEqual([80, 45]);
+    // The Host guard must forward the join for the actual stamped bytes.
+    expect(joined).toContain(latest!.jpeg);
     // Stamped JPEG must differ from the raw unmarked companion JPEG.
     expect(
       Buffer.compare(Buffer.from(latest!.jpeg), Buffer.from(rawPostActionJpeg)),

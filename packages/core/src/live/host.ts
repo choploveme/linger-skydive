@@ -3859,6 +3859,9 @@ export class LiveSkydiveHost extends EventEmitter {
               ext.probeLoadsIdle!(signal),
           }
         : {}),
+      ...(baseModel.joinVisionFrame
+        ? { joinVisionFrame: baseModel.joinVisionFrame.bind(baseModel) }
+        : {}),
       ...(typeof ext.offerVisionFrame === "function"
         ? {
             offerVisionFrame: (frame: VisionCandidate) =>

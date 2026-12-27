@@ -220,11 +220,6 @@ interface ExtendedLiveModel extends LiveModel {
   ): Promise<void>;
   probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
   offerVisionFrame?(frame: VisionCandidate): void;
-  joinVisionFrame?(
-    sessionId: string,
-    jpeg: Uint8Array,
-    signal: AbortSignal,
-  ): Promise<void>;
   prepareActionVision?(sessionId: string): void;
   clearVisionFrames?(): void;
   preencodeFrame?(
@@ -3582,11 +3577,7 @@ export class LiveLoop {
     if (!store?.contains(frame) || frame.secureInput) return frame;
     const selected = store.select(frame);
     const session = this.#sessionId;
-    await (this.#model as ExtendedLiveModel).joinVisionFrame?.(
-      session,
-      selected.jpeg,
-      signal,
-    );
+    await this.#model.joinVisionFrame?.(session, selected.jpeg, signal);
     if (
       signal.aborted ||
       session !== this.#sessionId ||
