@@ -363,6 +363,219 @@ function countMessageImages(msg: ChatMessage | undefined): number {
 // ---------------------------------------------------------------------------
 
 describe("LiveLoop & SlowGear", () => {
+  it.each(["completed", "paused", "plan", "abort", "supplement", "rescue"])(
+    "keeps the same task and ignores a stale Slow %s after new speech",
+    async (scenario) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      const decisions: number[] = [];
+      loop.on((e) => {
+        if (e.type === "slow_decision") decisions.push(e.step);
+      });
+      model.enqueueFast(
+        ['press down\ndone "first"\n'],
+        ['press up\ndone "second"\n'],
+      );
+      if (scenario === "rescue")
+        model.enqueueSlow({ content: "invalid", elapsedMs: 1 });
+      let aborted = false;
+      model.enqueueSlow(async (_, signal) => {
+        if (scenario === "supplement")
+          loop.pushLive({ speech: "new constraint", wakeWait: false });
+        else expect(loop.amendActiveTask("new constraint")).toBe(true);
+        aborted = signal.aborted;
+        if (scenario === "abort") signal.throwIfAborted();
+        // Some transports finish normally even after cancellation.
+        return {
+          content: JSON.stringify({
+            task_completed: scenario === "completed",
+            should_continue: scenario === "plan",
+            next_action_plan: 'say "stale reply"',
+          }),
+          elapsedMs: 10,
+        };
+      });
+      try {
+        const result = await loop.submitTask("Change direction");
+        expect(executor.calls.map((c) => c.command.raw)).toEqual([
+          "press down",
+          "press up",
+        ]);
+        expect(result.status).toBe("completed");
+        expect(executor.beginTaskCalls).toBe(1);
+        expect(aborted).toBe(true);
+        expect(decisions).toEqual([2]);
+        expect(extractMessageText(model.fastRequests[1]?.at(-1))).toContain(
+          "new constraint",
+        );
+        expect(JSON.stringify(model.fastRequests[1])).not.toContain(
+          "stale reply",
+        );
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it.each(["replace", "ignore", "stop", "budget"] as const)(
+    "rechecks a Slow result when a voice decision is still pending (%s)",
+    async (scenario) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        params: { maxStepsPerTask: scenario === "budget" ? 1 : 3 },
+      });
+      const decisions: number[] = [];
+      loop.on((e) => {
+        if (e.type === "slow_decision") decisions.push(e.step);
+      });
+      model.enqueueFast(
+        ['press down\ndone "first"\n'],
+        ['press up\ndone "second"\n'],
+      );
+      let ready!: () => void;
+      const started = new Promise<void>((done) => {
+        ready = done;
+      });
+      let release!: () => void;
+      model.enqueueSlow(async () => {
+        const prior = loop.holdSlowVerdict();
+        release = loop.holdSlowVerdict();
+        prior();
+        loop.pushLive({ frame: makeFrame(2, clock.now), ratio: 0.5 });
+        ready();
+        return {
+          content:
+            '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+          elapsedMs: 1,
+        };
+      });
+      const result = loop.submitTask("move");
+      try {
+        await started;
+        await new Promise<void>((done) => setImmediate(done));
+        expect(decisions).toEqual([]);
+        expect(loop.hasActiveTask).toBe(true);
+        if (scenario === "stop") await loop.stop("user_stop");
+        if (scenario === "replace" || scenario === "budget")
+          loop.amendActiveTask("change direction");
+        release();
+        const event = await result;
+        expect(event.status).toBe(
+          scenario === "stop"
+            ? "cancelled"
+            : scenario === "budget"
+              ? "max_steps"
+              : "completed",
+        );
+        expect(decisions).toEqual(
+          scenario === "ignore" ? [1] : scenario === "replace" ? [2] : [],
+        );
+        expect(executor.calls.map((c) => c.command.raw)).toEqual(
+          scenario === "replace" ? ["press down", "press up"] : ["press down"],
+        );
+      } finally {
+        release?.();
+        await loop.close();
+      }
+    },
+  );
+  it.each(["lease_preempted", "stale_lease_epoch"])(
+    "ends a task after the executor rejects the lease (%s), including queued actions",
+    async (error) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      const executor = new FakeExecutor(clock);
+      executor.onExecute = () => ({ ok: false, error });
+      model.enqueueFast(['scroll 500 500 0 -5\nclick 300 300\ndone "ok"\n']);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      try {
+        const result = await loop.submitTask("scroll the page");
+        expect(executor.calls.map((c) => c.command.verb)).toEqual(["scroll"]);
+        expect(result).toMatchObject({
+          status: "failed",
+          reason: error,
+          steps: 1,
+        });
+        expect(model.slowRequests).toHaveLength(0);
+        expect(executor.endTaskCalls).toBe(1);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it.each(["retype", "new action", "stale frame"])(
+    "does not replay uncertain typing or flush a queued Enter (%s)",
+    async (scenario) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      const executor = new FakeExecutor(clock);
+      const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+      if (scenario === "stale frame")
+        frames.nextFreshQueue.push({ fresh: false, frame: frames.latest() });
+      executor.onExecute = (cmd) =>
+        cmd.verb === "type"
+          ? { ok: false, error: "effect_unknown" }
+          : { ok: true };
+      model.enqueueFast(
+        ['type "draft"\npress Enter\n'],
+        [
+          scenario === "new action"
+            ? 'scroll 500 500 0 -5\ndone "ok"\n'
+            : 'type "draft"\ndone "ok"\n',
+        ],
+      );
+      model.enqueueSlow({
+        content:
+          '{"task_completed":false,"should_continue":true,"next_action_plan":"inspect the current page"}',
+        elapsedMs: 1,
+      });
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      try {
+        const result = await loop.submitTask("fill and continue");
+        expect(executor.calls.map((c) => c.command.verb)).toEqual(
+          scenario === "new action" ? ["type", "scroll"] : ["type"],
+        );
+        if (scenario === "new action") expect(result.status).toBe("completed");
+        else
+          expect(result).toMatchObject({
+            status: "failed",
+            reason: "type_effect_unknown",
+          });
+        if (scenario !== "stale frame")
+          expect(JSON.stringify(model.slowRequests[0])).toContain(
+            "Do not retype",
+          );
+      } finally {
+        await loop.close();
+      }
+    },
+  );
   it("dispatches the first streamed command BEFORE the Fast stream finishes (spec §16.1 case 1)", async () => {
     const clock = new FakeClock();
     const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
@@ -500,6 +713,72 @@ describe("LiveLoop & SlowGear", () => {
         gear: "prefill",
         messages: loop.ledger.messages(),
       });
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("keeps remote image pruning independent from local idle pruning", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const loop = new LiveLoop({
+      model,
+      executor: new FakeExecutor(clock),
+      frames: new FakeFrameSource(clock),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      isRemoteEndpoint: true,
+    });
+    try {
+      for (let i = 1; i <= 13; i += 1) {
+        model.enqueueFast(['say "OK"\ndone "answered"\n']);
+        const task = await loop.submitTask(`Inspect screen ${String(i)}`);
+        expect(task.status).toBe("completed");
+        expect(loop.ledger.stats().attachedImages).toBe(i <= 12 ? i : 4);
+      }
+      expect(loop.ledger.prefixEpoch).toBe(1);
+      expect(
+        loop.ledger.turns.flatMap((t) => t.images.map((img) => img.seq)),
+      ).toEqual([10, 11, 12, 13]);
+      expect(model.prefillCalls).toBe(0);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("cancels a running prefill only when the rendered prompt changes", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const signals: AbortSignal[] = [];
+    model.onPrefill = (_, signal) => {
+      signals.push(signal);
+      return new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    };
+    const loop = new LiveLoop({
+      model,
+      executor: new FakeExecutor(clock),
+      frames: new FakeFrameSource(clock),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    try {
+      loop.ledger.appendUser("First request");
+      loop.ledger.appendAssistant("done");
+      expect(loop.setCustomInstructions("Be concise")).toBe(true);
+      model.enqueueFast(['say "OK"\ndone "answered"\n']);
+      await loop.submitTask("Next request");
+      expect(loop.setCustomInstructions(" Be concise ")).toBe(false);
+      expect(loop.syncTargetPrompt()).toBe(false);
+      expect(signals[0]?.aborted).toBe(false);
+      expect(loop.setCustomInstructions("Give details")).toBe(true);
+      expect(signals[0]?.aborted).toBe(true);
+      expect(loop.ledger.needsPrefill).toBe(true);
+      model.enqueueFast(['say "OK"\ndone "answered"\n']);
+      await loop.submitTask("Follow-up");
+      expect(signals).toHaveLength(2);
+      expect(signals[1]?.aborted).toBe(false);
     } finally {
       await loop.close();
     }

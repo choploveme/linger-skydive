@@ -38,12 +38,14 @@ import {
   parseLiveCommand,
 } from "./grammar.js";
 import {
+  computeMotionKinematics,
   computeRoi512Plan,
   cropJpegRegion,
   DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE,
   detectTargetPatchSwap,
   downscaleJpegWithDimensions,
   extractRoiTargetObjective,
+  formatMotionKinematicsNote,
   parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
   selectRoiZoomProfile,
@@ -240,6 +242,11 @@ interface ActiveRunHandle {
   readonly taskId: string;
   readonly kind: LiveTaskKind;
   readonly abortController: AbortController;
+  // One per Slow request, scoped to the speech it has already seen.
+  reflection?: AbortController;
+  pendingIntent?: Promise<void>;
+  // Only retained during this run. An unknown effect is not a failed write.
+  uncertainText?: Set<string>;
   interruptStatus?: "cancelled" | "superseded";
   interruptReason?: string;
   donePromise: Promise<LiveTaskCompletedEvent>;
@@ -264,6 +271,7 @@ interface FastStepOutcome {
   readonly waitCount: number;
   readonly noopCount: number;
   readonly parseErrorCount: number;
+  readonly parseErrorSamples?: readonly string[];
   readonly sawDone: boolean;
   readonly doneSummary?: string;
   readonly targetChangedAborted?: boolean;
@@ -272,6 +280,7 @@ interface FastStepOutcome {
   readonly escalateReason?: string;
   readonly budgetExceeded?: boolean;
   readonly lastPointerLanding?: readonly [number, number];
+  readonly lastDragStart?: readonly [number, number];
   readonly ttftMs?: number;
 }
 
@@ -307,6 +316,16 @@ function classifyFatalPermissionError(
   const trimmed = error.trim();
   if (!trimmed) return undefined;
   return FATAL_PERMISSION_ERROR_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function isUncertainTyping(result: LiveActionResult): boolean {
+  return (
+    result.command.verb === "type" &&
+    !result.ok &&
+    (result.error === "effect_unknown" ||
+      result.error === "receipt_timeout" ||
+      result.error === "command_result_timeout")
+  );
 }
 
 function isStaleContextError(error: string | undefined): boolean {
@@ -505,6 +524,7 @@ export class LiveLoop {
   #state: LiveLoopState = "idle";
   #lastActionFinishedAt = 0;
   #lastActionFinishedMonoMs: number | undefined;
+  #lastFastStepMs = 550;
   #taskSeq = 0;
   #submissionTicket = 0;
   #activeRun: ActiveRunHandle | undefined;
@@ -891,7 +911,7 @@ export class LiveLoop {
       this.#os = normalizeLiveTargetOs(os);
     }
     if (this.#hasExplicitSystemPrompt) return false;
-    return this.#ledger.setSystemPrompt(
+    const changed = this.#ledger.setSystemPrompt(
       buildLiveSystemPrompt({
         os: this.#os,
         coordinateSpace: this.#getCoordinateSpace(),
@@ -900,6 +920,8 @@ export class LiveLoop {
           : {}),
       }),
     );
+    if (changed) this.#cancelPrefill();
+    return changed;
   }
 
   addWatch(item: string): void {
@@ -983,6 +1005,28 @@ export class LiveLoop {
     }
   }
 
+  /** A final already arrived. Only delay committing a Slow verdict until
+   * the bounded semantic score determines whether it supersedes that verdict.
+   * Never wait for a dependent task to run, or for a second scheduling score. */
+  holdSlowVerdict(): () => void {
+    const handle = this.#activeRun;
+    if (handle?.kind !== "task") return () => {};
+    let resolve!: () => void;
+    const pending = new Promise<void>((done) => {
+      resolve = done;
+    });
+    handle.pendingIntent = pending;
+    const release = () => {
+      handle.abortController.signal.removeEventListener("abort", release);
+      if (handle.pendingIntent === pending) handle.pendingIntent = undefined;
+      resolve();
+    };
+    handle.abortController.signal.addEventListener("abort", release, {
+      once: true,
+    });
+    return release;
+  }
+
   /** Feeds live speech transcripts or motion frames into an active task. */
   pushLive(update: LivePushUpdate): void {
     if (this.#closed) return;
@@ -999,6 +1043,9 @@ export class LiveLoop {
             );
           }
           this.#hasPendingLiveSpeech = true;
+          // An accepted update invalidates just the old verdict. Never abort
+          // the task or renew its action budget when the user steers.
+          this.#activeRun?.reflection?.abort();
           if (update.wakeWait !== false) {
             this.#hasUrgentLiveSpeech = true;
           }
@@ -1387,6 +1434,7 @@ export class LiveLoop {
     this.#lastPreencodedFrameSeq = undefined;
     this.#lastActionFinishedAt = 0;
     this.#lastActionFinishedMonoMs = undefined;
+    this.#lastFastStepMs = 550;
     this.#hasUserRequests = false;
     this.#consecutiveWatchNoops = 0;
     this.#liveFrames = [];
@@ -1764,6 +1812,8 @@ export class LiveLoop {
     this.#liveFrames = [];
     this.#liveNotes = [];
     this.#hasPendingLiveSpeech = false;
+    this.#hasUrgentLiveSpeech = false;
+    this.#goalAmendments = [];
     this.#lastLiveFrameAt = Number.NEGATIVE_INFINITY;
 
     this.#emit({
@@ -1909,7 +1959,8 @@ export class LiveLoop {
 
     // Post-task remote image pruning (§4 & §9.9) — run only on real completed tasks,
     // never on speculative partial probes or proactive screen watches.
-    if (kind === "task" && this.#isRemote()) {
+    const remote = this.#isRemote();
+    if (kind === "task" && remote) {
       this.#ledger.stripImagesForRemote(
         this.#params.remoteImageStripThreshold,
         this.#params.remoteImageKeepTurns,
@@ -1938,7 +1989,7 @@ export class LiveLoop {
       ) {
         shouldScheduleAot = true;
       } else {
-        if (this.#ledger.rolloverIfIdle()) {
+        if (this.#ledger.rolloverIfIdle({ pruneLocalImages: !remote })) {
           this.#metrics?.increment("evictions");
         }
         startedPrefill = this.#maybeStartBackgroundPrefill();
@@ -2355,6 +2406,10 @@ export class LiveLoop {
     let activePlan: string | undefined;
     let recalledSummary: string | undefined;
     let prevExecutedInfos: ExecutedLineInfo[] = [];
+    let prevDragStart: readonly [number, number] | undefined;
+    let prevHeldMovePoint: readonly [number, number] | undefined;
+    let consecutiveSameHeldMoves = 0;
+    let pendingMotionSummary: string | undefined;
     // Keep the landing through a fast done until the corresponding reflection.
     // The frame is an anchor for scope/coordinates, never an extra attachment.
     let lastLanding:
@@ -2399,7 +2454,6 @@ export class LiveLoop {
     const abortedTargetSeqs = new Set<number>();
     const targetAbortState = { count: 0 };
     const burstExecutedAccumulator: ExecutedLineInfo[] = [];
-    this.#goalAmendments = [];
 
     const resolveEffectiveGoal = (): string =>
       this.#goalAmendments.length === 0
@@ -2417,6 +2471,28 @@ export class LiveLoop {
           reason: "budget_exceeded",
         };
       }
+      if (handle.reflection?.signal.aborted) {
+        // Keep receipts and the pending mic notes. Do not carry an obsolete
+        // plan, recall, target or completion into the next Fast request.
+        activePlan = recalledSummary = undefined;
+        justReflected = skipNext4KRoiZoom = false;
+        burst = consecutiveWaitSteps = 0;
+        cycleWindow.clear();
+        burstExecutedAccumulator.length = 0;
+        nextTurnWarnings.push(
+          "A live update superseded the previous assessment. Use the latest input and existing receipts. Do not replay earlier actions.",
+        );
+        const latest = this.#frames.latest();
+        if (
+          latest &&
+          !latest.secureInput &&
+          latest.seq > (currentFrame?.seq ?? 0)
+        ) {
+          currentFrame = latest;
+          pendingFrames = [latest];
+        }
+      }
+      handle.reflection = undefined;
       step += 1;
       burst += 1;
       // Preserve ROI, sampled trajectories and already committed voice turns.
@@ -2454,11 +2530,44 @@ export class LiveLoop {
       let appendOptions: LedgerAppendOptions;
 
       const coordSpace = this.#getCoordinateSpace();
+      const feedback = landingFor(pendingFrames.at(-1) ?? currentFrame);
+      const promptLanding = feedback?.landing;
+      const landingDims = lastLanding?.frame ?? promptFrameDims;
+      const promptDragStart: readonly [number, number] | undefined =
+        prevDragStart !== undefined &&
+        coordSpace === "norm1000" &&
+        landingDims !== undefined &&
+        landingDims.width > 0 &&
+        landingDims.height > 0
+          ? [
+              Math.round((prevDragStart[0] / landingDims.width) * 1000),
+              Math.round((prevDragStart[1] / landingDims.height) * 1000),
+            ]
+          : prevDragStart;
+      const executorIsMouseHeld =
+        (this.#executor as { isMouseHeld?: boolean }).isMouseHeld === true;
+      const motionSummary =
+        pendingMotionSummary ??
+        (currentFrame?.secureInput !== true &&
+        pendingFrames.length >= 2 &&
+        pendingFrames.every((f) => f.secureInput !== true)
+          ? formatMotionKinematicsNote(
+              computeMotionKinematics(pendingFrames, {
+                coordinateSpace:
+                  coordSpace === "norm1000" ? "norm1000" : "pixels",
+                leadTimeMs: this.#lastFastStepMs,
+                maxTransitions: 4,
+              }),
+            )
+          : undefined);
+      pendingMotionSummary = undefined;
+
       if (step === 1) {
         const surfaceMode = this.#getMode();
         if (this.#ledger.turns.length === 0) {
           userText = firstTaskTurn({
             ts: stepTs,
+            notes: drainedNotes,
             request: goal,
             source,
             frame: promptFrameDims,
@@ -2497,6 +2606,11 @@ export class LiveLoop {
           plan: activePlan ?? "",
           ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
           thinkFrames: thinkDims,
+          ...(executorIsMouseHeld ? { mouseHeld: true } : {}),
+          ...(executorIsMouseHeld && promptLanding !== undefined
+            ? { heldPoint: promptLanding }
+            : {}),
+          ...(motionSummary !== undefined ? { motionSummary } : {}),
           liveNotes: drainedNotes,
           ...(recalledSummary !== undefined
             ? { recalled: recalledSummary }
@@ -2521,8 +2635,16 @@ export class LiveLoop {
           maxBurst,
           previous: prevExecutedInfos,
           ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
-          ...landingFor(pendingFrames.at(-1) ?? currentFrame),
+          ...feedback,
+          ...(promptDragStart !== undefined
+            ? { dragStart: promptDragStart }
+            : {}),
+          ...(executorIsMouseHeld ? { mouseHeld: true } : {}),
+          ...(executorIsMouseHeld && promptLanding !== undefined
+            ? { heldPoint: promptLanding }
+            : {}),
           ...(motionDims.length >= 2 ? { motionFrames: motionDims } : {}),
+          ...(motionSummary !== undefined ? { motionSummary } : {}),
           ...(prevStale ? { stale: true } : {}),
           liveNotes: drainedNotes,
           ...(activePlan !== undefined ? { activePlan } : {}),
@@ -2640,6 +2762,7 @@ export class LiveLoop {
       const guiResults = stepRes.results.filter((r) =>
         isLiveGuiCommand(r.command),
       );
+      const uncertainType = guiResults.some(isUncertainTyping);
       const succeededGuiResults = guiResults.filter((r) => r.ok);
       const hasGuiAction = guiResults.length > 0;
       const stepHadError =
@@ -2685,6 +2808,7 @@ export class LiveLoop {
           nextTurnWarnings.push(preflightSwapWarning);
           pendingFrames =
             freshAfterSwap.secureInput === true ? [] : [freshAfterSwap];
+          pendingMotionSummary = undefined;
           continue;
         }
       }
@@ -2857,7 +2981,32 @@ export class LiveLoop {
           latestBeforeWait !== undefined ||
           this.#liveFrames.length > 0;
 
-        if (companionAlreadyDeliveredFreshFrame && latestBeforeWait) {
+        if (uncertainType) {
+          // Typing may be visible despite failed native readback. A staler
+          // frame cannot establish what was inserted or justify another try.
+          const fresh = await this.#frames.waitFresh(
+            freshAfterTs,
+            this.#params.postActionFreshTimeoutMs,
+          );
+          if (signal.aborted) break;
+          if (
+            !fresh.fresh ||
+            !fresh.frame ||
+            fresh.frame.secureInput ||
+            fresh.frame.seq <= preStepLatestSeq
+          ) {
+            return {
+              steps: step,
+              status: "failed",
+              reason: "type_effect_unknown",
+            };
+          }
+          postFrame = currentFrame = fresh.frame;
+          this.#history.recordFrame(postFrame, "post_action");
+          slowWarnings.push(
+            "The latest text input may already have taken effect. Do not retype it. Verify the field on the fresh screen before proceeding. If the result is unclear, pause and tell the user.",
+          );
+        } else if (companionAlreadyDeliveredFreshFrame && latestBeforeWait) {
           // Companion ActionSettler / post-open activation already delivered a
           // settled post-action frame before `finishedAt` — reuse it immediately
           // instead of stalling for `postActionSettleMs + 400ms waitFresh`.
@@ -2936,11 +3085,11 @@ export class LiveLoop {
                   lastGui.startedAt,
                 )
               : postFrame);
-          lastLanding = marked?.pointerMarker
+          lastLanding = !stepRes.lastDragStart && marked?.pointerMarker
             ? { point: marked.pointerMarker, frame: marked }
             : { point: stepRes.lastPointerLanding, frame: executionFrame };
         }
-
+        prevDragStart = stepRes.lastDragStart;
         if (!explicitRepeat) {
           const stepSig = guiResults
             .map((r) => commandSignature(r.command.raw))
@@ -2954,6 +3103,7 @@ export class LiveLoop {
         }
       } else if (!stepRes.sawDone) {
         lastLanding = undefined;
+        prevDragStart = undefined;
       }
 
       // This entire goal authorizes one wheel gesture. A receipt alone does
@@ -3092,6 +3242,26 @@ export class LiveLoop {
           candidateFrames.push(latest);
         }
       }
+      // Compute zero-decode kinematics over the FULL chronological buffer
+      // before subsampling down to `motionSampleMaxFrames` (preserves rapid swaps
+      // and continuous velocity with zero extra image tokens). Abort immediately
+      // if any frame in the window or `postFrame` is marked `secureInput`.
+      const windowHasSecureInput =
+        postFrame?.secureInput === true ||
+        currentFrame?.secureInput === true ||
+        drainedFrames.some((f) => f.secureInput === true);
+      const nextMotionKinematics =
+        !windowHasSecureInput && candidateFrames.length >= 2
+          ? computeMotionKinematics(candidateFrames, {
+              coordinateSpace:
+                coordSpace === "norm1000" ? "norm1000" : "pixels",
+              leadTimeMs: this.#lastFastStepMs,
+              maxTransitions: 4,
+            })
+          : undefined;
+      const nextMotionSummary = formatMotionKinematicsNote(nextMotionKinematics);
+      const hasActiveMotionAtLatest =
+        nextMotionKinematics?.isActiveAtLatest === true;
       const nextMotionFrames =
         candidateFrames.length > 1
           ? await this.#sampleMotionFrames(candidateFrames)
@@ -3107,6 +3277,7 @@ export class LiveLoop {
       const burstCapReached = burst >= maxBurst;
       const maxStepsReached = step >= maxSteps;
       const stopFast =
+        uncertainType ||
         noCommands ||
         stepRes.sawDone ||
         stepRes.sawEscalate ||
@@ -3117,8 +3288,55 @@ export class LiveLoop {
         burstCapReached ||
         maxStepsReached;
 
+      if (
+        !onlyWaits &&
+        this.#executor.isMouseHeld === true &&
+        hasActiveMotionAtLatest &&
+        guiResults.length === 1 &&
+        guiResults[0]!.command.verb === "move" &&
+        guiResults[0]!.ok &&
+        stepRes.lastPointerLanding !== undefined
+      ) {
+        const curPt = stepRes.lastPointerLanding;
+        if (
+          prevHeldMovePoint !== undefined &&
+          Math.hypot(
+            curPt[0] - prevHeldMovePoint[0],
+            curPt[1] - prevHeldMovePoint[1],
+          ) <= 12
+        ) {
+          consecutiveSameHeldMoves += 1;
+        } else {
+          prevHeldMovePoint = curPt;
+          consecutiveSameHeldMoves = 1;
+        }
+      } else {
+        prevHeldMovePoint = undefined;
+        consecutiveSameHeldMoves = 0;
+      }
+
       if (!stopFast) {
+        if (onlyWaits) {
+          if (
+            consecutiveWaitSteps >= 3 &&
+            !hasActiveMotionAtLatest &&
+            this.#liveNotes.length === 0
+          ) {
+            nextTurnWarnings.push(
+              `Waited ${String(consecutiveWaitSteps)} consecutive turns and motion settled — emit the next action (click/drag/stroke/move/done) now instead of wait.`,
+            );
+          } else if (consecutiveWaitSteps >= 4) {
+            nextTurnWarnings.push(
+              `Waited ${String(consecutiveWaitSteps)} consecutive turns (wait caps at ${String(this.#params.waitMaxMs)} ms and wakes on motion). Act now if the task requires drawing/clicking/tracking (e.g. stroke or mouse_down + move); only wait if awaiting a shuffle end or audio cue.`,
+            );
+          }
+        } else if (consecutiveSameHeldMoves >= 2) {
+          nextTurnWarnings.push(
+            "Pointer stayed at the same coordinates while targets are moving — re-locate the moving target on the latest frame and move to its new lead coordinates.",
+          );
+        }
         pendingFrames = nextMotionFrames;
+        pendingMotionSummary = nextMotionSummary;
         continue;
       }
 
@@ -3167,6 +3385,7 @@ export class LiveLoop {
           !burstCapReached
         ) {
           pendingFrames = nextMotionFrames;
+          pendingMotionSummary = nextMotionSummary;
           continue;
         }
         return {
@@ -3204,6 +3423,14 @@ export class LiveLoop {
       if (noCommands) {
         slowWarnings.push("Fast gear produced no executable commands.");
       }
+      if (
+        stepRes.parseErrorSamples !== undefined &&
+        stepRes.parseErrorSamples.length > 0
+      ) {
+        slowWarnings.push(
+          `Syntax error(s) in Reflex output: ${stepRes.parseErrorSamples.join("; ")} — emit strictly raw DSL lines (e.g., click X Y, move X Y, wait MS).`,
+        );
+      }
       if (burstCapReached) {
         slowWarnings.push(
           `Fast burst limit (${String(maxBurst)} steps) reached.`,
@@ -3212,6 +3439,11 @@ export class LiveLoop {
       if (this.#liveNotes.length > 0) {
         slowWarnings.push(
           `Pending live stream updates arrived: ${this.#liveNotes.join("; ")}`,
+        );
+      }
+      if (consecutiveWaitSteps >= 3) {
+        slowWarnings.push(
+          `Reflex repeated wait ${String(consecutiveWaitSteps)} consecutive times without acting — inspect the latest frame and prescribe a concrete coordinate action (click, stroke, mouse_down, or move) in next_plan rather than another bare wait.`,
         );
       }
 
@@ -3293,6 +3525,14 @@ export class LiveLoop {
         }
       })();
 
+      const reflection = new AbortController();
+      handle.reflection = reflection;
+      const reflectSignal = AbortSignal.any([signal, reflection.signal]);
+      const waitForIntent = async () => {
+        // A newer final can replace the pending one while we are waiting.
+        while (handle.pendingIntent && !reflectSignal.aborted)
+          await handle.pendingIntent;
+      };
       let slowRes;
       try {
         const slowPostVisionShm =
@@ -3311,7 +3551,8 @@ export class LiveLoop {
           attachPostFrame: attachPostToSlow,
           ...landingFor(slowPostFrame),
           warnings: slowWarnings,
-          signal,
+          signal: reflectSignal,
+          beforeCommit: waitForIntent,
         });
       } catch (err) {
         if (signal.aborted || handle.interruptStatus) {
@@ -3336,14 +3577,17 @@ export class LiveLoop {
             reason: "budget_exceeded",
           };
         }
-        throw err;
+        if (!reflection.signal.aborted) throw err;
       } finally {
         thinkAbort.abort();
         signal.removeEventListener("abort", onParentAbort);
         await thinkRecorderPromise;
       }
+      // A new final may also arrive while draining the recorder.
+      if (handle.pendingIntent) await waitForIntent();
 
       lastLanding = undefined;
+      prevDragStart = undefined;
       if (attachPostToSlow && slowPostFrame) {
         this.#lastCommittedFrame = slowPostFrame;
       }
@@ -3361,6 +3605,17 @@ export class LiveLoop {
             ? { reason: handle.interruptReason }
             : {}),
         };
+      }
+
+      if (!slowRes || reflection.signal.aborted) {
+        this.#logger?.info("skydive.live.slow_superseded", {
+          taskId: handle.taskId,
+          step,
+        });
+        const newest = thinkFrames.at(-1);
+        pendingFrames = newest && !newest.secureInput ? [newest] : [];
+        if (newest) currentFrame = newest;
+        continue;
       }
 
       this.#emit({
@@ -3391,6 +3646,7 @@ export class LiveLoop {
         return parseLiveCommand(`say "${escaped}"`) ?? undefined;
       };
 
+      if (reflectSignal.aborted) continue;
       if (slowRes.decision.taskCompleted || !slowRes.decision.shouldContinue) {
         if (
           !quadrantRescueAttempted &&
@@ -3414,7 +3670,7 @@ export class LiveLoop {
             currentFrame,
             resolveEffectiveGoal(),
             this.#getCoordinateSpace(),
-            signal,
+            reflectSignal,
           );
           if (rescued.budgetExceeded) {
             return {
@@ -3426,6 +3682,8 @@ export class LiveLoop {
               reason: "budget_exceeded",
             };
           }
+          if (handle.pendingIntent) await waitForIntent();
+          if (reflectSignal.aborted) continue;
           if (rescued.point && !signal.aborted) {
             // Route the rescued coordinate back through Fast gear so it obeys
             // mode, soft-pause, NOCA preflight, post-action settle, and waitFresh
@@ -3440,6 +3698,20 @@ export class LiveLoop {
             const attachableThink = thinkFrames.filter(
               (f) => f.secureInput !== true,
             );
+            const thinkHasSecure = thinkFrames.some(
+              (f) => f.secureInput === true,
+            );
+            pendingMotionSummary =
+              !thinkHasSecure && attachableThink.length >= 2
+                ? formatMotionKinematicsNote(
+                    computeMotionKinematics(attachableThink, {
+                      coordinateSpace:
+                        coordSpace === "norm1000" ? "norm1000" : "pixels",
+                      leadTimeMs: this.#lastFastStepMs,
+                      maxTransitions: 4,
+                    }),
+                  )
+                : undefined;
             pendingFrames =
               attachableThink.length > 1
                 ? await this.#sampleMotionFrames(attachableThink)
@@ -3450,9 +3722,7 @@ export class LiveLoop {
             continue;
           }
         }
-      }
 
-      if (slowRes.decision.taskCompleted) {
         const leadingSay =
           extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
           buildReplyCommand(slowRes.decision.userReply);
@@ -3464,6 +3734,7 @@ export class LiveLoop {
             command: leadingSay,
             step,
           });
+          if (reflectSignal.aborted) continue;
           const sayRes = await this.#executor.execute(
             leadingSay,
             currentFrame,
@@ -3479,44 +3750,12 @@ export class LiveLoop {
             result: sayRes,
           });
         }
+        if (handle.pendingIntent) await waitForIntent();
+        if (reflectSignal.aborted) continue;
         return {
           steps: step,
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
-          status: "completed",
-        };
-      }
-
-      if (!slowRes.decision.shouldContinue) {
-        const leadingSay =
-          extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
-          buildReplyCommand(slowRes.decision.userReply);
-        if (leadingSay && !signal.aborted) {
-          onFirstAction(this.#clock());
-          this.#emit({
-            type: "command.dispatched",
-            taskId: handle.taskId,
-            command: leadingSay,
-            step,
-          });
-          const sayRes = await this.#executor.execute(
-            leadingSay,
-            currentFrame,
-            signal,
-          );
-          if (!sayRes.preempted) {
-            this.#recordActionFinished(sayRes.finishedAt);
-          }
-          this.#history.recordActionResult(step, sayRes);
-          this.#emit({
-            type: "command.result",
-            taskId: handle.taskId,
-            result: sayRes,
-          });
-        }
-        return {
-          steps: step,
-          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
-          status: "paused",
+          status: slowRes.decision.taskCompleted ? "completed" : "paused",
         };
       }
 
@@ -3540,6 +3779,18 @@ export class LiveLoop {
       justReflected = true;
 
       const attachableThink = thinkFrames.filter((f) => f.secureInput !== true);
+      const thinkHasSecure = thinkFrames.some((f) => f.secureInput === true);
+      pendingMotionSummary =
+        !thinkHasSecure && attachableThink.length >= 2
+          ? formatMotionKinematicsNote(
+              computeMotionKinematics(attachableThink, {
+                coordinateSpace:
+                  coordSpace === "norm1000" ? "norm1000" : "pixels",
+                leadTimeMs: this.#lastFastStepMs,
+                maxTransitions: 4,
+              }),
+            )
+          : undefined;
       pendingFrames =
         attachableThink.length > 1
           ? await this.#sampleMotionFrames(attachableThink)
@@ -3732,6 +3983,7 @@ export class LiveLoop {
     let waitCount = 0;
     let noopCount = 0;
     let parseErrorCount = 0;
+    const parseErrorSamples: string[] = [];
     let sawDone = false;
     let doneSummary: string | undefined;
     let targetChangedAborted = false;
@@ -3740,6 +3992,7 @@ export class LiveLoop {
     let escalateReason: string | undefined;
     let fatalErrorReason: string | undefined;
     let lastPointerLanding: readonly [number, number] | undefined;
+    let lastDragStart: readonly [number, number] | undefined;
     let stopStepCommands = false;
     let roiZoomUsedInStep = false;
     let stage2BudgetExceeded = false;
@@ -3769,6 +4022,10 @@ export class LiveLoop {
       const errors = parser.drainErrors?.() ?? [];
       for (const error of errors) {
         parseErrorCount += 1;
+        if (parseErrorSamples.length < 3) {
+          const cleanRaw = error.raw.replace(/[\r\n]+/g, " ").slice(0, 60);
+          parseErrorSamples.push(`"${cleanRaw}" (${error.reason})`);
+        }
         this.#emit({ type: "parse_error", taskId: handle.taskId, error });
         this.#logger?.warn?.("skydive.live.parse_error", {
           taskId: handle.taskId,
@@ -3937,7 +4194,10 @@ export class LiveLoop {
                 waitCount += 1;
                 executedLinesForInterrupt.push(cmd.raw);
                 executedInfos.push({
-                  raw: cmd.raw,
+                  raw:
+                    reqMs > this.#params.waitMaxMs
+                      ? `${cmd.raw} (clamped ${String(this.#params.waitMaxMs)}ms, observed ${String(Math.round(waitEnd - waitStart))}ms)`
+                      : cmd.raw,
                   ok: true,
                   at: waitEnd,
                 });
@@ -3960,6 +4220,16 @@ export class LiveLoop {
           continue;
         }
 
+        if (
+          cmd.verb === "type" &&
+          typeof cmd.args.text === "string" &&
+          handle.uncertainText?.has(cmd.args.text)
+        ) {
+          fatalErrorReason = "type_effect_unknown";
+          stopStepCommands = true;
+          scheduleTerminalStreamAbort?.();
+          break;
+        }
         let effectiveCmd = cmd;
         const executorHasHeldInput =
           (this.#executor as { hasHeldInput?: boolean }).hasHeldInput === true;
@@ -4166,8 +4436,26 @@ export class LiveLoop {
                 ),
               ]
             : rawInferred);
-        if (targetPoint && isLiveGuiCommand(effectiveCmd)) {
+        if (res.ok && targetPoint && isLiveGuiCommand(effectiveCmd)) {
           lastPointerLanding = targetPoint;
+        }
+        if (res.ok && effectiveCmd.verb === "drag") {
+          const rawX1 = Number(effectiveCmd.args.x1);
+          const rawY1 = Number(effectiveCmd.args.y1);
+          if (Number.isFinite(rawX1) && Number.isFinite(rawY1)) {
+            lastDragStart =
+              this.#getCoordinateSpace() === "norm1000" &&
+              input.executionFrame !== undefined &&
+              input.executionFrame.width > 0 &&
+              input.executionFrame.height > 0
+                ? [
+                    Math.round((rawX1 / 1000) * input.executionFrame.width),
+                    Math.round((rawY1 / 1000) * input.executionFrame.height),
+                  ]
+                : [Math.round(rawX1), Math.round(rawY1)];
+          }
+        } else if (isLiveGuiCommand(effectiveCmd)) {
+          lastDragStart = undefined;
         }
 
         executedLinesForInterrupt.push(effectiveCmd.raw);
@@ -4186,10 +4474,25 @@ export class LiveLoop {
         });
 
         if (!res.ok) {
-          const fatalPerm = classifyFatalPermissionError(res.error);
-          if (fatalPerm !== undefined) {
-            fatalErrorReason = fatalPerm;
+          // The executor has exhausted any safe, bounded epoch retry.
+          // Replanning cannot acquire ownership. Drop the rest of this batch.
+          const fatal =
+            !input.localCommand &&
+            (res.error === "lease_preempted" ||
+              res.error === "stale_lease_epoch")
+              ? res.error
+              : classifyFatalPermissionError(res.error);
+          if (isUncertainTyping(res)) {
+            if (typeof effectiveCmd.args.text === "string") {
+              (handle.uncertainText ??= new Set()).add(effectiveCmd.args.text);
+            }
+            // Do not drain queued commands such as Enter on an unverified field.
             stopStepCommands = true;
+            scheduleTerminalStreamAbort?.();
+          } else if (fatal !== undefined) {
+            fatalErrorReason = fatal;
+            stopStepCommands = true;
+            scheduleTerminalStreamAbort?.();
           } else if (
             isStaleContextError(res.error) &&
             input.executionFrame === undefined &&
@@ -4392,6 +4695,7 @@ export class LiveLoop {
           rawChunks.length = 0;
           noopCount = 0;
           parseErrorCount = 0;
+          parseErrorSamples.length = 0;
           deferredCount = 0;
           continue;
         } else {
@@ -4534,6 +4838,7 @@ export class LiveLoop {
         waitCount,
         noopCount,
         parseErrorCount,
+        ...(parseErrorSamples.length > 0 ? { parseErrorSamples } : {}),
         sawDone,
         ...(doneSummary !== undefined ? { doneSummary } : {}),
         ...(targetChangedAborted ? { targetChangedAborted: true } : {}),
@@ -4541,6 +4846,7 @@ export class LiveLoop {
         sawEscalate,
         ...(escalateReason !== undefined ? { escalateReason } : {}),
         ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
+        ...(lastDragStart !== undefined ? { lastDragStart } : {}),
         ...(ttftMs !== undefined ? { ttftMs } : {}),
       };
     }
@@ -4580,6 +4886,19 @@ export class LiveLoop {
       ...(usage !== undefined ? { usage } : {}),
     });
 
+    const stepWallMs = Math.round(this.#clock() - stepCallStartedAt);
+    if (
+      !input.localCommand &&
+      !input.ephemeral &&
+      Number.isFinite(stepWallMs) &&
+      stepWallMs > 0
+    ) {
+      this.#lastFastStepMs = Math.max(
+        250,
+        Math.min(1200, Math.round(this.#lastFastStepMs * 0.6 + stepWallMs * 0.4)),
+      );
+    }
+
     return {
       interrupted: false,
       ...(fatalErrorReason !== undefined ? { fatalErrorReason } : {}),
@@ -4590,6 +4909,7 @@ export class LiveLoop {
       waitCount,
       noopCount,
       parseErrorCount,
+      ...(parseErrorSamples.length > 0 ? { parseErrorSamples } : {}),
       sawDone,
       ...(doneSummary !== undefined ? { doneSummary } : {}),
       ...(targetChangedAborted ? { targetChangedAborted: true } : {}),
@@ -4597,6 +4917,7 @@ export class LiveLoop {
       sawEscalate,
       ...(escalateReason !== undefined ? { escalateReason } : {}),
       ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
+      ...(lastDragStart !== undefined ? { lastDragStart } : {}),
       ...(ttftMs !== undefined ? { ttftMs } : {}),
     };
   }

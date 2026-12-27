@@ -500,7 +500,7 @@ export class LiveLedger {
   }
 
   /** After a task: compact once usage reaches the idle watermark or prune excess local images. */
-  rolloverIfIdle(): boolean {
+  rolloverIfIdle({ pruneLocalImages = true } = {}): boolean {
     if (
       this.projectedTokens() >=
       this.#params.rolloverIdleRatio * this.inputBudget
@@ -515,6 +515,7 @@ export class LiveLedger {
       return this.#compact(false, 0);
     }
     if (
+      pruneLocalImages &&
       this.#params.localImageStripThreshold > 0 &&
       this.#attachedImages() > this.#params.localImageStripThreshold
     ) {

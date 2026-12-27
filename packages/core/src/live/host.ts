@@ -105,8 +105,18 @@ import {
   type SessionTask,
 } from "../storage/session-memory.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
+import { VoiceProgress } from "./voice-progress.js";
+import { voiceIntentConnection } from "./voice-intent-provider.js";
 import { SkydiveControlServer } from "../transport/uds-server.js";
 import {
+  INTENT_TIMEOUT_MS,
+  detectJev,
+  needsTransition,
+  routeIntent,
+  type IntentRoute,
+  isRecentAgentSayEcho,
+  type UtteranceTriageContext,
+  type VoiceIntentClassifier,
   hasCorrectionLexicon,
   hasExplicitDesktopActionIntent,
   hasScreenObservationIntent,
@@ -547,6 +557,19 @@ export class LiveSkydiveHost extends EventEmitter {
   #consecutivePartialStopCount = 0;
   #recentDroppedVoiceTimestamps: number[] = [];
   #adaptiveHoldBypassUntilMs = 0;
+  readonly #autoVoiceIntent: boolean;
+  #voiceIntentLifecycle?: AbortController;
+  #voiceIntent?: VoiceIntentClassifier;
+  #progress?: VoiceProgress;
+  #intentRequest?: AbortController;
+  #queuedVoice?: {
+    taskId: string;
+    text: string;
+    mode: SkydiveMode;
+    ready: boolean;
+  };
+  #voiceStart?: AbortController;
+  #progressEcho?: { lastSayText: string; lastSayAtMs: number };
   #lastAgentSayText: string | undefined;
   #lastAgentSayAtMs: number | undefined;
   #directActionAbort: AbortController | undefined;
@@ -649,6 +672,9 @@ export class LiveSkydiveHost extends EventEmitter {
     super();
     this.#logger = options.logger ?? createNoopLogger();
     this.#clock = options.nowMs ?? Date.now;
+    this.#autoVoiceIntent = options.voiceIntent === undefined;
+    this.#voiceIntent = options.voiceIntent || undefined;
+    if (options.voiceIntent) this.#progress = new VoiceProgress();
     this.#params = resolveLiveParams(options.params);
     this.#targetOs = options.targetOs ?? defaultTargetOs();
     this.#enabled = options.enabled ?? true;
@@ -793,6 +819,7 @@ export class LiveSkydiveHost extends EventEmitter {
         : {}),
       onFailover: () => {
         this.#metrics.recordFailoverSwitch();
+        this.#refreshVoiceIntent();
       },
       onContextOverflow: (info) => {
         if (
@@ -820,6 +847,11 @@ export class LiveSkydiveHost extends EventEmitter {
     );
 
     this.#executor = new CompanionExecutor({
+      onVoiceReceipt:
+        this.#autoVoiceIntent || this.#progress
+          ? (cmd, outcome, label) =>
+              this.#progress?.observeReceipt(cmd, outcome, label)
+          : undefined,
       transport: this.#server,
       targetOs: this.#targetOs === "windows" ? "windows" : "macos",
       getMode: () => this.#settings.mode,
@@ -1076,9 +1108,6 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#frameStore.sampleMotionAsync(frames, max),
       tokenBudgetGuard,
       isServerIdle: (signal) => this.#probeServerLoadsIdle(signal),
-      onAotCompaction: () => {
-        this.#metrics.increment("prefills");
-      },
       onSoftPauseAutoResume: () => {
         this.#releaseSpeechHold();
       },
@@ -1304,7 +1333,10 @@ export class LiveSkydiveHost extends EventEmitter {
       onSpeculativeTranscript: (text) => {
         const trimmed = text.trim();
         if (trimmed) {
-          this.#logger.info("skydive.voice.partial", { text: trimmed });
+          this.#logger.info(
+            "skydive.voice.partial",
+            this.#voiceIntent ? { chars: trimmed.length } : { text: trimmed },
+          );
           this.#sendUserCaption(trimmed, false, "voice");
         }
         this.#handleIncomingPartialTranscript(trimmed);
@@ -1515,6 +1547,7 @@ export class LiveSkydiveHost extends EventEmitter {
     }
     this.#memory?.setPrivacyHold(this.#privacyHoldActive);
     const socketPath = await this.#server.start();
+    this.#refreshVoiceIntent(true);
     this.#emitStatus();
     return socketPath;
   }
@@ -1524,6 +1557,9 @@ export class LiveSkydiveHost extends EventEmitter {
     timeoutMs = 450,
   ): Promise<void> {
     this.#retiring = true;
+    this.#voiceIntentLifecycle?.abort();
+    this.#voiceIntentLifecycle = undefined;
+    this.#cancelIntent(true);
     const deadline = performance.now() + Math.max(60, timeoutMs);
     this.#voiceRevision += 1;
     this.#hostMic?.finish?.(false);
@@ -1694,6 +1730,8 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   stopSession(reason: SkydiveStopReason = "user_stop"): void {
+    this.#cancelVoiceWork();
+    this.#cancelIntent(reason === "shutdown");
     if (reason === "shutdown") this.#retiring = true;
     this.emit("openCancelled");
     this.#resetPartialStopTracker();
@@ -1834,6 +1872,10 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#settings = normalized.nextState;
 
     if (prevMode !== this.#settings.mode) {
+      if (this.#voiceIntent) {
+        this.#cancelIntent(true);
+        this.#releaseSpeechHold("discard");
+      }
       this.#voice.supersedeRecognition();
       void this.#loop.stop("mode_changed");
       this.#frameRing.clearSensitive();
@@ -3903,6 +3945,7 @@ export class LiveSkydiveHost extends EventEmitter {
       case "click":
       case "double_click":
       case "right_click": {
+        if (this.#voiceIntent) return true;
         const verdict = this.#executor.assessCommandSafetySync(cmd, frame);
         return (
           verdict === undefined ||
@@ -4000,6 +4043,9 @@ export class LiveSkydiveHost extends EventEmitter {
     if (isSpokenStop(trimmed, false)) {
       return true;
     }
+    // In JEV mode a partial must not bypass the final decision, start
+    // speculative desktop actions or release a pending correction early.
+    if (this.#voiceIntent) return false;
     if (
       !this.#speechHeld &&
       activeBusy &&
@@ -4065,6 +4111,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #wrapExecutorForFastStepGuard(baseExecutor: LiveExecutor): LiveExecutor & {
     readonly hasHeldInput: boolean;
+    readonly isMouseHeld: boolean;
     hasHighConfidenceAxHit(
       cmd: LiveCommand,
       frame: LiveFrame | undefined,
@@ -4072,6 +4119,7 @@ export class LiveSkydiveHost extends EventEmitter {
   } {
     const ext = baseExecutor as LiveExecutor & {
       readonly hasHeldInput?: boolean;
+      readonly isMouseHeld?: boolean;
       hasHighConfidenceAxHit?: (
         cmd: LiveCommand,
         frame: LiveFrame | undefined,
@@ -4080,6 +4128,9 @@ export class LiveSkydiveHost extends EventEmitter {
     return {
       get hasHeldInput(): boolean {
         return ext.hasHeldInput === true;
+      },
+      get isMouseHeld(): boolean {
+        return ext.isMouseHeld === true;
       },
       hasHighConfidenceAxHit: (
         cmd: LiveCommand,
@@ -4535,6 +4586,8 @@ export class LiveSkydiveHost extends EventEmitter {
       readonly requiresVision?: boolean;
     } = {},
   ): Promise<LiveHostTurnResult> {
+    this.#cancelIntent();
+    this.#cancelVoiceWork();
     const taskStartedAt = this.#clock();
     this.#triggerRouter.setEscPaused(false);
     this.#triggerRouter.resetWatchBackoff();
@@ -4616,6 +4669,11 @@ export class LiveSkydiveHost extends EventEmitter {
       };
     }
 
+    const voiceStart =
+      source === "voice" && this.#voiceIntent
+        ? new AbortController()
+        : undefined;
+    this.#voiceStart = voiceStart;
     this.wakeCapture("turn_started");
     if (!this.#screenSuspended) {
       const prevFrame = this.#frameStore.latest();
@@ -4640,6 +4698,22 @@ export class LiveSkydiveHost extends EventEmitter {
       }
     }
 
+    // Recheck after asynchronous display alignment, before dispatch.
+    if (this.#voiceStart === voiceStart) this.#voiceStart = undefined;
+    if (
+      voiceStart &&
+      (voiceStart.signal.aborted ||
+        this.#intentSuppressed() ||
+        (this.#settings.mode !== targetMode && !options.mode))
+    ) {
+      return {
+        turnId: randomUUID(),
+        ok: false,
+        cancelledReason: "voice_cancelled",
+        records: [],
+        parseErrors: [],
+      };
+    }
     const prevMode = this.#settings.mode;
     const temporaryMode =
       options.mode !== undefined && options.mode !== prevMode
@@ -4861,11 +4935,32 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#armIdleHibernateIfEligible("idle_timeout_after_turn");
     }
     this.#emitStatus();
+    const queued = this.#queuedVoice;
+    if (queued && queued.taskId === turnId) {
+      if (
+        ok &&
+        result.status === "completed" &&
+        this.#progress?.status === "completed"
+      ) {
+        queued.ready = true;
+        this.#drainQueuedVoice();
+      } else {
+        this.#queuedVoice = undefined;
+      }
+    }
     return result;
   }
 
   #wireLoopEvents(): void {
     this.#loop.on((event: LiveLoopEvent) => {
+      if (
+        this.#progress &&
+        !this.#privacyHoldActive &&
+        !this.#screenSuspended &&
+        !this.#composition.secureInput
+      ) {
+        this.#progress.observe(event, this.#clock());
+      }
       switch (event.type) {
         case "state": {
           this.#frameStore.setIdleMode(event.state === "idle");
@@ -5067,6 +5162,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#clearIdleHibernateTimer();
       this.#clearPlaybackEchoState();
       this.#audioOutputRoute = "speaker";
+      this.#cancelIntent(true);
       this.#sessionId = randomUUID();
       this.#loop.setSessionId(this.#sessionId);
       this.#scheduler.registerForegroundLoop(this.#sessionId, this.#loop);
@@ -5185,6 +5281,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#pendingSpeechSeq = undefined;
       this.#releaseSpeechHold();
       this.#abortStreamingTts();
+      this.#cancelIntent(true);
       this.#voice.resetSession();
       void this.#loop.stop("companion_disconnected");
       this.#executor.onDisconnected();
@@ -5383,6 +5480,11 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "computer.input.nack": {
+        this.#cancelVoiceWork();
+        if (this.#intentRequest) {
+          this.#cancelIntent();
+          this.#releaseSpeechHold("discard");
+        }
         this.#logger.warn("skydive.live.input_nack", {
           reason: msg.data.reason,
           scope: msg.data.scope,
@@ -5545,6 +5647,7 @@ export class LiveSkydiveHost extends EventEmitter {
           }
         }
         if (lostScreen) {
+          this.#cancelIntent(true);
           void this.#loop.stop("screen_permission_revoked");
         }
         if (this.#pendingPermissionsWaiter) {
@@ -5683,6 +5786,10 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "audio.clear": {
+        if (msg.data.reason === "escape" || msg.data.reason === "stop") {
+          this.#cancelVoiceWork();
+          this.#cancelIntent();
+        }
         this.#clearPlaybackEchoState();
         this.#abortStreamingTts();
         if (msg.data.reason === "escape") {
@@ -5812,6 +5919,7 @@ export class LiveSkydiveHost extends EventEmitter {
         const prevMicState = this.#companionMicState;
         const wasSuppressed = this.#micSuppressed();
         this.#companionMicState = msg.data.state;
+        if (this.#micSuppressed()) this.#cancelIntent(true);
         const userClosedMic =
           prevMicState === "listening" &&
           (msg.data.state === "off" || msg.data.state === "muted") &&
@@ -6071,6 +6179,7 @@ export class LiveSkydiveHost extends EventEmitter {
     isPrivacyProtected: boolean,
     isSecureInput: boolean,
   ): void {
+    if (isSecureInput || isPrivacyProtected) this.#cancelIntent(true);
     this.#executor.setSecureInput(isSecureInput || isPrivacyProtected);
     if (isPrivacyProtected) {
       const enteringHold = !this.#privacyHoldActive;
@@ -6159,12 +6268,82 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
+  // Until a data-free probe succeeds, the full original path (including
+  // partial speech handling) stays in effect. Model changes invalidate both
+  // the in-flight probe and any requests bound to the previous provider.
+  #refreshVoiceIntent(starting = false): void {
+    if (this.#retiring || (!starting && !this.#voiceIntentLifecycle)) return;
+    this.#voiceIntentLifecycle?.abort();
+    const lifecycle = new AbortController();
+    this.#voiceIntentLifecycle = lifecycle;
+    if (this.#voiceIntent || this.#progress) {
+      const classifying = !!this.#intentRequest;
+      this.#cancelIntent(true);
+      if (classifying) this.#releaseSpeechHold("discard");
+    }
+    if (this.#autoVoiceIntent) {
+      this.#voiceIntent = undefined;
+      this.#progress = undefined;
+      if (this.#voice.voiceMode === "off") return;
+    }
+    // A settings reload can replace provider, model and base URL together.
+    // Only probe the last resolved endpoint, never an intermediate pairing.
+    queueMicrotask(() => {
+      if (!lifecycle.signal.aborted)
+        void this.#prepareVoiceIntent(lifecycle.signal);
+    });
+  }
+
+  async #prepareVoiceIntent(signal: AbortSignal): Promise<void> {
+    if (this.#autoVoiceIntent) {
+      try {
+        const connection = voiceIntentConnection(
+          this.#modelClient.resolvedConfig,
+        );
+        if (!connection) return;
+        // A task can start while the probe is pending. Keep its context
+        // local so a successful probe can route a follow-up mid-task.
+        this.#progress = new VoiceProgress();
+        const probe = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+        const classifier = await detectJev(connection, probe);
+        if (probe.aborted || this.#retiring) return;
+        this.#voiceIntent = classifier;
+        this.#logger.info("skydive.voice.intent_detected", {
+          routing: "joint",
+        });
+      } catch {
+        if (signal.aborted) return;
+        this.#progress = undefined;
+        this.#logger.info("skydive.voice.intent_unavailable", {
+          routing: "rules",
+        });
+        return;
+      }
+    }
+    try {
+      await this.#voiceIntent?.prepare?.(
+        AbortSignal.any([signal, AbortSignal.timeout(3000)]),
+      );
+    } catch {
+      if (!signal.aborted)
+        this.#logger.warn("skydive.voice.intent_prepare_unavailable");
+    }
+  }
+
   #handleFinalVoiceUtterance(rawText: string): void {
     const now = this.#clock();
     const trimmed = rawText.trim();
     this.#speechActiveStartedAtMs = undefined;
     this.#resetPartialStopTracker();
-    this.#logger.info("skydive.voice.final", { text: trimmed });
+    this.#cancelIntent();
+    if (this.#voiceIntent && this.#intentSuppressed()) {
+      this.#releaseSpeechHold("discard");
+      return;
+    }
+    this.#logger.info(
+      "skydive.voice.final",
+      this.#voiceIntent ? { chars: trimmed.length } : { text: trimmed },
+    );
     if (!trimmed) {
       if (!this.#voice.isVadActive && !this.#voice.hasInFlightStt) {
         this.#releaseSpeechHold("allow");
@@ -6172,7 +6351,7 @@ export class LiveSkydiveHost extends EventEmitter {
       return;
     }
 
-    const triage = triageUtterance(trimmed, {
+    const ctx: UtteranceTriageContext = {
       activeTaskRunning: this.#loop.hasActiveTask,
       mode: this.#settings.mode,
       dictationActive: false,
@@ -6180,12 +6359,236 @@ export class LiveSkydiveHost extends EventEmitter {
       lastSayText: this.#lastAgentSayText,
       lastSayAtMs: this.#lastAgentSayAtMs,
       nowMs: now,
-    });
+    };
+    if (!this.#voiceIntent || isSpokenStop(trimmed, ctx.activeTaskRunning)) {
+      this.#applyVoiceDecision(trimmed, triageUtterance(trimmed, ctx));
+      return;
+    }
+    const echo = (say: { lastSayText?: string; lastSayAtMs?: number }) =>
+      isRecentAgentSayEcho({ transcript: trimmed, nowMs: now, ...say });
+    if (echo(ctx) || (this.#progressEcho && echo(this.#progressEcho))) {
+      this.#applyVoiceDecision(trimmed, {
+        decision: "drop",
+        reason: "tts_echo",
+      });
+      return;
+    }
+    void this.#classifyVoice(trimmed, ctx, this.#voiceIntent);
+  }
+
+  #intentSuppressed(): boolean {
+    return (
+      this.#privacyHoldActive ||
+      this.#composition.secureInput ||
+      this.#screenSuspended ||
+      this.#micSuppressed()
+    );
+  }
+
+  #cancelIntent(clear = false): void {
+    this.#intentRequest?.abort();
+    this.#intentRequest = undefined;
+    if (clear) {
+      this.#cancelVoiceWork();
+      this.#progress?.clear();
+      this.#progressEcho = undefined;
+      if (this.#voiceIntent) {
+        this.#lastAgentSayText = undefined;
+        this.#lastAgentSayAtMs = undefined;
+      }
+    }
+  }
+
+  #cancelVoiceWork(): void {
+    this.#queuedVoice = undefined;
+    this.#voiceStart?.abort();
+    this.#voiceStart = undefined;
+  }
+
+  #drainQueuedVoice(): void {
+    const queued = this.#queuedVoice;
+    if (
+      !queued?.ready ||
+      this.#intentRequest ||
+      this.#speechHeld ||
+      this.#voice.isVadActive ||
+      this.#voice.hasInFlightStt
+    )
+      return;
+    this.#queuedVoice = undefined;
+    if (
+      this.#retiring ||
+      this.#intentSuppressed() ||
+      queued.mode !== this.#settings.mode ||
+      this.#progress?.taskId !== queued.taskId ||
+      this.#progress.status !== "completed" ||
+      this.#loop.hasActiveTask ||
+      this.#executor.hasPendingConfirmation
+    )
+      return;
+    this.#submitVoice(queued.text);
+  }
+
+  async #classifyVoice(
+    text: string,
+    ctx: UtteranceTriageContext,
+    classify: VoiceIntentClassifier,
+  ): Promise<void> {
+    if (ctx.activeTaskRunning && !this.#speechHeld && ctx.mode === "drive")
+      this.#holdForSpeech();
+    const controller = new AbortController();
+    this.#intentRequest = controller;
+    const progress = this.#progress!;
+    const input = progress.input(
+      text,
+      ctx.nowMs,
+      this.#loop.activeGoalAmendments,
+      ctx.lastSayAtMs !== undefined && ctx.nowMs - ctx.lastSayAtMs < 8_000
+        ? (ctx.lastSayText ?? "")
+        : "",
+      !!ctx.pendingConfirm,
+    );
+    const taskId = progress.taskId;
+    const epoch = this.#liveSpeechEpoch;
+    const start = performance.now();
+    // Bound both network work and the speech gate, even for an injected
+    // classifier that doesn't implement cancellation.
+    const timeout = setTimeout(() => controller.abort(), INTENT_TIMEOUT_MS);
+    const releaseVerdict = this.#loop.holdSlowVerdict();
+    let triage: { decision: IntentRoute; reason: string };
+    try {
+      const signal = controller.signal;
+      const deadline = new Promise<never>((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        }),
+      );
+      const score = await Promise.race([classify(input, signal), deadline]);
+      if (this.#intentRequest !== controller) return;
+      this.#logger.info("skydive.voice.intent", {
+        ...score,
+        ms: Math.round(performance.now() - start),
+      });
+      let transition = score.transition;
+      const active = this.#loop.hasActiveTask;
+      if (
+        !transition &&
+        (needsTransition(score.choice, active, input.task_ended) ||
+          (ctx.activeTaskRunning &&
+            !active &&
+            score.choice === "NEW" &&
+            progress.status !== "completed"))
+      ) {
+        if (classify.transition) {
+          // The semantic decision is known. Dependent work must still be
+          // able to observe the original task finishing while it is scored.
+          releaseVerdict();
+          const updated = progress.input(
+            text,
+            this.#clock(),
+            this.#loop.activeGoalAmendments,
+            input.last_assistant,
+            !!this.#executor.hasPendingConfirmation,
+          );
+          if (
+            taskId !== progress.taskId ||
+            this.#intentSuppressed() ||
+            ctx.mode !== this.#settings.mode ||
+            epoch !== this.#liveSpeechEpoch
+          ) {
+            this.#releaseSpeechHold("discard");
+            return;
+          }
+          try {
+            const scheduling = await Promise.race([
+              classify.transition(updated, signal),
+              deadline,
+            ]);
+            if (this.#intentRequest !== controller) return;
+            transition = scheduling.choice;
+            this.#logger.info("skydive.voice.transition", {
+              ...scheduling,
+              totalMs: Math.round(performance.now() - start),
+            });
+          } catch {
+            if (this.#intentRequest !== controller) return;
+            this.#logger.warn("skydive.voice.transition_unavailable", {
+              reason: controller.signal.aborted ? "timeout" : "unavailable",
+            });
+            transition = "CLARIFY";
+          }
+        } else if (score.choice === "NEW")
+          transition = input.task_ended ? "CLARIFY" : "NOW";
+      }
+      const decision = routeIntent(
+        score.choice,
+        this.#loop.hasActiveTask,
+        progress.status,
+        transition,
+      );
+      triage = { decision, reason: "jev_" + score.choice };
+    } catch {
+      if (this.#intentRequest !== controller) return;
+      this.#logger.warn("skydive.voice.intent_fallback", {
+        reason: controller.signal.aborted ? "timeout" : "unavailable",
+      });
+      triage = triageUtterance(text, ctx);
+    } finally {
+      releaseVerdict();
+      clearTimeout(timeout);
+      if (this.#intentRequest === controller) this.#intentRequest = undefined;
+    }
+    if (
+      this.#intentSuppressed() ||
+      taskId !== progress.taskId ||
+      epoch !== this.#liveSpeechEpoch ||
+      ctx.mode !== this.#settings.mode ||
+      (ctx.activeTaskRunning &&
+        !this.#loop.hasActiveTask &&
+        (progress.status === "stopped" ||
+          triage.decision === "soft_steer" ||
+          triage.decision === "hard_steer"))
+    ) {
+      this.#releaseSpeechHold("discard");
+      return;
+    }
+    this.#applyVoiceDecision(text, triage);
+  }
+
+  #applyVoiceDecision(
+    trimmed: string,
+    triage: {
+      decision: IntentRoute;
+      reason: string;
+    },
+  ): void {
+    const now = this.#clock();
     this.#metrics.recordVoiceTriage(triage.decision);
     this.#logger.info("skydive.voice.triage", {
       decision: triage.decision,
       reason: triage.reason,
     });
+
+    if (triage.decision === "queue_task" || triage.decision === "clarify") {
+      this.#sendUserCaption(trimmed, true, "voice");
+      const taskId = this.#progress?.taskId;
+      if (
+        triage.decision === "queue_task" &&
+        taskId &&
+        this.#loop.hasActiveTask &&
+        !this.#queuedVoice
+      ) {
+        // Keep one unexecuted final in memory, tied to this specific task.
+        this.#queuedVoice = {
+          taskId,
+          text: trimmed,
+          mode: this.#settings.mode,
+          ready: false,
+        };
+      }
+      this.#releaseSpeechHold("allow");
+      return;
+    }
 
     if (triage.decision === "drop") {
       if (triage.reason !== "tts_echo") {
@@ -6221,6 +6624,20 @@ export class LiveSkydiveHost extends EventEmitter {
       return;
     }
 
+    if (triage.decision === "progress_query") {
+      this.#sendUserCaption(trimmed, true, "voice");
+      this.emit("voiceTranscript", trimmed);
+      this.#releaseSpeechHold("allow");
+      if (!this.#intentSuppressed()) {
+        const answer = this.#progress?.answer(
+          now,
+          this.#executor.hasPendingConfirmation,
+        );
+        if (answer) this.#dispatchSay(answer, true, true);
+      }
+      return;
+    }
+
     if (triage.decision === "soft_steer") {
       this.#sendUserCaption(trimmed, true, "voice");
       this.emit("voiceTranscript", trimmed);
@@ -6229,6 +6646,7 @@ export class LiveSkydiveHost extends EventEmitter {
       // and the unverified mic note appears once in the next turn.
       this.#releaseSpeechHold("allow");
       if (this.#loop.hasActiveTask) {
+        this.#progress?.update(trimmed, false);
         this.#loop.history.recordUserInput(trimmed, "voice", now);
         this.#loop.pushLive({
           speech: formatUnverifiedLiveMicNote(trimmed),
@@ -6239,6 +6657,7 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     if (triage.decision === "hard_steer") {
+      this.#cancelVoiceWork();
       this.#sendUserCaption(trimmed, true, "voice");
       this.emit("voiceTranscript", trimmed);
       // Strict concurrency ordering (F7):
@@ -6247,15 +6666,25 @@ export class LiveSkydiveHost extends EventEmitter {
       // 3) Discard queued speech-gate actions last so no stale candidate slips out.
       this.#liveSpeechEpoch += 1;
       const steered = this.#loop.amendActiveTask(trimmed, now);
+      if (steered) this.#progress?.update(trimmed, true);
       this.#releaseSpeechHold("discard");
       if (steered) {
         return;
       }
     }
 
-    this.#releaseSpeechHold("allow");
+    if (this.#voiceIntent && this.#loop.hasActiveTask) {
+      this.#liveSpeechEpoch += 1;
+      this.#releaseSpeechHold("discard");
+    } else {
+      this.#releaseSpeechHold("allow");
+    }
     this.#sendUserCaption(trimmed, true, "voice");
     this.emit("voiceTranscript", trimmed);
+    this.#submitVoice(trimmed);
+  }
+
+  #submitVoice(trimmed: string): void {
     void this.#runLiveTask(trimmed, "voice", {
       fromSpeech: true,
       allowSpokenReply: true,
@@ -6301,6 +6730,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #holdForSpeech(speechSeq?: number): void {
+    this.#cancelIntent();
     this.#resetPartialStopTracker();
     this.#triggerRouter.onUtteranceStart();
     // Track U3: Always release the companion's native `speech_hold_v2` lock
@@ -6321,6 +6751,7 @@ export class LiveSkydiveHost extends EventEmitter {
     if (
       this.#loop.hasActiveTask &&
       this.#settings.mode === "drive" &&
+      !this.#voiceIntent &&
       now < this.#adaptiveHoldBypassUntilMs
     ) {
       this.#metrics.recordSpeechHoldBypass();
@@ -6531,6 +6962,8 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #releaseSpeechHold(resolution: "allow" | "discard" = "allow"): void {
+    // ASR cleanup may run before the asynchronous final decision.
+    if (this.#intentRequest && resolution === "allow") return;
     this.#clearSpeechHoldWatchdog();
     if (this.#speechHoldStartedAtMs !== undefined) {
       const heldMs = Math.max(0, this.#clock() - this.#speechHoldStartedAtMs);
@@ -6544,6 +6977,8 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#triggerRouter.setAsrInFlight(false);
     this.#loop.softPause(false);
     this.#speechHeld = false;
+    if (resolution === "allow" && this.#queuedVoice?.ready)
+      queueMicrotask(() => this.#drainQueuedVoice());
     if (this.#pendingSpeechSeq !== undefined || this.#nativeComputerHeld) {
       const seq = this.#pendingSpeechSeq;
       this.#pendingSpeechSeq = undefined;
@@ -6643,6 +7078,7 @@ export class LiveSkydiveHost extends EventEmitter {
         : {}),
     });
 
+    this.#refreshVoiceIntent();
     this.#metrics.setProviderProfile(updated.providerProfile.key);
     if (updated.providerProfile.key !== this.#activeBudgetProfileKey) {
       this.#activeBudgetProfileKey = updated.providerProfile.key;
@@ -6695,6 +7131,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #prepareVoiceReconfigure(): number {
+    this.#cancelIntent(true);
     const revision = ++this.#voiceRevision;
     this.controlCompanionMic("stop", false);
     this.#voice.handleAudioClear("voice_reconfigure");
@@ -6734,8 +7171,11 @@ export class LiveSkydiveHost extends EventEmitter {
       if (this.#speechHeld || this.#pendingSpeechSeq !== undefined) {
         this.#releaseSpeechHold();
       }
+      const wasOff = this.#voice.voiceMode === "off";
       await this.#voice.reconfigure(resolved);
       if (this.#voiceRevision !== revision) return;
+      if (this.#autoVoiceIntent && wasOff !== (this.#voice.voiceMode === "off"))
+        this.#refreshVoiceIntent();
       if (this.#speechHeld || this.#pendingSpeechSeq !== undefined) {
         this.#releaseSpeechHold();
       }
@@ -6939,16 +7379,20 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
-  #dispatchSay(text: string, speak: boolean): void {
+  #dispatchSay(text: string, speak: boolean, progress = false): void {
     const trimmed = text.trim();
     if (!trimmed) return;
-    this.#lastAgentSayText = trimmed;
-    this.#lastAgentSayAtMs = this.#clock();
+    if (progress) {
+      this.#progressEcho = { lastSayText: trimmed, lastSayAtMs: this.#clock() };
+    } else {
+      this.#lastAgentSayText = trimmed;
+      this.#lastAgentSayAtMs = this.#clock();
+    }
     const shouldSpeak = Boolean(
       speak &&
       this.#settings.spokenRepliesEnabled &&
       !this.#privacyHoldActive &&
-      this.#activeTurnAllowSpokenReply &&
+      (progress || this.#activeTurnAllowSpokenReply) &&
       this.#voice.voiceMode !== "off" &&
       this.#voice.voiceMode !== "xai-live",
     );
