@@ -1281,6 +1281,13 @@ export class LiveLoop {
     });
   }
 
+  invalidateCapture(): void {
+    // Voice turns can reuse a committed frame even when the frame store is empty.
+    this.#lastCommittedFrame = undefined;
+    this.#liveFrames = [];
+    void this.stop("wake_refresh");
+  }
+
   async stop(reason = "user_stop"): Promise<void> {
     this.#cancelPrefill();
     this.#cancelPreencode();

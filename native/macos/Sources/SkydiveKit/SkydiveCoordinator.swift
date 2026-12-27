@@ -289,6 +289,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private var lockObserver: NSObjectProtocol?
     private var unlockObserver: NSObjectProtocol?
+    private var wakeObservers: [NSObjectProtocol] = []
     private var sessionActiveObserver: NSObjectProtocol?
     private var shouldExitOnStop = true
 
@@ -351,6 +352,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let obs = sessionObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         if let obs = lockObserver { DistributedNotificationCenter.default().removeObserver(obs) }
         if let obs = unlockObserver { DistributedNotificationCenter.default().removeObserver(obs) }
+        for obs in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         if let obs = sessionActiveObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         inputTap.stop()
         hotKeyManager.unregister()
@@ -587,6 +589,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.cancelPendingConfirmIfAny()
             self.commandExecutor.clickPacing.finish(tab: false)
             _ = self.modifierTracker.releaseIfPermitted()
+        }
+        captureManager.onWakeRefresh = { [weak self] generation in
+            self?.emitCaptureState(state: "active", generation: generation, drainedCommands: 0,
+                                   drainedInspects: 0, reason: "wake_refresh")
         }
         captureManager.onFrameReady = { [weak self] jpeg, meta, seq in
             guard let self else { return }
@@ -1231,6 +1237,17 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
+    private func checkCaptureAfterWake() {
+        guard let session = stateLock.withLock({ sessionId }) else { return }
+        captureManager.checkCaptureAfterWake { [weak self] in
+            guard let self else { return false }
+            return self.stateLock.withLock {
+                self.isStarted && self.sessionId == session && self.captureEnabledFromSession &&
+                    !self.voicePrivacy.awaitingUnlock
+            }
+        }
+    }
+
     private func observeWorkspaceActivation() {
         // A locked desktop can still produce ScreenCaptureKit frames and AX elements.
         // Reject pending work promptly, then require a new safe frame after unlock.
@@ -1253,6 +1270,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                                         at: SkydiveProtocolConstants.monotonicNowMs())
             }
             self.scheduleTextPrivacyProbe()
+            self.checkCaptureAfterWake()
+        }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in self?.checkCaptureAfterWake() })
         }
         lockObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: onLock)
@@ -2255,7 +2278,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         self.commandExecutor.currentCancellationGeneration() != enqueueGen {
                 outcome = CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped,
                     code: .cancelled, heldModifiers: self.modifierTracker.snapshotAIHeldModifiers())
-            } else if !self.speechTargetMatches(payload) {
+            } else if (!payload.isCleanupOnly && payload.mode != .dryRun && self.captureManager.requiresFreshFrame) ||
+                        !self.speechTargetMatches(payload) {
                 outcome = CommandExecutionOutcome(ok: false, error: "stale_context", status: .skipped, code: .staleContext)
             } else if requiresActuator && !self.modifierTracker.beginActuation() {
                 outcome = CommandExecutionOutcome(ok: false, error: "lease_preempted", nackReason: "lease_preempted",
@@ -3955,12 +3979,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             coordinatorCapturePowerGen &+= 1
             let cbs = commandDrainCallbacks
             commandDrainCallbacks.removeAll()
-            return (isStarted, captureEnabledFromSession, cbs)
+            return (isStarted && sessionId != nil && !voicePrivacy.awaitingUnlock, captureEnabledFromSession, cbs)
         }
         for cb in flushCbs { cb() }
+        guard !captureManager.isStreamActive else { return }
         let screenGranted = permissionsManager.currentStatus().screenRecording == "granted"
-        let shouldStartStream = started && captureEnabled && screenGranted
-        guard captureManager.isHibernated || (shouldStartStream && !captureManager.isStreamActive) else {
+        let shouldStartStream = started && captureEnabled && screenGranted &&
+            privacyPolicy.evaluate(frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) == .allowed
+        guard captureManager.isHibernated || shouldStartStream else {
             return
         }
         let res = captureManager.wakeFromHibernate(startStream: shouldStartStream)

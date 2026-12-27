@@ -1649,6 +1649,84 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
 });
 
 describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation inspect refresh", () => {
+  it("discards pre-wake pixels and cancels an in-flight plan before accepting the same static screen again", async () => {
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+    let startPlanning!: () => void;
+    let resumePlanning!: () => void;
+    const planning = new Promise<void>((resolve) => (startPlanning = resolve));
+    const resume = new Promise<void>((resolve) => (resumePlanning = resolve));
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      liveModel: {
+        async *streamFast() {
+          startPlanning();
+          await resume;
+          yield "click 320 180\n";
+        },
+        async completeSlow() {
+          return { content: "{}", elapsedMs: 1 };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return undefined;
+        },
+      },
+    });
+    await host.start();
+    const companion = createCompanionClient();
+    const actions: ComputerCommandsData[] = [];
+    companion.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") actions.push(msg.data);
+    });
+    try {
+      companion.connect();
+      companion.sendEnvelope("auth", {
+        token: host.authToken,
+        protocol_version: 1,
+        protocol_minor: 1,
+        app_version: "test",
+        pid: 9292,
+        capabilities: ["protocol.v1.1", "capture.idle_hibernate"],
+      });
+      const pixels = makeSolidJpeg(80, 45, 50, 70, 120);
+      const sendFrame = (seq: number, gen: number) => {
+        companion.sendEnvelope(
+          "media.frame.meta",
+          makeFrameMeta(seq, { frame_gen: gen }),
+        );
+        companion.sendBinary(BINARY_KIND_JPEG, Date.now(), seq, pixels);
+      };
+      sendFrame(1, 1);
+      expect(host.frameStore.latest()?.frameGen).toBe(1);
+      const turn = host.runTurn("Click the blue button");
+      await planning;
+      companion.sendEnvelope("capture.state", {
+        state: "active",
+        generation: 1,
+        reason: "wake_refresh",
+        drained_commands: 0,
+        drained_inspects: 0,
+      });
+      expect(host.frameStore.latest()).toBeUndefined();
+      expect(host.frameRing.latestComplete()).toBeUndefined();
+      expect(host.executor.latestFrameMeta).toBeUndefined();
+      sendFrame(2, 1); // In flight before invalidation, delivered afterwards.
+      expect(host.frameStore.latest()?.frameGen).toBeUndefined();
+      expect(host.executor.latestFrameMeta).toBeUndefined();
+      sendFrame(3, 2);
+      resumePlanning();
+      expect((await turn).ok).toBe(false);
+      expect(actions.flatMap((a) => a.cmds.map((c) => c.verb))).not.toContain(
+        "click",
+      );
+      expect(host.frameStore.latest()?.frameGen).toBe(2);
+    } finally {
+      resumePlanning();
+      await host.stop("shutdown");
+    }
+  });
+
   it("§20.1: scales dual-display mosaic tiles across downscaling & motion sampling, renders multi-display resolutionNote, and routes secondary thumbnail clicks to display #2 without clamping to display #1", async () => {
     const store = new LiveFrameStore();
     // 2400x1080 composite JPEG: active primary display #1 [0,0,1920,1080] + right-strip secondary display #2 thumbnail [1920,0,480,270].
