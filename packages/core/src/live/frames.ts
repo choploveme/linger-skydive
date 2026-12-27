@@ -1353,8 +1353,44 @@ export function drawPointerCrosshair(
   y: number,
   quality: number = LIVE_PARAMS.frameJpegQuality,
 ): Uint8Array {
+  const pixels = paintCrosshair(jpeg, x, y);
+  return pixels ? encodeRgbaToJpeg(pixels, quality) : jpeg;
+}
+
+/** Local fallback when the companion did not stamp the landing point. */
+export function stampPointerCapture(
+  meta: MediaFrameMetaData,
+  jpeg: Uint8Array,
+  x: number,
+  y: number,
+): { meta: MediaFrameMetaData; jpeg: Uint8Array } {
+  const marked: MediaFrameMetaData = { ...meta, last_pointer_marker: [x, y] };
+  const pixels = paintCrosshair(jpeg, x, y);
+  if (!pixels) return { meta: marked, jpeg };
+  // Supply the same diff input as a companion-side render rather than decoding
+  // the just-encoded image again. Never let a grid bypass dimension checks.
+  const grid =
+    meta.luma_grid_64x36_b64 ??
+    (pixels.width === meta.width && pixels.height === meta.height
+      ? Buffer.from(Uint8ClampedArray.from(buildLumaGrid(pixels))).toString(
+          "base64",
+        )
+      : undefined);
+  // A native SHM descriptor still names the original, unmarked bytes.
+  const { vision_shm: _original, ...local } = marked;
+  return {
+    jpeg: encodeRgbaToJpeg(pixels, LIVE_PARAMS.frameJpegQuality),
+    meta: grid ? { ...local, luma_grid_64x36_b64: grid } : local,
+  };
+}
+
+function paintCrosshair(
+  jpeg: Uint8Array,
+  x: number,
+  y: number,
+): DecodedRgbaImage | undefined {
   const decoded = decodeJpegSafe(jpeg);
-  if (!decoded) return jpeg;
+  if (!decoded) return undefined;
 
   const working: DecodedRgbaImage = {
     width: decoded.width,
@@ -1407,7 +1443,7 @@ export function drawPointerCrosshair(
     }
   }
 
-  return encodeRgbaToJpeg(working, quality);
+  return working;
 }
 
 function sampleBilinearLuma(

@@ -14,6 +14,12 @@ capture clock while retaining the same image sequence. `waitFresh` accepts
 that observation. `waitChangedAfter` additionally requires a different image
 sequence. Both support cancellation.
 
+When the host has to draw a landing marker locally, it can sample the
+64 × 36 luma grid from the painted pixels before JPEG compression. The
+ingest path still checks dimensions and downsizes oversized images. Native
+grids keep precedence, and a rewritten JPEG drops the SHM handle to the
+original pixels. The click-safety patch check still uses the actual JPEG.
+
 The observation store retains up to 16 recent frame references under a 12 MiB
 budget, always retaining the newest frame. The host discards incompatible
 history on a change of target, geometry, display, generation or exclusion

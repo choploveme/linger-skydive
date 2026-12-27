@@ -132,7 +132,7 @@ import {
 } from "./companion-executor.js";
 import {
   captureMacLocalScreenFrame,
-  drawPointerCrosshair,
+  stampPointerCapture,
   LiveFrameStore,
   readJpegDimensions,
 } from "./frames.js";
@@ -5953,6 +5953,13 @@ export class LiveSkydiveHost extends EventEmitter {
     let meta: MediaFrameMetaData = completed.meta;
     let jpegBytes = completed.jpeg;
 
+    if (
+      isProtectedBundleId(meta.frontmost_bundle_id) ||
+      isProtectedBundleId(meta.capture_bundle_id)
+    ) {
+      meta = { ...meta, secure_input: true };
+    }
+
     // Spec §9.5: When the companion did not draw `last_pointer_marker`, stamp
     // a local red crosshair at the last pointer landing point on post-action frames,
     // verifying frame seq / monotonic timestamp so pre-action in-flight frames
@@ -5981,17 +5988,14 @@ export class LiveSkydiveHost extends EventEmitter {
               : 1;
           const cx = Math.round(lx * scaleX);
           const cy = Math.round(ly * scaleY);
-          jpegBytes = drawPointerCrosshair(jpegBytes, cx, cy);
-          meta = { ...meta, last_pointer_marker: [cx, cy] };
+          ({ jpeg: jpegBytes, meta } = stampPointerCapture(
+            meta,
+            jpegBytes,
+            cx,
+            cy,
+          ));
         }
       }
-    }
-
-    if (
-      isProtectedBundleId(meta.frontmost_bundle_id) ||
-      isProtectedBundleId(meta.capture_bundle_id)
-    ) {
-      meta = { ...meta, secure_input: true };
     }
 
     const ingested = this.#frameStore.ingestCompanionFrame(meta, jpegBytes);
