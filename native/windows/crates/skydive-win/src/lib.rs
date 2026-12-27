@@ -9,7 +9,7 @@ mod audio;
 #[cfg(windows)]
 mod capsule;
 #[cfg(windows)]
-mod capture;
+pub mod capture;
 #[cfg(windows)]
 mod hooks;
 #[cfg(windows)]
@@ -31,10 +31,23 @@ mod win_platform {
     use serde_json::{json, Value};
     use skydive_proto::{Backend, Cancel, Frame, Result};
     use std::{
+        cell::Cell,
         sync::mpsc::Receiver,
         time::{Duration, Instant},
     };
     use windows::Win32::Foundation::POINT;
+
+    thread_local! {
+        static LAST_CAPTURE_STAMP: Cell<Option<(bool, Instant)>> = const { Cell::new(None) };
+    }
+
+    pub fn record_last_capture_stamp(is_fresh: bool, captured_at: Instant) {
+        LAST_CAPTURE_STAMP.with(|cell| cell.set(Some((is_fresh, captured_at))));
+    }
+
+    pub fn take_last_capture_stamp() -> Option<(bool, Instant)> {
+        LAST_CAPTURE_STAMP.with(|cell| cell.take())
+    }
 
     pub struct Platform {
         hooks: hooks::Hooks,
@@ -56,6 +69,7 @@ mod win_platform {
         bounds: Option<[i32; 4]>,
         peek_display_id: Option<u32>,
         hotkey: bool,
+        pointer_speed_mode: input::PointerSpeedMode,
         host: Option<u32>,
         recent: table::Recent,
     }
@@ -102,6 +116,7 @@ mod win_platform {
                 bounds: None,
                 peek_display_id: None,
                 hotkey: false,
+                pointer_speed_mode: input::PointerSpeedMode::Balanced,
                 host: None,
                 recent: table::Recent::default(),
             })
@@ -334,6 +349,7 @@ mod win_platform {
         }
 
         fn capture(&mut self) -> Result<Frame> {
+            let _ = take_last_capture_stamp();
             if !self.active {
                 return Err("tcc_denied");
             }
@@ -341,7 +357,13 @@ mod win_platform {
                 let target = startup::Target::current_with_peek(true, self.peek_display_id)?;
                 self.interrupted_at = None;
                 let before = self.automation.inspect(&target, None, true)?;
-                let mut rgb = self.capture.image(&target)?;
+                let captured = self.capture.image_stamped(&target)?;
+                let mut rgb = captured.rgb;
+                let is_fresh = self.capture.last_capture_is_fresh();
+                let captured_at = self
+                    .capture
+                    .last_captured_at()
+                    .unwrap_or(captured.captured_at);
                 if startup::has_visible_protected_window() {
                     return Err("privacy_suppressed");
                 }
@@ -360,6 +382,7 @@ mod win_platform {
                 let r = target.window;
                 self.bounds = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
                 let table = self.recent.resolve(&before.focus, before.table);
+                record_last_capture_stamp(is_fresh, captured_at);
                 return Ok(Frame {
                     rgb,
                     width: rect[2] as u32,
@@ -398,7 +421,13 @@ mod win_platform {
             self.owner = Some((hwnd.0 as usize, target.pid));
             self.interrupted_at = None;
             let before = self.automation.inspect(&target, None, true)?;
-            let rgb = self.capture.image(&target)?;
+            let captured = self.capture.image_stamped(&target)?;
+            let rgb = captured.rgb;
+            let is_fresh = self.capture.last_capture_is_fresh();
+            let captured_at = self
+                .capture
+                .last_captured_at()
+                .unwrap_or(captured.captured_at);
             let after = self.automation.inspect(&target, None, false)?;
             if before.focus != after.focus || startup::Target::current()? != target {
                 return Err("stale_context");
@@ -408,6 +437,7 @@ mod win_platform {
             let r = target.window;
             self.bounds = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
             let table = self.recent.resolve(&before.focus, before.table);
+            record_last_capture_stamp(is_fresh, captured_at);
             Ok(Frame {
                 rgb,
                 width: rect[2] as u32,
@@ -446,6 +476,7 @@ mod win_platform {
                 &self.automation,
                 &self.held,
                 self.restricted.is_none(),
+                self.pointer_speed_mode,
             );
             if let Err(reason) = result {
                 if matches!(reason, "user_takeover" | "escape_killswitch") {
@@ -475,8 +506,32 @@ mod win_platform {
         }
         fn shortcut(&mut self, text: &str) -> Result<()> {
             let result = self.hooks.shortcut(text);
-            self.hotkey = result.is_ok();
+            let trimmed = text.trim();
+            let disabled = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none");
+            self.hotkey = result.is_ok() && !disabled;
             result
+        }
+        fn set_pointer_speed_mode(&mut self, mode: &str) {
+            self.pointer_speed_mode = input::PointerSpeedMode::from_str_lossy(mode);
+        }
+    }
+
+    impl Platform {
+        pub fn set_vision_shm_enabled(&mut self, enabled: bool) {
+            self.capture.set_vision_shm_enabled(enabled);
+        }
+
+        pub fn vision_shm_enabled(&self) -> bool {
+            self.capture.vision_shm_enabled()
+        }
+
+        pub fn stage_vision_shm(
+            &mut self,
+            jpeg: &[u8],
+            width: u32,
+            height: u32,
+        ) -> Option<capture::VisionShmDescriptor> {
+            self.capture.stage_vision_shm(jpeg, width, height)
         }
     }
 
@@ -507,4 +562,4 @@ mod win_platform {
 }
 
 #[cfg(windows)]
-pub use win_platform::Platform;
+pub use win_platform::{record_last_capture_stamp, take_last_capture_stamp, Platform};

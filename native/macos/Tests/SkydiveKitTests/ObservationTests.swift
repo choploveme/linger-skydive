@@ -527,6 +527,31 @@ final class ObservationTests: XCTestCase {
         XCTAssertFalse(queue.accept(choice(3), for: now))
     }
 
+    func testScrollRevalidationReferencesOnlyTheCurrentUnchangedTable() throws {
+        var queue = AXObservationQueue()
+        func table(_ seq: UInt64, _ y: Double) -> AXSnapshotResult {
+            AXSnapshotResult(tableId: "t-\(seq)", frameSeq: seq, targetBundleID: "app", targetPID: 21,
+                             truncated: false, elements: [
+                AXElementEntry(n: 2, role: "AXScrollArea", name: "Private", bounds: [1, 2, 50, 60],
+                               actions: [], windowId: 9, scrollY: y)])
+        }
+        let first = try XCTUnwrap(queue.enqueue(frameSeq: 1, captureMs: 10, target: foreground))
+        XCTAssertTrue(queue.accept(table(1, 0.1), for: first))
+        let second = try XCTUnwrap(queue.enqueue(frameSeq: 2, captureMs: 20, target: foreground))
+        var duplicate: AXSnapshotResult?
+        XCTAssertFalse(queue.accept(table(2, 0.1), for: second) { duplicate = $0 })
+        let original = try XCTUnwrap(duplicate)
+        let proof = try XCTUnwrap(queue.unchangedMessage(for: second, table: original))
+        XCTAssertEqual(proof, ["table_id": .string("t-1"), "table_frame_seq": .int(1),
+                               "frame_seq": .int(2), "target_pid": .int(21), "target_bundle_id": .string("app")])
+        let third = try XCTUnwrap(queue.enqueue(frameSeq: 3, captureMs: 30, target: foreground))
+        XCTAssertNil(queue.unchangedMessage(for: second, table: original))
+        XCTAssertTrue(queue.accept(table(3, 0.2), for: third))
+        XCTAssertNil(queue.unchangedMessage(for: third, table: original))
+        queue.didAct(at: 40)
+        XCTAssertNil(queue.unchangedMessage(for: third, table: original))
+    }
+
     func testBusyScannerCoalescesPendingFramesAndNeverPublishesBackwards() throws {
         var observations = AXObservationQueue()
         let first = try XCTUnwrap(observations.enqueue(frameSeq: 1, captureMs: 10, target: foreground))

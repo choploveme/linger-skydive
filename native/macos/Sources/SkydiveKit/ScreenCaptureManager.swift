@@ -4,11 +4,172 @@ import CoreGraphics
 import CoreImage
 import CoreMedia
 import CoreVideo
+import Darwin
 import Foundation
 import ImageIO
 import os
 import ScreenCaptureKit
 import UniformTypeIdentifiers
+
+public struct VisionShmDescriptor: Equatable, Sendable {
+    public let name: String
+    public let len: Int
+    public let width: Int
+    public let height: Int
+    public let fmt: String
+
+    public init(name: String, len: Int, width: Int, height: Int, fmt: String = "jpeg") {
+        self.name = name
+        self.len = len
+        self.width = width
+        self.height = height
+        self.fmt = fmt
+    }
+
+    public func toJSONValue() -> JSONValue {
+        .object([
+            "name": .string(name),
+            "len": .int(Int64(len)),
+            "width": .int(Int64(width)),
+            "height": .int(Int64(height)),
+            "fmt": .string(fmt),
+        ])
+    }
+}
+
+/// Bounded rotating POSIX shared-memory staging ring (`<= 30`-char `/sv_in_...` names
+/// matching `strata::vision_shm::is_valid_shm_name`) for zero-copy local frame handoff.
+package final class VisionShmStagingRing: @unchecked Sendable {
+    public static let defaultMaxSlots = 4
+    public static let maxBytesPerFrame = 4 * 1024 * 1024
+    public static let maxPosixNameLength = 30
+
+    private typealias ShmOpenCreateFn = @convention(c) (UnsafePointer<CChar>, Int32, mode_t) -> Int32
+    private static let cShmOpen: ShmOpenCreateFn? = {
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "__shm_open") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: ShmOpenCreateFn.self)
+    }()
+
+    private let lock = NSLock()
+    private let maxSlots: Int
+    private var seq: UInt64 = 0
+    private var activeNames: [String] = []
+
+    public init(maxSlots: Int = VisionShmStagingRing.defaultMaxSlots) {
+        self.maxSlots = max(1, maxSlots)
+    }
+
+    deinit {
+        unlinkAll()
+    }
+
+    public static func isValidPosixShmName(_ name: String) -> Bool {
+        guard !name.isEmpty, name.utf8.count <= maxPosixNameLength, name.hasPrefix("/"), name.count >= 2 else {
+            return false
+        }
+        for scalar in name.unicodeScalars.dropFirst() {
+            let v = scalar.value
+            let ok = (v >= 0x61 && v <= 0x7A) || (v >= 0x41 && v <= 0x5A) ||
+                (v >= 0x30 && v <= 0x39) || v == 0x5F || v == 0x2D || v == 0x2E
+            if !ok { return false }
+        }
+        return true
+    }
+
+    private func nextNameLocked() -> String {
+        seq &+= 1
+        let pidHex = String(UInt32(bitPattern: getpid()), radix: 16)
+        var seqHex = String(seq, radix: 16)
+        let randHex = String(UInt32.random(in: 0...UInt32.max), radix: 16).leftPadded(to: 8, with: "0")
+        var base = "/sv_in_\(pidHex)_\(seqHex)"
+        var avail = Self.maxPosixNameLength - base.count - 1
+        if avail < 4 {
+            seqHex = String(seq & 0xFFFF_FFFF, radix: 16)
+            base = "/sv_in_\(pidHex)_\(seqHex)"
+            avail = Self.maxPosixNameLength - base.count - 1
+        }
+        if avail > 0 {
+            return "\(base)_\(randHex.prefix(avail))"
+        }
+        return String(base.prefix(Self.maxPosixNameLength))
+    }
+
+    public func stage(jpegData: Data, width: Int, height: Int) -> VisionShmDescriptor? {
+        guard let shmOpen = Self.cShmOpen,
+              !jpegData.isEmpty,
+              jpegData.count <= Self.maxBytesPerFrame,
+              width > 0,
+              height > 0 else {
+            return nil
+        }
+
+        let name = lock.withLock { nextNameLocked() }
+        guard Self.isValidPosixShmName(name) else { return nil }
+
+        // Defensive unlink before O_CREAT|O_EXCL in case a previous dead PID reused the exact name.
+        _ = name.withCString { Darwin.shm_unlink($0) }
+        let fd = name.withCString { shmOpen($0, O_CREAT | O_EXCL | O_RDWR, mode_t(0o600)) }
+        guard fd >= 0 else { return nil }
+
+        let size = jpegData.count
+        if Darwin.ftruncate(fd, off_t(size)) != 0 {
+            Darwin.close(fd)
+            _ = name.withCString { Darwin.shm_unlink($0) }
+            return nil
+        }
+
+        let mapped = Darwin.mmap(nil, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+        Darwin.close(fd)
+        guard let mapped, mapped != MAP_FAILED else {
+            _ = name.withCString { Darwin.shm_unlink($0) }
+            return nil
+        }
+
+        jpegData.withUnsafeBytes { rawBuf in
+            if let base = rawBuf.baseAddress {
+                memcpy(mapped, base, size)
+            }
+        }
+        Darwin.munmap(mapped, size)
+
+        let evicted: [String] = lock.withLock {
+            activeNames.append(name)
+            var drop: [String] = []
+            while activeNames.count > maxSlots {
+                drop.append(activeNames.removeFirst())
+            }
+            return drop
+        }
+        for old in evicted {
+            _ = old.withCString { Darwin.shm_unlink($0) }
+        }
+        return VisionShmDescriptor(name: name, len: size, width: width, height: height, fmt: "jpeg")
+    }
+
+    public func activeSegmentNames() -> [String] {
+        lock.withLock { activeNames }
+    }
+
+    public func unlinkAll() {
+        let names = lock.withLock { () -> [String] in
+            let current = activeNames
+            activeNames.removeAll()
+            return current
+        }
+        for name in names {
+            _ = name.withCString { Darwin.shm_unlink($0) }
+        }
+    }
+}
+
+private extension String {
+    func leftPadded(to length: Int, with pad: Character) -> String {
+        guard count < length else { return self }
+        return String(repeating: pad, count: length - count) + self
+    }
+}
 
 public struct FrameDiffResult: Equatable, Sendable {
     public let changed: Bool
@@ -41,12 +202,32 @@ public struct SystemAudioCaptureConfiguration: Equatable, Sendable {
 }
 
 /// Deterministic dual-tier 32x32 ViT tile-budget scaler for standard cruising
-/// frames (`<= 768` tiles) and on-demand high-resolution `inspect` frames (`<= 2,048` tiles).
+/// frames (`<= 1,024` tiles default, configurable `1,024...1,280`) and on-demand
+/// high-resolution `inspect` frames (`<= 2,048` tiles).
 public enum TileBudgetScaler {
     public static let patch: Int = 32
     public static let hardCap: Int = 4_096
     public static let maxAxisTiles: Int = 255
-    public static let cruiseCap: Int = 768
+    public static let defaultCruiseCap: Int = 1_024
+    public static let minCruiseCap: Int = 1_024
+    public static let maxCruiseCap: Int = 1_280
+    private static let cruiseCapLock = OSAllocatedUnfairLock(initialState: defaultCruiseCap)
+    public static var cruiseCap: Int {
+        get { cruiseCapLock.withLock { $0 } }
+        set {
+            let clamped = max(minCruiseCap, min(maxCruiseCap, newValue))
+            cruiseCapLock.withLock { $0 = clamped }
+        }
+    }
+    @discardableResult
+    public static func setCruiseCap(_ cap: Int) -> Int {
+        let clamped = max(minCruiseCap, min(maxCruiseCap, cap))
+        cruiseCapLock.withLock { $0 = clamped }
+        return clamped
+    }
+    public static func resetCruiseCap() {
+        cruiseCapLock.withLock { $0 = defaultCruiseCap }
+    }
     public static let inspectCap: Int = 2_048
     public static let standardRefRatio: Double = 0.41
     public static let inspectRefRatio: Double = 0.78
@@ -843,6 +1024,7 @@ struct PostActionFrames {
     enum Decision: Equatable, Sendable { case discard, changedOnly, send }
 
     private var lastStandardMs: Double = -.infinity
+    private var lastWakeMs: Double = -.infinity
     private var lastActionMs: Double = -.infinity
     private(set) var pending: StillFrameRequest?
     private(set) var verification: ActionFrameBaseline?
@@ -886,7 +1068,18 @@ struct PostActionFrames {
         return true
     }
 
-    func decision(at captureMs: Double, request: StillFrameRequest?) -> Decision {
+    mutating func requestAfterWake(at time: Double) -> Bool {
+        guard request(after: time) else { return false }
+        lastWakeMs = time
+        return true
+    }
+
+    func hasStandardFrame(since time: Double) -> Bool { lastStandardMs >= time }
+    var awaitingWakeFrame: Bool { !hasStandardFrame(since: lastWakeMs) }
+
+    func decision(at captureMs: Double, request: StillFrameRequest?, hasCaptureTime: Bool = true) -> Decision {
+        // A queued sample's receipt time cannot prove that it was acquired after wake.
+        guard !awaitingWakeFrame || hasCaptureTime else { return .discard }
         guard captureMs >= lastActionMs else { return .discard }
         if request?.tier == .inspect { return .send }
         if case .postAction(let timeMs, _, _) = request, pendingAfterMs != timeMs { return .discard }
@@ -1119,6 +1312,47 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var composerGate = ComposerCaptureGate()
     private var activeDisplayID: CGDirectDisplayID = 0
     private var lastCursorDisplayID: CGDirectDisplayID = 0
+    private var displayLocked = false
+    private var lockedDisplayID: CGDirectDisplayID?
+    private var visionShmStagingEnabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["SKYDIVE_VISION_SHM"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
+    }()
+    private let visionShmRing = VisionShmStagingRing()
+
+    /// Opt-in POSIX shared-memory frame staging (`SKYDIVE_VISION_SHM=1`).
+    public var enableVisionShmStaging: Bool {
+        get { stateLock.withLock { visionShmStagingEnabled } }
+        set {
+            stateLock.withLock { visionShmStagingEnabled = newValue }
+            if !newValue {
+                visionShmRing.unlinkAll()
+            }
+        }
+    }
+
+    package func stageVisionShmForTesting(jpegData: Data, width: Int, height: Int) -> VisionShmDescriptor? {
+        guard enableVisionShmStaging else { return nil }
+        return visionShmRing.stage(jpegData: jpegData, width: width, height: height)
+    }
+
+    package func activeVisionShmNamesForTesting() -> [String] {
+        visionShmRing.activeSegmentNames()
+    }
+    private struct CachedFrontmostApp: Sendable {
+        var bundleID: String?
+        var appName: String?
+        var pid: pid_t?
+        var updatedAtMs: Double = 0
+        var populated: Bool = false
+    }
+    private let frontmostLock = NSLock()
+    private var cachedFrontmostApp = CachedFrontmostApp()
+    private var frontmostRefreshInFlight = false
+    private var workspaceActivateObserver: NSObjectProtocol?
     /// Port D rollback flag (defaults to `true`): follow cursor across displays ONLY when the cursor
     /// actually moved to a different display since last check, so `peek` / `open` onto Display B
     /// is never yanked back by a parked hardware cursor on Display A.
@@ -1139,6 +1373,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var showsCursor: Bool { cursorPreference && !readingLabels }
     package static func jpegQuality(_ tier: TileBudgetTier) -> Double { tier == .inspect ? 0.82 : 0.72 }
     private var isRunning = false
+    // A permissions poll or a host wake must not undo a stop in the macOS picker.
+    private var stoppedByUser = false
     // Live JPEG and inspect ROI share a wire sequence. An ROI must never
     // rename the latest full-screen snapshot or its AX/click observations.
     private var mediaSeq: UInt32 = 0
@@ -1163,10 +1399,16 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var targetUnavailable = false
     private var targetMonitor: DispatchSourceTimer?
     private var suppressionRecoveryTimer: DispatchSourceTimer?
+    private var wakeAfterPrivacyClearance: (@Sendable () -> Bool)?
     private var activeCaptureRect: CGRect?
     private var activeTargetAppPID: pid_t?
     private var activeTargetAppBundleID: String?
-    private var isSwitchingStream = false
+    private struct StreamSwitch: Equatable {
+        let id = UUID()
+        let isRecovery: Bool
+    }
+    private var streamSwitch: StreamSwitch?
+    private var isSwitchingStream: Bool { streamSwitch != nil }
     private var pendingStreamSwitch = false
     private var pendingPointerMarker: (point: CGPoint, recordedAtMs: Double)?
     private var hostParentPID: pid_t?
@@ -1178,9 +1420,12 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var pendingWakeInspectClosures: [@Sendable () -> Void] = []
     private var pendingStreamStopTask: Task<Bool, Never>?
     private var unstoppedStreams: [SCStream] = []
+    private var pendingWakeProbe: WakeProbe?
     private let roiPublishGate = NSLock()
     /// Test hook simulating an active `SCStream.stopCapture()` invocation in headless unit tests [Round-2 P1-7].
     var simulatedStreamStopHookForTesting: (@Sendable () async throws -> Void)?
+    /// Test hook bypassing live ScreenCaptureKit display capture in `peekSecondaryDisplayStatic` for unit tests.
+    var secondaryStaticPeekMockForTesting: (@Sendable (_ displayID: CGDirectDisplayID, _ requestId: String, _ tier: TileBudgetTier) -> (jpeg: Data, width: Int, height: Int, rect: CGRect, scale: Double)?)?
 
     /// Leak-proof once-only token tracking an in-flight still/ROI capture (`SCScreenshotManager`).
     /// Guarantees `inFlightCaptureCount` decrements even if a framework callback is dropped on teardown [D4-08].
@@ -1220,6 +1465,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     public static let roiJpegQuality: Double = 0.85
 
     public var onFrameReady: FrameHandler?
+    var onWakeRefresh: (@Sendable (UInt64) -> Void)?
+    public var onSecondaryPeekFrameReady: FrameHandler?
     var onDisplayInvalidated: (@Sendable () -> Void)?
     public var onROIFeatureReady: (@Sendable (_ jpeg: Data, _ seq: UInt32, _ roiRect: [Double]) -> Void)?
     public var onROIInspectFrameReady: (@Sendable (_ jpeg: Data, _ meta: [String: JSONValue], _ seq: UInt32) -> Void)?
@@ -1251,8 +1498,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         previousCursorDisplayID: CGDirectDisplayID,
         currentCursorDisplayID: CGDirectDisplayID,
         activeDisplayID: CGDirectDisplayID,
-        movedOnly: Bool = true
+        movedOnly: Bool = true,
+        displayLocked: Bool = false
     ) -> Bool {
+        guard !displayLocked else { return false }
         guard activeDisplayID != 0, currentCursorDisplayID != 0, currentCursorDisplayID != activeDisplayID else {
             return false
         }
@@ -1260,6 +1509,29 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             return previousCursorDisplayID != 0 && currentCursorDisplayID != previousCursorDisplayID
         }
         return true
+    }
+
+    public var isDisplayLocked: Bool {
+        stateLock.withLock { displayLocked }
+    }
+
+    public var currentLockedDisplayID: CGDirectDisplayID? {
+        stateLock.withLock { displayLocked ? lockedDisplayID : nil }
+    }
+
+    public func setDisplayLock(locked: Bool, displayID: CGDirectDisplayID? = nil) {
+        stateLock.withLock {
+            displayLocked = locked
+            if locked {
+                if let displayID, displayID != 0 {
+                    lockedDisplayID = displayID
+                } else if activeDisplayID != 0 {
+                    lockedDisplayID = activeDisplayID
+                }
+            } else {
+                lockedDisplayID = nil
+            }
+        }
     }
 
     /// Resolves the display containing the frontmost application's top-most visible standard window.
@@ -1297,10 +1569,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         return winDisplayID
     }
 
-    /// Aligns active capture to the frontmost key window's display at turn start unless a virtual peek is active.
+    /// Aligns active capture to the frontmost key window's display at turn start unless a virtual peek or display lock is active.
     public func alignWithFrontmostWindowIfUnpeeked() {
-        let isPeekPinned = stateLock.withLock { pendingPeek != nil || peekCursorDisplay != nil }
-        guard !isPeekPinned else { return }
+        let isPeekOrLockPinned = stateLock.withLock { pendingPeek != nil || peekCursorDisplay != nil || displayLocked }
+        guard !isPeekOrLockPinned else { return }
         _ = alignWithFrontmostWindowDisplayIfNeeded()
     }
 
@@ -1329,6 +1601,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 }
                 pendingPeek = (displayID, requestID)
                 peekCursorDisplay = cursorDisplay
+                if displayLocked {
+                    lockedDisplayID = displayID
+                }
                 snapshotSource = nil
                 clearFrameLocked()
                 _ = frameFence.bumpGeneration()
@@ -1343,6 +1618,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             }
             pendingPeek = (displayID, requestID)
             peekCursorDisplay = cursorDisplay
+            if displayLocked {
+                lockedDisplayID = displayID
+            }
             snapshotSource = nil
             clearFrameLocked()
             if generation == currentGen {
@@ -1372,7 +1650,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         knownDisplayIDs: [CGDirectDisplayID],
         isSwitching: Bool,
         pendingSwitch: Bool = false,
-        frameGen: UInt64
+        frameGen: UInt64,
+        stream: SCStream? = nil
     ) {
         stateLock.withLock {
             self.isRunning = isRunning
@@ -1381,7 +1660,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             self.backgroundTarget = nil
             self.lastSuppressedReason = nil
             self.activeDisplayID = activeDisplayID
-            self.isSwitchingStream = isSwitching
+            self.stream = stream
+            self.streamSwitch = isSwitching ? StreamSwitch(isRecovery: false) : nil
             self.pendingStreamSwitch = pendingSwitch
             self.snapshotSource = nil
             self.latestSnapshot = nil
@@ -1433,6 +1713,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let restart = stateLock.withLock { () -> Bool in
             let prevCursorDisplay = lastCursorDisplayID
             lastCursorDisplayID = display
+            guard !displayLocked else { return false }
             guard isRunning, backgroundTarget == nil, snapshotSource != nil, lastSuppressedReason == nil,
                   !isSwitchingStream, pendingPeek == nil, peekCursorDisplay != display,
                   cachedDisplays.count > 1, cachedDisplays.contains(where: { $0.displayId == display }) else { return false }
@@ -1441,7 +1722,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 previousCursorDisplayID: prevCursorDisplay,
                 currentCursorDisplayID: display,
                 activeDisplayID: activeDisplayID,
-                movedOnly: movedOnly
+                movedOnly: movedOnly,
+                displayLocked: displayLocked
             ) else { return false }
             snapshotSource = nil
             clearFrameLocked()
@@ -2005,6 +2287,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
     private func clearFrameLocked() {
         bumpStreamEpochLocked()
+        pendingWakeProbe = nil
         clicks.clear()
         latestCGImage = nil
         latestStandard = nil
@@ -2082,6 +2365,21 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         self.diffDetector = diffDetector
         self.clicks = ClickObservation(columns: diffDetector.gridWidth, rows: diffDetector.gridHeight)
         super.init()
+        if Thread.isMainThread {
+            updateCachedFrontmostApp(NSWorkspace.shared.frontmostApplication)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshCachedFrontmostAppOnMain()
+            }
+        }
+    }
+
+    deinit {
+        visionShmRing.unlinkAll()
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        if let workspaceActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivateObserver)
+        }
     }
 
     /// Applies an explicit opt-in system audio capture policy to `SCStreamConfiguration`.
@@ -2221,7 +2519,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     public func start() {
         roiPublishGate.lock()
         stateLock.lock()
-        if isRunning && !isHibernatedState {
+        if stoppedByUser || (isRunning && !isHibernatedState) {
             stateLock.unlock()
             roiPublishGate.unlock()
             return
@@ -2232,6 +2530,22 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.screensChanged() }
+        if workspaceActivateObserver == nil {
+            workspaceActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                let app = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+                    ?? NSWorkspace.shared.frontmostApplication
+                self?.updateCachedFrontmostApp(app)
+            }
+        }
+        if Thread.isMainThread {
+            updateCachedFrontmostApp(NSWorkspace.shared.frontmostApplication)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshCachedFrontmostAppOnMain()
+            }
+        }
         lastSuppressedReason = nil
         lastSuppressedBundleID = nil
         updateTargetMonitorLocked()
@@ -2239,6 +2553,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         captureDrainCallbacks.removeAll()
         stateLock.unlock()
         roiPublishGate.unlock()
+        visionShmRing.unlinkAll()
         for cb in drainCallbacks { cb() }
         diffDetector.reset()
 
@@ -2253,9 +2568,16 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         powerGeneration &+= 1
         isHibernatedState = false
         isRunning = false
+        stoppedByUser = false
         updateDisplayMonitorLocked()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         screenObserver = nil
+        if let workspaceActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivateObserver)
+        }
+        workspaceActivateObserver = nil
+        displayLocked = false
+        lockedDisplayID = nil
         peekCursorDisplay = nil
         pendingPeek = nil
         readingLabels = false
@@ -2276,13 +2598,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         activeCaptureRect = nil
         activeTargetAppPID = nil
         activeTargetAppBundleID = nil
-        isSwitchingStream = false
+        streamSwitch = nil
         pendingStreamSwitch = false
         pendingWakeInspectClosures.removeAll()
         let drainCallbacks = captureDrainCallbacks
         captureDrainCallbacks.removeAll()
         stateLock.unlock()
         roiPublishGate.unlock()
+        visionShmRing.unlinkAll()
 
         for cb in drainCallbacks { cb() }
         if existing != nil || stopHook != nil || stateLock.withLock({ !unstoppedStreams.isEmpty }) {
@@ -2290,9 +2613,18 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
+    // An already-ended stream may reject stopCapture during replacement. Never
+    // turn this error into a successful drain/hibernate acknowledgement.
+    static func canRetireStream(after error: Error, detached: Bool, replacing: Bool) -> Bool {
+        let failure = error as NSError
+        return detached && replacing && failure.domain == SCStreamErrorDomain &&
+            failure.code == SCStreamError.Code.attemptToStopStreamState.rawValue
+    }
+
     @discardableResult
     private func launchStreamStopTask(
         _ oldStream: SCStream?,
+        replacing: Bool = false,
         stopHook: (@Sendable () async throws -> Void)? = nil
     ) -> Task<Bool, Never> {
         let (previousStop, lingeringStreams) = stateLock.withLock {
@@ -2314,6 +2646,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 do {
                     try await candidate.stopCapture()
                 } catch {
+                    if let self, self.stateLock.withLock({
+                        Self.canRetireStream(after: error, detached: self.stream !== candidate,
+                                             replacing: replacing && self.isRunning && !self.isHibernatedState)
+                    }) {
+                        try? candidate.removeStreamOutput(self, type: .screen)
+                        continue
+                    }
                     stillUnstopped.append(candidate)
                     self?.onError?("scstream_stop_failed: \(error.localizedDescription)")
                     allStopped = false
@@ -2343,12 +2682,125 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         return task
     }
 
+    struct WakeProbe: Equatable, Sendable {
+        let requestedAt: Double
+        let power: UInt64
+        let epoch: UInt64
+        let generation: UInt64
+        let displayID: CGDirectDisplayID
+        let lockedDisplayID: CGDirectDisplayID?
+        let source: ObjectIdentifier?
+    }
+
+    private func wakeProbeLocked(at time: Double) -> WakeProbe {
+        WakeProbe(requestedAt: time, power: powerGeneration, epoch: streamEpoch,
+                  generation: frameFence.currentSnapshot().frameGen, displayID: activeDisplayID,
+                  lockedDisplayID: displayLocked ? lockedDisplayID : nil, source: stream.map(ObjectIdentifier.init))
+    }
+
+    private var canInvalidateAfterWakeLocked: Bool {
+        isRunning && !isHibernatedState && !stoppedByUser && !composerGate.paused &&
+            !targetUnavailable && activeDisplayID != 0 &&
+            (captureMode != .background || (activeTargetAppPID != nil && activeTargetAppPID == backgroundTarget?.pid))
+    }
+
+    private var canRefreshLocked: Bool {
+        canInvalidateAfterWakeLocked && !pendingStreamSwitch && pendingPeek == nil &&
+            (!displayLocked || lockedDisplayID == nil || lockedDisplayID == activeDisplayID)
+    }
+
+    // Fence the old observation immediately. An explicit standard request bypasses
+    // idle pixel deduplication and can be satisfied by either the live stream or a still.
+    func beginWakeRefresh() -> WakeProbe? {
+        roiPublishGate.withLock {
+            let probe = stateLock.withLock { () -> WakeProbe? in
+                // Display reconfiguration often overlaps unlock. Fence the host's
+                // old plan now, but let the switch supply its own first frame.
+                guard canInvalidateAfterWakeLocked, streamSwitch?.isRecovery != true,
+                      lastSuppressedReason == nil else { return nil }
+                if let pendingWakeProbe, pendingWakeProbe == wakeProbeLocked(at: pendingWakeProbe.requestedAt) {
+                    return nil
+                }
+                let time = SkydiveProtocolConstants.monotonicNowMs()
+                guard postActionFrames.requestAfterWake(at: time) else { return nil }
+                clearFrameLocked()
+                _ = frameFence.bumpGeneration()
+                let probe = wakeProbeLocked(at: time)
+                pendingWakeProbe = probe
+                return probe
+            }
+            if let probe {
+                onDisplayInvalidated?()
+                onWakeRefresh?(probe.power)
+            }
+            return probe
+        }
+    }
+
+    private func stillStalledLocked(_ probe: WakeProbe) -> Bool {
+        canRefreshLocked && lastSuppressedReason == nil && wakeProbeLocked(at: probe.requestedAt) == probe &&
+            !postActionFrames.hasStandardFrame(since: probe.requestedAt)
+    }
+
+    func claimWakeRestart(_ probe: WakeProbe, permitted: Bool) -> WakeProbe? {
+        stateLock.withLock {
+            guard let pending = pendingWakeProbe, pending.requestedAt == probe.requestedAt else { return nil }
+            pendingWakeProbe = nil
+            guard permitted, !isSwitchingStream, stillStalledLocked(pending) else { return nil }
+            return pending
+        }
+    }
+
+    private struct WakeRestart: Sendable {
+        let probe: WakeProbe
+        let permitted: @Sendable () -> Bool
+    }
+
+    func checkCaptureAfterWake(ownsSession: @escaping @Sendable () -> Bool) {
+        guard ownsSession() else { return }
+        // Unlock may arrive before the session dictionary reports a safe desktop.
+        // Let the existing privacy gate resume this request once, even on an idle screen.
+        let deferred = stateLock.withLock {
+            guard canInvalidateAfterWakeLocked, lastSuppressedReason != nil else { return false }
+            wakeAfterPrivacyClearance = ownsSession
+            startSuppressionRecoveryLocked()
+            return true
+        }
+        guard !deferred else { return }
+        guard let probe = beginWakeRefresh() else { return }
+        let permitted: @Sendable () -> Bool = { [weak self] in
+            guard let self, ownsSession(), CGPreflightScreenCaptureAccess() else { return false }
+            let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            return self.privacyPolicy.evaluate(frontmostBundleID: bundle) == .allowed
+        }
+        captureQueue.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak self] in
+            guard let self, self.stateLock.withLock({
+                self.pendingWakeProbe == probe && !self.isSwitchingStream && self.stillStalledLocked(probe)
+            }),
+                  permitted() else { return }
+            self.captureStill(.postAction(afterMs: probe.requestedAt))
+        }
+        // One deadline per wake, on the sample queue so frames already being
+        // encoded win. A late frame during SCShareableContent lookup also wins.
+        captureQueue.asyncAfter(deadline: .now() + .milliseconds(750)) { [weak self] in
+            guard let self, let current = self.claimWakeRestart(probe, permitted: permitted()) else { return }
+            let restart = WakeRestart(probe: current, permitted: permitted)
+            Task { [weak self] in
+                await self?.startOrSwitchStream(preferredDisplayID: current.displayID, recovery: restart)
+            }
+        }
+    }
+
     public var isHibernated: Bool {
         stateLock.withLock { isHibernatedState }
     }
 
     public var isStreamActive: Bool {
         stateLock.withLock { isRunning && !isHibernatedState && stream != nil }
+    }
+
+    var requiresFreshFrame: Bool {
+        stateLock.withLock { stoppedByUser || wakeAfterPrivacyClearance != nil || postActionFrames.awaitingWakeFrame }
     }
 
     public var currentPowerGeneration: UInt64 {
@@ -2391,6 +2843,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         roiPublishGate.lock()
         let (wasHibernated, gen, shouldLaunchStream, drainCallbacks) = stateLock.withLock {
             () -> (Bool, UInt64, Bool, [@Sendable () -> Void]) in
+            guard !stoppedByUser else { return (false, powerGeneration, false, []) }
+            // An inspect during replacement must not invalidate its own power generation.
+            if startStream && isRunning && isSwitchingStream && postActionFrames.awaitingWakeFrame {
+                return (false, powerGeneration, false, [])
+            }
             powerGeneration &+= 1
             let g = powerGeneration
             let wasHib = isHibernatedState
@@ -2472,6 +2929,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     self.isHibernatedState = true
                     self.isRunning = false
                     self.updateDisplayMonitorLocked()
+                    self.displayLocked = false
+                    self.lockedDisplayID = nil
                     self.peekCursorDisplay = nil
                     self.pendingPeek = nil
                     self.readingLabels = false
@@ -2490,7 +2949,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     self.activeCaptureRect = nil
                     self.activeTargetAppPID = nil
                     self.activeTargetAppBundleID = nil
-                    self.isSwitchingStream = false
+                    self.streamSwitch = nil
                     self.pendingStreamSwitch = false
                     self.pendingWakeInspectClosures.removeAll()
                     return (true, myGen, existing, hook, lingering)
@@ -2808,6 +3267,265 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
+    /// Non-destructive static peek of a secondary display via `SCScreenshotManager.captureImage`
+    /// without tearing down or replacing the primary display's `SCStream`.
+    public func peekSecondaryDisplayStatic(
+        displayID: CGDirectDisplayID,
+        requestId: String,
+        tier: TileBudgetTier = .standard,
+        completion: (@Sendable (_ jpeg: Data, _ meta: [String: JSONValue], _ seq: UInt32) -> Void)? = nil
+    ) {
+        let inFlightToken = beginInFlightCaptureToken()
+        captureQueue.async { [weak self] in
+            guard let self else {
+                inFlightToken.complete()
+                return
+            }
+            let context = self.stateLock.withLock {
+                () -> (CGDirectDisplayID, [DisplayDescriptor], Int32, Bool, UInt64, UInt64, pid_t?, CaptureWindowExclusions)? in
+                guard self.isRunning, !self.isHibernatedState, !self.composerGate.paused,
+                      self.lastSuppressedReason == nil else { return nil }
+                return (
+                    self.activeDisplayID,
+                    self.cachedDisplays,
+                    self.targetFPS,
+                    self.captureMode != .background && self.showsCursor,
+                    self.powerGeneration,
+                    self.streamEpoch,
+                    self.hostParentPID,
+                    self.exclusions
+                )
+            }
+            guard let (primaryDisplayID, displays, fps, showCursor, capturedPowerGen, epoch,
+                       parentPID, capturedExclusions) = context else {
+                inFlightToken.complete()
+                return
+            }
+            if let mockHook = self.secondaryStaticPeekMockForTesting,
+               let mocked = mockHook(displayID, requestId, tier) {
+                defer { inFlightToken.complete() }
+                let captureMonoMs = SkydiveProtocolConstants.monotonicNowMs()
+                let captureNtpMs = SkydiveProtocolConstants.ntpNowMs()
+                let frontAfter = self.readFrontmostAndCursor()
+                let effectiveDisplays = displays.isEmpty
+                    ? [
+                        DisplayDescriptor(displayId: primaryDisplayID, rect: [0, 0, 1440, 900], scale: 2.0, isActive: true),
+                        DisplayDescriptor(
+                            displayId: displayID,
+                            rect: [
+                                Double(mocked.rect.origin.x),
+                                Double(mocked.rect.origin.y),
+                                Double(mocked.rect.width),
+                                Double(mocked.rect.height),
+                            ],
+                            scale: mocked.scale,
+                            isActive: false
+                        ),
+                    ]
+                    : displays
+                _ = self.publishROIUnderGenerationFence(capturedGeneration: capturedPowerGen, epoch: epoch) {
+                    let pub = self.stateLock.withLock { () -> (UInt32, UInt64)? in
+                        guard self.isRunning, !self.isHibernatedState,
+                              self.powerGeneration == capturedPowerGen,
+                              self.streamEpoch == epoch,
+                              self.composerGate.accepts(captureMonoMs),
+                              self.lastSuppressedReason == nil else { return nil }
+                        return (self.nextMediaSeqLocked(), self.frameFence.currentSnapshot().frameGen)
+                    }
+                    guard let (allocatedSeq, fGen) = pub else { return false }
+                    let displayJSON: [JSONValue] = effectiveDisplays.map { d in
+                        .object([
+                            "display_id": .int(Int64(d.displayId)),
+                            "rect": .array(d.rect.map { .double($0) }),
+                            "scale": .double(d.scale),
+                            "is_active": .bool(d.displayId == primaryDisplayID),
+                        ])
+                    }
+                    let sourcePixelW = max(mocked.width, Int((Double(mocked.rect.width) * mocked.scale).rounded()))
+                    let sourcePixelH = max(mocked.height, Int((Double(mocked.rect.height) * mocked.scale).rounded()))
+                    var meta: [String: JSONValue] = [
+                        "seq": .int(Int64(allocatedSeq)),
+                        "frame_gen": .int(Int64(fGen)),
+                        "display_id": .int(Int64(displayID)),
+                        "primary_display_id": .int(Int64(primaryDisplayID)),
+                        "peek_static": .bool(true),
+                        "request_id": .string(requestId),
+                        "width": .int(Int64(mocked.width)),
+                        "height": .int(Int64(mocked.height)),
+                        "source_width": .int(Int64(sourcePixelW)),
+                        "source_height": .int(Int64(sourcePixelH)),
+                        "scale": .double(mocked.scale),
+                        "active_display_rect": .array([
+                            .double(Double(mocked.rect.origin.x)),
+                            .double(Double(mocked.rect.origin.y)),
+                            .double(Double(mocked.rect.width)),
+                            .double(Double(mocked.rect.height)),
+                        ]),
+                        "displays": .array(displayJSON),
+                        "cursor": .object([
+                            "x": .double(Double(frontAfter.cursor.x)),
+                            "y": .double(Double(frontAfter.cursor.y)),
+                        ]),
+                        "secure_input": .bool(false),
+                        "capture_monotonic_ms": .double(captureMonoMs),
+                        "capture_ntp_ms": .double(captureNtpMs),
+                        "tile_budget_tier": .string(tier.rawValue),
+                        "tile_count": .int(Int64(TileBudgetScaler.tileCount(width: mocked.width, height: mocked.height))),
+                    ]
+                    capturedExclusions.stamp(&meta)
+                    if let bundleID = frontAfter.bundleID { meta["frontmost_bundle_id"] = .string(bundleID) }
+                    if let appName = frontAfter.appName { meta["frontmost_app"] = .string(appName) }
+                    completion?(mocked.jpeg, meta, allocatedSeq)
+                    if let secondaryHandler = self.onSecondaryPeekFrameReady {
+                        secondaryHandler(mocked.jpeg, meta, allocatedSeq)
+                    } else {
+                        self.onFrameReady?(mocked.jpeg, meta, allocatedSeq)
+                    }
+                    return true
+                }
+                return
+            }
+            guard CGPreflightScreenCaptureAccess() else {
+                inFlightToken.complete()
+                return
+            }
+            let front = self.readFrontmostAndCursor()
+            guard self.captureAllowed(frontBundle: front.bundleID) else {
+                inFlightToken.complete()
+                return
+            }
+            Task { [weak self] in
+                guard let self else {
+                    inFlightToken.complete()
+                    return
+                }
+                do {
+                    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    guard let targetDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
+                        inFlightToken.complete()
+                        return
+                    }
+                    let own = SelfExclusionHelper.matchingSelfApplications(in: content.applications)
+                    let excludedApps = content.applications.filter { app in
+                        self.privacyPolicy.isProtectedBundleID(app.bundleIdentifier) ||
+                            self.privacyPolicy.isProtectedAppName(app.applicationName) ||
+                            own.contains { $0.processID == app.processID }
+                    }
+                    let excludedAppPIDs = Set(excludedApps.map(\.processID))
+                    let excludedAppBundles = Set(
+                        excludedApps
+                            .map { $0.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                            .filter { !$0.isEmpty }
+                    )
+                    let excludedWindows = SelfExclusionHelper.matchingExcludedWindows(
+                        in: content.windows,
+                        excludedApplicationPIDs: excludedAppPIDs,
+                        excludedApplicationBundleIDs: excludedAppBundles,
+                        hostParentPID: parentPID,
+                        explicitWindowIDs: capturedExclusions.ids
+                    )
+                    let filter = SCContentFilter(
+                        display: targetDisplay,
+                        excludingApplications: excludedApps,
+                        exceptingWindows: excludedWindows
+                    )
+                    let cfg = self.makeConfiguration(
+                        for: targetDisplay,
+                        cropRect: nil,
+                        fps: fps,
+                        tier: tier,
+                        showsCursorOverride: showCursor
+                    )
+                    let captureMonoMs = SkydiveProtocolConstants.monotonicNowMs()
+                    let captureNtpMs = SkydiveProtocolConstants.ntpNowMs()
+                    let targetDisplayID = targetDisplay.displayID
+                    let targetDisplayFrame = targetDisplay.frame
+                    let fallbackDisplays = displays.isEmpty
+                        ? self.buildDisplayDescriptors(from: content.displays, activeID: primaryDisplayID)
+                        : displays
+                    defer { inFlightToken.complete() }
+                    let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                    let frontAfter = self.readFrontmostAndCursor()
+                    guard CGPreflightScreenCaptureAccess(),
+                          self.captureAllowed(frontBundle: frontAfter.bundleID),
+                          let redacted = CaptureRedaction.masking(
+                              cgImage,
+                              in: targetDisplayFrame,
+                              fields: self.secureRectsProvider?() ?? []
+                          ),
+                          let jpeg = Self.encodeJPEG(cgImage: redacted, quality: Self.jpegQuality(tier)),
+                          jpeg.count <= SkydiveProtocolConstants.maxScreenFrameBytes else { return }
+
+                    let scale = self.displayBackingScale(displayID: targetDisplayID)
+                    let effectiveDisplays = fallbackDisplays
+                    _ = self.publishROIUnderGenerationFence(capturedGeneration: capturedPowerGen, epoch: epoch) {
+                        let pub = self.stateLock.withLock { () -> (UInt32, UInt64)? in
+                            guard self.isRunning, !self.isHibernatedState,
+                                  self.powerGeneration == capturedPowerGen,
+                                  self.streamEpoch == epoch,
+                                  self.composerGate.accepts(captureMonoMs),
+                                  self.lastSuppressedReason == nil else { return nil }
+                            return (self.nextMediaSeqLocked(), self.frameFence.currentSnapshot().frameGen)
+                        }
+                        guard let (allocatedSeq, fGen) = pub else { return false }
+                        let displayJSON: [JSONValue] = effectiveDisplays.map { d in
+                            .object([
+                                "display_id": .int(Int64(d.displayId)),
+                                "rect": .array(d.rect.map { .double($0) }),
+                                "scale": .double(d.scale),
+                                "is_active": .bool(d.displayId == primaryDisplayID),
+                            ])
+                        }
+                        let sourcePixelW = max(redacted.width, Int((Double(targetDisplayFrame.width) * scale).rounded()))
+                        let sourcePixelH = max(redacted.height, Int((Double(targetDisplayFrame.height) * scale).rounded()))
+                        var meta: [String: JSONValue] = [
+                            "seq": .int(Int64(allocatedSeq)),
+                            "frame_gen": .int(Int64(fGen)),
+                            "display_id": .int(Int64(displayID)),
+                            "primary_display_id": .int(Int64(primaryDisplayID)),
+                            "peek_static": .bool(true),
+                            "request_id": .string(requestId),
+                            "width": .int(Int64(redacted.width)),
+                            "height": .int(Int64(redacted.height)),
+                            "source_width": .int(Int64(sourcePixelW)),
+                            "source_height": .int(Int64(sourcePixelH)),
+                            "scale": .double(scale),
+                            "active_display_rect": .array([
+                                .double(Double(targetDisplayFrame.origin.x)),
+                                .double(Double(targetDisplayFrame.origin.y)),
+                                .double(Double(targetDisplayFrame.width)),
+                                .double(Double(targetDisplayFrame.height)),
+                            ]),
+                            "displays": .array(displayJSON),
+                            "cursor": .object([
+                                "x": .double(Double(frontAfter.cursor.x)),
+                                "y": .double(Double(frontAfter.cursor.y)),
+                            ]),
+                            "secure_input": .bool(false),
+                            "capture_monotonic_ms": .double(captureMonoMs),
+                            "capture_ntp_ms": .double(captureNtpMs),
+                            "tile_budget_tier": .string(tier.rawValue),
+                            "tile_count": .int(Int64(TileBudgetScaler.tileCount(width: redacted.width, height: redacted.height))),
+                        ]
+                        capturedExclusions.stamp(&meta)
+                        if let bundleID = frontAfter.bundleID { meta["frontmost_bundle_id"] = .string(bundleID) }
+                        if let appName = frontAfter.appName { meta["frontmost_app"] = .string(appName) }
+                        completion?(jpeg, meta, allocatedSeq)
+                        if let secondaryHandler = self.onSecondaryPeekFrameReady {
+                            secondaryHandler(jpeg, meta, allocatedSeq)
+                        } else {
+                            self.onFrameReady?(jpeg, meta, allocatedSeq)
+                        }
+                        return true
+                    }
+                } catch {
+                    self.onError?("secondary_peek_failed: \(error.localizedDescription)")
+                    inFlightToken.complete()
+                }
+            }
+        }
+    }
+
     /// Holds `roiPublishGate` (`roiPublishGate -> stateLock` strict lock order) across BOTH
     /// `powerGeneration` validation AND ROI callback delivery so `drainAndHibernate`, `stop`,
     /// or `wakeFromHibernate` can NEVER interleave between validation and publication [Round-2 P1-6].
@@ -2868,28 +3586,33 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
-    private func startOrSwitchStream(preferredDisplayID: CGDirectDisplayID?, peekRequest: String? = nil) async {
+    private func startOrSwitchStream(preferredDisplayID: CGDirectDisplayID?, peekRequest: String? = nil,
+                                     recovery: WakeRestart? = nil) async {
+        guard recovery?.permitted() != false else { return }
         guard CGPreflightScreenCaptureAccess() else {
             if let target = stateLock.withLock({ backgroundTarget }) { markTargetUnavailable(target) }
             onError?("tcc_screen_recording_denied")
             return
         }
 
+        let switchID = StreamSwitch(isRecovery: recovery != nil)
         let acquired = stateLock.withLock { () -> Bool in
             guard isRunning else { return false }
+            if let recovery, isSwitchingStream || !stillStalledLocked(recovery.probe) { return false }
             if let peekRequest, pendingPeek?.request != peekRequest, snapshotSource != nil { return false }
             if isSwitchingStream {
                 pendingStreamSwitch = true
                 return false
             }
-            isSwitchingStream = true
+            streamSwitch = switchID
             pendingStreamSwitch = false
             return true
         }
         guard acquired else { return }
         defer {
             let retryTarget = stateLock.withLock { () -> (displayID: CGDirectDisplayID?, peekRequest: String?)? in
-                isSwitchingStream = false
+                guard streamSwitch == switchID else { return nil }
+                streamSwitch = nil
                 let peekFailed = peekRequest != nil && pendingPeek?.request == peekRequest && snapshotSource == nil
                 if peekFailed {
                     pendingPeek = nil
@@ -2918,17 +3641,21 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         if let inFlightStop {
             let prevStopped = await inFlightStop.value
             if !prevStopped && stateLock.withLock({ !unstoppedStreams.isEmpty }) {
-                let retryStopped = await launchStreamStopTask(nil).value
+                let retryStopped = await launchStreamStopTask(nil, replacing: true).value
                 guard retryStopped else { return }
             }
         } else if stateLock.withLock({ !unstoppedStreams.isEmpty }) {
-            let retryStopped = await launchStreamStopTask(nil).value
+            let retryStopped = await launchStreamStopTask(nil, replacing: true).value
             guard retryStopped else { return }
         }
 
         do {
+            guard recovery?.permitted() != false,
+                  stateLock.withLock({ streamSwitch == switchID && isRunning }) else { return }
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard stateLock.withLock({ streamSwitch == switchID && isRunning }) else { return }
             let displays = content.displays
+            if let recovery, !displays.contains(where: { $0.displayID == recovery.probe.displayID }) { return }
             guard !displays.isEmpty else {
                 if let target = stateLock.withLock({ backgroundTarget }) { markTargetUnavailable(target) }
                 onError?("no_displays_available")
@@ -2941,12 +3668,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
             guard mode != .background || target != nil else { return }
             var targetDisplay: SCDisplay
-            let latchedPeek = stateLock.withLock { pendingPeek }
+            let (latchedPeek, latchedLockID) = stateLock.withLock {
+                (pendingPeek, displayLocked ? lockedDisplayID : nil)
+            }
             let preferredTargetID: CGDirectDisplayID? = {
                 if let peekRequest {
                     return latchedPeek?.request == peekRequest ? preferredDisplayID : latchedPeek?.id
                 }
-                return latchedPeek?.id ?? preferredDisplayID
+                return latchedPeek?.id ?? preferredDisplayID ?? latchedLockID
             }()
             let desiredID = preferredTargetID
                 ?? frontmostWindowDisplayID()
@@ -3072,19 +3801,23 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 includeSystemAudio: true
             )
 
-            let (oldStream, stopHook): (SCStream?, (@Sendable () async throws -> Void)?) = stateLock.withLock {
+            guard recovery?.permitted() != false else { return }
+            let detached = stateLock.withLock { () -> (SCStream?, (@Sendable () async throws -> Void)?, WakeProbe?)? in
+                guard streamSwitch == switchID, isRunning else { return nil }
+                if let recovery, !stillStalledLocked(recovery.probe) { return nil }
                 let s = stream
                 stream = nil
                 snapshotSource = nil
                 clearFrameLocked()
-                return (s, simulatedStreamStopHookForTesting)
+                return (s, simulatedStreamStopHookForTesting, recovery.map { wakeProbeLocked(at: $0.probe.requestedAt) })
             }
+            guard let (oldStream, stopHook, detachedProbe) = detached else { return }
             if oldStream != nil || stopHook != nil || stateLock.withLock({ !unstoppedStreams.isEmpty }) {
-                let stopped = await launchStreamStopTask(oldStream, stopHook: stopHook).value
+                let stopped = await launchStreamStopTask(oldStream, replacing: true, stopHook: stopHook).value
                 guard stopped else { return }
             }
 
-            guard stateLock.withLock({ isRunning }) else { return }
+            guard recovery?.permitted() != false, stateLock.withLock({ isRunning && streamSwitch == switchID }) else { return }
 
             let newStream = SCStream(filter: filter, configuration: config, delegate: self)
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
@@ -3092,8 +3825,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let descriptors = buildDisplayDescriptors(from: displays, activeID: targetDisplay.displayID)
             let cursorAtStart = CGEvent(source: nil).flatMap { displayIDForPoint($0.location) } ?? targetDisplay.displayID
             let stillRunning = stateLock.withLock { () -> Bool in
-                guard isRunning, !pendingStreamSwitch, exclusions == filterExclusions,
+                guard isRunning, streamSwitch == switchID, !pendingStreamSwitch, exclusions == filterExclusions,
                       hostParentPID == parentPID else { return false }
+                if let detachedProbe, !stillStalledLocked(detachedProbe) { return false }
                 if let currentPending = pendingPeek,
                    currentPending.id != targetDisplay.displayID,
                    displays.contains(where: { $0.displayID == currentPending.id }) {
@@ -3103,6 +3837,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 stream = newStream
                 snapshotSource = (targetDisplay, filter, filterExclusions, windowAccess)
                 activeDisplayID = targetDisplay.displayID
+                if displayLocked && lockedDisplayID == nil {
+                    lockedDisplayID = targetDisplay.displayID
+                }
                 lastCursorDisplayID = cursorAtStart
                 if pendingPeek?.id != activeDisplayID { pendingPeek = nil; peekCursorDisplay = nil }
                 cachedDisplays = descriptors
@@ -3137,9 +3874,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 for job in queuedInspects {
                     job()
                 }
-                if let pending = stateLock.withLock({ postActionFrames.pendingAfterMs }) {
+                if let pending = stateLock.withLock({ postActionFrames.pending }) {
                     // The original still request may have fired during the switch.
-                    captureQueue.async { [weak self] in self?.captureStill(.postAction(afterMs: pending)) }
+                    captureQueue.async { [weak self] in self?.captureStill(pending) }
                 } else if stateLock.withLock({ latestCGImage == nil }) {
                     // External/static displays can stay idle right after SCStream startup until a window
                     // redraws; capture an immediate cold-start still so Frame 1 is always available.
@@ -3147,6 +3884,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 }
             }
         } catch {
+            guard stateLock.withLock({ streamSwitch == switchID && isRunning && !pendingStreamSwitch }) else { return }
             if let target = stateLock.withLock({ backgroundTarget }) {
                 markTargetUnavailable(target)
             }
@@ -3357,7 +4095,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { [weak self, weak stream] buffer, error in
             guard let buffer else {
                 inFlightToken.complete()
-                if ticket == nil, let error { self?.onError?(error.localizedDescription) }
+                if ticket == nil, let self, let stream, let error,
+                   self.stateLock.withLock({ self.stream === stream }) { self.onError?(error.localizedDescription) }
                 return
             }
             if let ticket {
@@ -3449,9 +4188,39 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        if let target = stateLock.withLock({ backgroundTarget }) {
-            markTargetUnavailable(target, source: stream)
+        let failure = error as NSError
+        let userStop = failure.domain == SCStreamErrorDomain &&
+            (failure.code == SCStreamError.Code.userStopped.rawValue ||
+             failure.code == SCStreamError.Code.userDeclined.rawValue)
+        let retired = roiPublishGate.withLock {
+            stateLock.withLock { () -> (background: Bool, notify: Bool)? in
+                guard self.stream === stream else { return nil }
+                let probing = pendingWakeProbe.flatMap { stillStalledLocked($0) ? $0 : nil }
+                self.stream = nil
+                snapshotSource = nil
+                clearFrameLocked()
+                _ = frameFence.bumpGeneration()
+                if userStop {
+                    stoppedByUser = true
+                    isRunning = false
+                    updateDisplayMonitorLocked()
+                    updateTargetMonitorLocked()
+                    cancelSuppressionRecoveryLocked()
+                } else if let probing {
+                    // The current stream ended during its probe. Keep that one
+                    // deadline, now owned by the detached source, without retrying it.
+                    pendingWakeProbe = wakeProbeLocked(at: probing.requestedAt)
+                } else {
+                    _ = postActionFrames.requestAfterWake(at: SkydiveProtocolConstants.monotonicNowMs())
+                }
+                let notify = backgroundTarget != nil && !targetUnavailable
+                if notify { targetUnavailable = true }
+                return (backgroundTarget != nil, notify)
+            }
         }
+        guard let retired else { return }
+        if !retired.background { onDisplayInvalidated?() }
+        if retired.notify { onBackgroundTargetUnavailable?() }
         onError?(error.localizedDescription)
     }
 
@@ -3482,7 +4251,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     private func startSuppressionRecoveryLocked() {
-        guard isRunning, backgroundTarget == nil, suppressionRecoveryTimer == nil else { return }
+        guard isRunning, backgroundTarget == nil || wakeAfterPrivacyClearance != nil,
+              suppressionRecoveryTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: captureQueue)
         timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(400), leeway: .milliseconds(80))
         timer.setEventHandler { [weak self] in
@@ -3502,6 +4272,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private func cancelSuppressionRecoveryLocked() {
         suppressionRecoveryTimer?.cancel()
         suppressionRecoveryTimer = nil
+        wakeAfterPrivacyClearance = nil
     }
 
     func applyPrivacyDecision(_ decision: PrivacyGateDecision, bundleID suppressedBundle: String?) -> Bool {
@@ -3522,19 +4293,23 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             }
             return false
         case .allowed:
+            var deferredWake: (@Sendable () -> Bool)?
             let recoveredRequest: StillFrameRequest? = stateLock.withLock { () -> StillFrameRequest? in
                 let wasSuppressed = lastSuppressedReason != nil
+                deferredWake = wakeAfterPrivacyClearance
                 cancelSuppressionRecoveryLocked()
                 lastSuppressedReason = nil
                 lastSuppressedBundleID = nil
                 guard wasSuppressed else { return nil }
                 diffDetector.reset()
-                guard isRunning, backgroundTarget == nil else { return nil }
+                guard isRunning, backgroundTarget == nil, deferredWake == nil else { return nil }
                 let nowMs = SkydiveProtocolConstants.monotonicNowMs()
                 guard postActionFrames.request(after: nowMs) else { return nil }
                 return postActionFrames.pending
             }
-            if let recoveredRequest {
+            if let deferredWake {
+                checkCaptureAfterWake(ownsSession: deferredWake)
+            } else if let recoveredRequest {
                 captureQueue.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak self] in
                     self?.captureStill(recoveredRequest)
                 }
@@ -3565,8 +4340,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
            let statusRaw = attachments?.first?[.status] as? Int,
            let status = SCFrameStatus(rawValue: statusRaw), status != .complete { return }
         let receivedAt = SkydiveProtocolConstants.monotonicNowMs()
+        let displayTime = (attachments?.first?[.displayTime] as? NSNumber)?.uint64Value
         let captureMonoMs = Self.captureTimeMs(
-            displayTime: (attachments?.first?[.displayTime] as? NSNumber)?.uint64Value,
+            displayTime: displayTime,
             receivedAt: receivedAt,
             requestedAt: requestedAt
         )
@@ -3575,7 +4351,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             guard isRunning, self.stream === stream, snapshotSource != nil,
                   request?.acceptsOwner(front: expectedFrontPID, mode: captureMode, target: backgroundTarget,
                                         streamPID: activeTargetAppPID) != false else { return .discard }
-            return postActionFrames.decision(at: captureMonoMs, request: request)
+            return postActionFrames.decision(at: captureMonoMs, request: request,
+                                             hasCaptureTime: requestedAt != nil || (displayTime ?? 0) > 0)
         }
         guard decision != .discard else { return }
         let frontInfo = readFrontmostAndCursor()
@@ -3804,12 +4581,16 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
 
         let tiles = TileBudgetScaler.tileCount(width: publishedImage.width, height: publishedImage.height)
+        let sourcePixelW = max(publishedImage.width, Int((Double(displayRect.width) * scale).rounded()))
+        let sourcePixelH = max(publishedImage.height, Int((Double(displayRect.height) * scale).rounded()))
         var meta: [String: JSONValue] = [
             "seq": .int(Int64(seq)),
             "frame_gen": .int(Int64(fenceSnap.frameGen)),
             "display_id": .int(Int64(currentDisplayID)),
             "width": .int(Int64(publishedImage.width)),
             "height": .int(Int64(publishedImage.height)),
+            "source_width": .int(Int64(sourcePixelW)),
+            "source_height": .int(Int64(sourcePixelH)),
             "scale": .double(scale),
             "active_display_rect": .array([
                 .double(Double(displayRect.origin.x)),
@@ -3867,6 +4648,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         if let lumaGrid64x36B64 {
             meta["luma_grid_64x36_b64"] = .string(lumaGrid64x36B64)
         }
+        if stateLock.withLock({ visionShmStagingEnabled }),
+           let shmDesc = visionShmRing.stage(
+               jpegData: jpegData,
+               width: publishedImage.width,
+               height: publishedImage.height
+           ) {
+            meta["vision_shm"] = shmDesc.toJSONValue()
+        }
 
         roiPublishGate.withLock {
             guard stateLock.withLock({
@@ -3903,13 +4692,75 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         })
     }
 
+    private func updateCachedFrontmostApp(_ app: NSRunningApplication?) {
+        let nowMs = SkydiveProtocolConstants.monotonicNowMs()
+        let bundle = app?.bundleIdentifier
+        let name = app?.localizedName
+        let pid = app?.processIdentifier
+        frontmostLock.withLock {
+            cachedFrontmostApp = CachedFrontmostApp(
+                bundleID: bundle,
+                appName: name,
+                pid: pid,
+                updatedAtMs: nowMs,
+                populated: true
+            )
+            frontmostRefreshInFlight = false
+        }
+    }
+
+    private func refreshCachedFrontmostAppOnMain() {
+        let app = NSWorkspace.shared.frontmostApplication
+        updateCachedFrontmostApp(app)
+    }
+
+    package func seedCachedFrontmostAppForTesting(bundleID: String?, appName: String?, pid: pid_t?) {
+        let nowMs = SkydiveProtocolConstants.monotonicNowMs()
+        frontmostLock.withLock {
+            cachedFrontmostApp = CachedFrontmostApp(
+                bundleID: bundleID,
+                appName: nameOrNil(appName),
+                pid: pid,
+                updatedAtMs: nowMs,
+                populated: true
+            )
+            frontmostRefreshInFlight = false
+        }
+    }
+
+    private func nameOrNil(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    package func readFrontmostAndCursorForTesting() -> (bundleID: String?, appName: String?, pid: pid_t?, cursor: CGPoint) {
+        readFrontmostAndCursor()
+    }
+
     private func readFrontmostAndCursor() -> (bundleID: String?, appName: String?, pid: pid_t?, cursor: CGPoint) {
         let cursor = CGEvent(source: nil)?.location ?? .zero
-        let front = {
+        if Thread.isMainThread {
             let app = NSWorkspace.shared.frontmostApplication
+            updateCachedFrontmostApp(app)
             return (app?.bundleIdentifier, app?.localizedName, app?.processIdentifier, cursor)
         }
-        return Thread.isMainThread ? front() : DispatchQueue.main.sync(execute: front)
+        let nowMs = SkydiveProtocolConstants.monotonicNowMs()
+        let (snapshot, needsAsyncRefresh) = frontmostLock.withLock { () -> (CachedFrontmostApp, Bool) in
+            let stale = !cachedFrontmostApp.populated || (nowMs - cachedFrontmostApp.updatedAtMs) > 250.0
+            let shouldSchedule = stale && !frontmostRefreshInFlight
+            if shouldSchedule {
+                frontmostRefreshInFlight = true
+            }
+            return (cachedFrontmostApp, shouldSchedule)
+        }
+        if needsAsyncRefresh {
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshCachedFrontmostAppOnMain()
+            }
+        }
+        return (snapshot.bundleID, snapshot.appName, snapshot.pid, cursor)
     }
 
     private func visibleOtherDisplayWindows(

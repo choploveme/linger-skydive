@@ -765,6 +765,20 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
+    case "ax.unchanged":
+      assertFields(
+        isNonEmptyString(d.table_id) &&
+          isNonNegativeSafeInt(d.table_frame_seq) &&
+          isNonNegativeSafeInt(d.frame_seq) &&
+          d.table_frame_seq < d.frame_seq &&
+          isNonNegativeSafeInt(d.target_pid) &&
+          d.target_pid > 1 &&
+          isNonEmptyString(d.target_bundle_id),
+        env.type,
+        "requires a prior AX table, current frame and owner",
+      );
+      return env as unknown as CompanionToHostMessage;
+
     case "ax.elements": {
       assertFields(
         typeof d.table_id === "string" &&
@@ -798,6 +812,9 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
               typeof el.ax_identifier === "string") &&
             (el.window_id === undefined ||
               isNonNegativeSafeInt(el.window_id)) &&
+            [el.scroll_x, el.scroll_y].every(
+              (v) => v === undefined || (isFiniteNumber(v) && v >= 0 && v <= 1),
+            ) &&
             (el.is_focused_editable === undefined ||
               isBoolean(el.is_focused_editable)) &&
             (el.parent_n === undefined || isNonNegativeSafeInt(el.parent_n)) &&

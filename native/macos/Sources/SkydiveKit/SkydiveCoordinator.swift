@@ -160,7 +160,8 @@ struct SessionActuatorLease {
             guard grant.epoch > previous.epoch ||
                     (grant.epoch == previous.epoch && grant.owner == previous.owner &&
                      grant.leaseId == previous.leaseId && previous.expiresAtMs > nowMs &&
-                     grant.expiresAtMs > previous.expiresAtMs) else { return false }
+                     (grant.expiresAtMs > previous.expiresAtMs ||
+                      (grant.lockDisplay == false && grant.expiresAtMs >= previous.expiresAtMs))) else { return false }
         }
         snapshot = grant
         return true
@@ -250,6 +251,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var micSuspendedByPrivacy = false
     private var micSuspendedManual = false
     var micStarterOverrideForTesting: (@Sendable () -> Bool)?
+    var onSecondaryPeekEmittedForTesting: (@Sendable (_ meta: [String: JSONValue], _ seq: UInt32, _ jpeg: Data) -> Void)?
     private var hostMicrophone = HostMicrophoneGate()
     private var micPausedForTTS = false
     private var micPausedPlaybackGeneration: UInt64 = 0
@@ -266,6 +268,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var audioSeq: UInt32 = 0
     private var lastObservedFrameGen: UInt64 = 0
     private var axObservations = AXObservationQueue()
+    private var supportsAXUnchanged = false
     private var activeSettler: ActionReceiptWaiter?
     private var activeOpen: WorkspaceOpenTarget?
     private var activeCommandId: String?
@@ -286,6 +289,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private var lockObserver: NSObjectProtocol?
     private var unlockObserver: NSObjectProtocol?
+    private var wakeObservers: [NSObjectProtocol] = []
     private var sessionActiveObserver: NSObjectProtocol?
     private var shouldExitOnStop = true
 
@@ -348,6 +352,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let obs = sessionObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         if let obs = lockObserver { DistributedNotificationCenter.default().removeObserver(obs) }
         if let obs = unlockObserver { DistributedNotificationCenter.default().removeObserver(obs) }
+        for obs in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         if let obs = sessionActiveObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         inputTap.stop()
         hotKeyManager.unregister()
@@ -585,6 +590,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.commandExecutor.clickPacing.finish(tab: false)
             _ = self.modifierTracker.releaseIfPermitted()
         }
+        captureManager.onWakeRefresh = { [weak self] generation in
+            self?.emitCaptureState(state: "active", generation: generation, drainedCommands: 0,
+                                   drainedInspects: 0, reason: "wake_refresh")
+        }
         captureManager.onFrameReady = { [weak self] jpeg, meta, seq in
             guard let self else { return }
             let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
@@ -670,6 +679,37 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             } else {
                 self.stateLock.withLock { self.axObservations.reset() }
             }
+        }
+
+        captureManager.onSecondaryPeekFrameReady = { [weak self] jpeg, meta, seq in
+            guard let self else { return }
+            if self.captureManager.secondaryStaticPeekMockForTesting == nil {
+                let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                if case .suppressed(let reason) = self.privacyPolicy.evaluate(frontmostBundleID: frontBundle) {
+                    self.suppressDesktop(reason, bundle: frontBundle)
+                    return
+                }
+            }
+            guard !jpeg.isEmpty, let sampleTime = meta["capture_monotonic_ms"]?.doubleValue,
+                  self.captureManager.acceptsCapture(sampleTime),
+                  (self.captureManager.secondaryStaticPeekMockForTesting != nil || CGPreflightScreenCaptureAccess()) else {
+                return
+            }
+            let frameGenNow = UInt64(meta["frame_gen"]?.intValue ?? 0)
+            guard self.frameFence.validate(commandFrameGen: frameGenNow) else { return }
+            guard self.stateLock.withLock({ !self.voicePrivacy.blocked }) else { return }
+            var outgoing = meta
+            self.takeover.stamp(&outgoing, tracker: self.inputTap.quietTracker)
+            self.socketClient.sendScreenFrame(
+                meta: outgoing,
+                frame: MediaFrame(
+                    kind: .screenJPEG,
+                    timestamp: Date().timeIntervalSince1970,
+                    seq: seq,
+                    payload: jpeg
+                )
+            )
+            self.onSecondaryPeekEmittedForTesting?(outgoing, seq, jpeg)
         }
 
         captureManager.excludedOverlayRectsProvider = { [weak self] in
@@ -1197,6 +1237,17 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
+    private func checkCaptureAfterWake() {
+        guard let session = stateLock.withLock({ sessionId }) else { return }
+        captureManager.checkCaptureAfterWake { [weak self] in
+            guard let self else { return false }
+            return self.stateLock.withLock {
+                self.isStarted && self.sessionId == session && self.captureEnabledFromSession &&
+                    !self.voicePrivacy.awaitingUnlock
+            }
+        }
+    }
+
     private func observeWorkspaceActivation() {
         // A locked desktop can still produce ScreenCaptureKit frames and AX elements.
         // Reject pending work promptly, then require a new safe frame after unlock.
@@ -1219,6 +1270,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                                         at: SkydiveProtocolConstants.monotonicNowMs())
             }
             self.scheduleTextPrivacyProbe()
+            self.checkCaptureAfterWake()
+        }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in self?.checkCaptureAfterWake() })
         }
         lockObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: onLock)
@@ -1976,7 +2033,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if replacing { pointerLeaseEpoch = nil }
             return (replacing, isNewSession)
         }
-        if changed { cancelActiveExecutionFromHost() }
+        if changed {
+            captureManager.setDisplayLock(locked: false, displayID: nil)
+            cancelActiveExecutionFromHost()
+        }
         if newSession {
             commandExecutor.resetHostSpeechHold()
             stopMicIfNeeded(commit: false)
@@ -2017,6 +2077,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let initialVisible = data["visible"]?.boolValue ?? (anchor != nil)
         stateLock.withLock {
             sessionId = sid
+            supportsAXUnchanged = capabilities?.contains(.string("ax.unchanged_v1")) == true
             hasSpeechHoldV2 = capabilities?.contains(.string("speech_hold_v2")) == true
             hasTsSpeechGate = capabilities?.contains(.string("speech_gate_ts_v1")) == true
             hasPartialStop = capabilities?.contains(.string("voice.partial_stop_v1")) == true
@@ -2082,7 +2143,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         guard update.accepted else { return }
         if let retired = update.retired { retireLease(epoch: retired) }
-        guard grant.owner == "skydive" else { return }
+        guard grant.owner == "skydive" else {
+            captureManager.setDisplayLock(locked: false, displayID: nil)
+            return
+        }
+        if let lockDisplay = grant.lockDisplay {
+            captureManager.setDisplayLock(
+                locked: lockDisplay,
+                displayID: lockDisplay ? grant.lockedDisplayId : nil
+            )
+        }
         scheduleLeaseExpiry(grant)
     }
 
@@ -2091,6 +2161,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if pointerLeaseEpoch == epoch { pointerLeaseEpoch = nil }
             return activeCommandLeaseEpoch == epoch
         }
+        captureManager.setDisplayLock(locked: false, displayID: nil)
         cancelPendingConfirmIfAny()
         // An idle lease expiring between ordinary turns must not advance
         // the interruption boundary past the next turn's fresh observation.
@@ -2207,7 +2278,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         self.commandExecutor.currentCancellationGeneration() != enqueueGen {
                 outcome = CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped,
                     code: .cancelled, heldModifiers: self.modifierTracker.snapshotAIHeldModifiers())
-            } else if !self.speechTargetMatches(payload) {
+            } else if (!payload.isCleanupOnly && payload.mode != .dryRun && self.captureManager.requiresFreshFrame) ||
+                        !self.speechTargetMatches(payload) {
                 outcome = CommandExecutionOutcome(ok: false, error: "stale_context", status: .skipped, code: .staleContext)
             } else if requiresActuator && !self.modifierTracker.beginActuation() {
                 outcome = CommandExecutionOutcome(ok: false, error: "lease_preempted", nackReason: "lease_preempted",
@@ -2459,17 +2531,27 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             guard let self, self.stateLock.withLock({ self.axObservations.shouldScan(request) }) else { return }
             // Foreground scans follow the actual active process, never an app
             // remembered from the input that triggered this observation.
+            var duplicate: AXSnapshotResult?
             let snapshot = self.axBuilder.captureFrontmostSnapshot(
                 frameSeq: request.frameSeq,
                 preferredPID: target.background ? target.pid : nil,
                 windowGeneration: target.windowAccess.generation,
                 shouldPublish: { observation in
-                    self.stateLock.withLock { self.axObservations.accept(observation, for: request, force: force) }
+                    self.stateLock.withLock {
+                        self.axObservations.accept(observation, for: request, force: force) { duplicate = $0 }
+                    }
                 }
             )
-            guard let snapshot, !PrivacyPolicy.desktopUnavailable() else { return }
+            guard snapshot != nil || duplicate != nil, !PrivacyPolicy.desktopUnavailable() else { return }
             self.captureManager.publishAX(ifCurrent: target) {
-                guard self.stateLock.withLock({ self.axObservations.canPublish(snapshot, for: request) }) else { return }
+                if let duplicate {
+                    let data = self.stateLock.withLock {
+                        self.supportsAXUnchanged ? self.axObservations.unchangedMessage(for: request, table: duplicate) : nil
+                    }
+                    if let data { self.socketClient.sendAXElements(data, unchanged: true) }
+                    return
+                }
+                guard let snapshot, self.stateLock.withLock({ self.axObservations.canPublish(snapshot, for: request) }) else { return }
                 if !self.socketClient.sendAXElements(snapshot.toJSONObject()) {
                     self.axBuilder.forceNextKeyframe()
                 }
@@ -2554,6 +2636,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         wakeCaptureIfNeeded(reason: "inspect_request")
         if let displayID = payload.peekDisplayID {
+            if payload.peekStatic == true {
+                guard payload.axFrameSeq == nil, payload.readLabels != true, !payload.requestId.isEmpty else { return }
+                captureManager.peekSecondaryDisplayStatic(
+                    displayID: displayID,
+                    requestId: payload.requestId,
+                    tier: payload.tier
+                )
+                return
+            }
             guard let gen = payload.sourceFrameGen, payload.tier == .standard, payload.axFrameSeq == nil,
                   payload.readLabels != true, !payload.requestId.isEmpty else { return }
             if captureManager.peek(displayID: displayID, generation: gen, requestID: payload.requestId, allowSingleDisplay: true) {
@@ -3813,6 +3904,32 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         captureManager.isHibernated
     }
 
+    func isDisplayLockedForTesting() -> (locked: Bool, displayID: CGDirectDisplayID?) {
+        (captureManager.isDisplayLocked, captureManager.currentLockedDisplayID)
+    }
+
+    func configureCaptureForStaticPeekTesting(
+        activeDisplayID: CGDirectDisplayID,
+        knownDisplayIDs: [CGDirectDisplayID],
+        frameGen: UInt64,
+        mockStaticPeek: (@Sendable (_ displayID: CGDirectDisplayID, _ requestId: String, _ tier: TileBudgetTier) -> (jpeg: Data, width: Int, height: Int, rect: CGRect, scale: Double)?)?
+    ) {
+        captureManager.configureForPeekCoalescingTesting(
+            isRunning: true,
+            mode: .drive,
+            activeDisplayID: activeDisplayID,
+            knownDisplayIDs: knownDisplayIDs,
+            isSwitching: false,
+            frameGen: frameGen
+        )
+        captureManager.secondaryStaticPeekMockForTesting = mockStaticPeek
+        captureManager.setDisplayLock(locked: true, displayID: activeDisplayID)
+    }
+
+    func currentCapturePeekStateForTesting() -> (pendingPeek: (id: CGDirectDisplayID, request: String)?, pendingStreamSwitch: Bool, frameGen: UInt64) {
+        captureManager.currentPeekStateForTesting()
+    }
+
     func simulateInFlightCaptureForTesting() -> @Sendable () -> Void {
         captureManager.simulateInFlightCaptureForTesting()
     }
@@ -3862,12 +3979,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             coordinatorCapturePowerGen &+= 1
             let cbs = commandDrainCallbacks
             commandDrainCallbacks.removeAll()
-            return (isStarted, captureEnabledFromSession, cbs)
+            return (isStarted && sessionId != nil && !voicePrivacy.awaitingUnlock, captureEnabledFromSession, cbs)
         }
         for cb in flushCbs { cb() }
+        guard !captureManager.isStreamActive else { return }
         let screenGranted = permissionsManager.currentStatus().screenRecording == "granted"
-        let shouldStartStream = started && captureEnabled && screenGranted
-        guard captureManager.isHibernated || (shouldStartStream && !captureManager.isStreamActive) else {
+        let shouldStartStream = started && captureEnabled && screenGranted &&
+            privacyPolicy.evaluate(frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) == .allowed
+        guard captureManager.isHibernated || shouldStartStream else {
             return
         }
         let res = captureManager.wakeFromHibernate(startStream: shouldStartStream)

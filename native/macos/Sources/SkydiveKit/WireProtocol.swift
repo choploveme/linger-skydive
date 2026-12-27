@@ -53,6 +53,7 @@ public enum SkydiveProtocolConstants {
         "hold_epoch",
         "timed_key_hold",
         "speech_hold_v2",
+        "ax.unchanged_v1",
         "speech_gate_ts_v1",
         "voice.partial_stop_v1",
         "safety_guardian_v1",
@@ -689,6 +690,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
     public let readLabels: Bool?
     public let axFrameSeq: UInt64?
     public let peekDisplayID: UInt32?
+    public let peekStatic: Bool?
     public let sourceFrameGen: UInt64?
     public let rect: [Double]?
     public let roiNative1x: Bool?
@@ -700,6 +702,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         case readLabels = "read_labels"
         case axFrameSeq = "ax_frame_seq"
         case peekDisplayID = "peek_display_id"
+        case peekStatic = "peek_static"
         case sourceFrameGen = "source_frame_gen"
         case rect
         case roiNative1x = "roi_native_1x"
@@ -713,6 +716,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         readLabels: Bool? = nil,
         axFrameSeq: UInt64? = nil,
         peekDisplayID: UInt32? = nil,
+        peekStatic: Bool? = nil,
         sourceFrameGen: UInt64? = nil,
         roiNative1x: Bool? = nil,
         captureMonotonicMs: Double? = nil
@@ -723,6 +727,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         self.readLabels = readLabels
         self.axFrameSeq = axFrameSeq
         self.peekDisplayID = peekDisplayID
+        self.peekStatic = peekStatic
         self.sourceFrameGen = sourceFrameGen
         self.roiNative1x = roiNative1x
         self.captureMonotonicMs = captureMonotonicMs
@@ -834,6 +839,8 @@ public struct ActuatorLeaseSnapshot: Codable, Equatable, Sendable {
     public let leaseId: String
     public let epoch: Int64
     public let expiresAtMs: Double
+    public let lockDisplay: Bool?
+    public let lockedDisplayId: UInt32?
 
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
@@ -841,14 +848,26 @@ public struct ActuatorLeaseSnapshot: Codable, Equatable, Sendable {
         case leaseId = "lease_id"
         case epoch
         case expiresAtMs = "expires_at_ms"
+        case lockDisplay = "lock_display"
+        case lockedDisplayId = "locked_display_id"
     }
 
-    public init(sessionId: String, owner: String, leaseId: String, epoch: Int64, expiresAtMs: Double) {
+    public init(
+        sessionId: String,
+        owner: String,
+        leaseId: String,
+        epoch: Int64,
+        expiresAtMs: Double,
+        lockDisplay: Bool? = nil,
+        lockedDisplayId: UInt32? = nil
+    ) {
         self.sessionId = sessionId
         self.owner = owner
         self.leaseId = leaseId
         self.epoch = epoch
         self.expiresAtMs = expiresAtMs
+        self.lockDisplay = lockDisplay
+        self.lockedDisplayId = lockedDisplayId
     }
 }
 
@@ -1003,6 +1022,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
     public let selectionGroup: Int?
     public let isSelectableRow: Bool?
     public let isFocusedEditable: Bool?
+    public let scrollX: Double?
+    public let scrollY: Double?
 
     enum CodingKeys: String, CodingKey {
         case n, role, name, value, enabled, bounds, actions
@@ -1016,6 +1037,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         case selectionGroup = "selection_group"
         case isSelectableRow = "is_selectable_row"
         case isFocusedEditable = "is_focused_editable"
+        case scrollX = "scroll_x"
+        case scrollY = "scroll_y"
     }
 
     public init(
@@ -1035,7 +1058,9 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         parentN: Int? = nil,
         selectionGroup: Int? = nil,
         isSelectableRow: Bool? = nil,
-        isFocusedEditable: Bool? = nil
+        isFocusedEditable: Bool? = nil,
+        scrollX: Double? = nil,
+        scrollY: Double? = nil
     ) {
         self.n = n
         self.role = role
@@ -1054,6 +1079,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         self.selectionGroup = selectionGroup
         self.isSelectableRow = isSelectableRow
         self.isFocusedEditable = isFocusedEditable
+        self.scrollX = scrollX
+        self.scrollY = scrollY
     }
 }
 

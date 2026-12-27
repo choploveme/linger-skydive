@@ -5,18 +5,32 @@
  */
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import * as jpegJs from "jpeg-js";
+import type {
+  DownscaleWorkerItem,
+  DownscaleWorkerResult,
+  FramesWorkerRequest,
+  FramesWorkerResponse,
+} from "./frames-worker.js";
 import {
   HARD_CAP_SETTLED_MOTION_KEYFRAMES,
   selectSettledMotionKeyframes,
 } from "../perception/temporal-frame-pipeline.js";
-import type { MediaFrameMetaData } from "../protocol/types.js";
+import {
+  isValidVisionShmDescriptor,
+  type MediaFrameMetaData,
+  type VisionShmDescriptor,
+} from "../protocol/types.js";
 import { LIVE_PARAMS, resolveLiveParams, type LiveParams } from "./params.js";
+import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type {
   LiveClock,
+  LiveCommand,
   LiveFrame,
   LiveFrameSource,
   LiveFreshFrameResult,
@@ -42,6 +56,184 @@ const WALL_CLOCK_EPOCH_THRESHOLD_MS = 100_000_000_000;
 const DEFAULT_PERSISTENT_MOTION_MIN_MS = 3000;
 const MAX_PERSISTENT_MOTION_FRACTION = 0.25;
 const DEFAULT_CAPTURE_REQUEST_TIMEOUT_MS = 600;
+const MIN_WORKER_JPEG_BYTES = 512;
+const MAX_FRAMES_WORKER_POOL_SIZE = 2;
+
+function isWorkerCandidateJpeg(jpeg: Uint8Array): boolean {
+  return (
+    jpeg.byteLength >= MIN_WORKER_JPEG_BYTES &&
+    jpeg[0] === 0xff &&
+    jpeg[1] === 0xd8
+  );
+}
+
+interface WorkerPendingJob {
+  readonly resolve: (res: FramesWorkerResponse) => void;
+  readonly reject: (err: Error) => void;
+}
+
+interface PooledWorkerSlot {
+  readonly worker: Worker;
+  readonly pending: Map<number, WorkerPendingJob>;
+}
+
+const workerPool: PooledWorkerSlot[] = [];
+let nextWorkerJobId = 1;
+let workerRoundRobin = 0;
+let workerEntryDisabled = false;
+let completedWorkerJobsCount = 0;
+let syncFallbackJobsCount = 0;
+
+function resolveFramesWorkerUrls(): readonly URL[] {
+  const candidates = [
+    new URL("./frames-worker.js", import.meta.url),
+    new URL("./frames-worker.ts", import.meta.url),
+    new URL("../../dist/live/frames-worker.js", import.meta.url),
+  ];
+  const existing: URL[] = [];
+  for (const url of candidates) {
+    try {
+      if (existsSync(url)) {
+        existing.push(url);
+      }
+    } catch {
+      // Ignore invalid URL checks in bundled runtimes.
+    }
+  }
+  return existing;
+}
+
+function createPooledWorkerSlot(url: URL): PooledWorkerSlot {
+  const worker = new Worker(url);
+  worker.unref();
+  const pending = new Map<number, WorkerPendingJob>();
+  const slot: PooledWorkerSlot = { worker, pending };
+
+  const failAllPending = (reason: string): void => {
+    const idx = workerPool.indexOf(slot);
+    if (idx !== -1) {
+      workerPool.splice(idx, 1);
+    }
+    for (const [id, job] of pending) {
+      pending.delete(id);
+      job.reject(new Error(reason));
+    }
+  };
+
+  worker.on("message", (msg: FramesWorkerResponse) => {
+    const job = pending.get(msg.id);
+    if (!job) return;
+    pending.delete(msg.id);
+    if (pending.size === 0) {
+      worker.unref();
+    }
+    if ("error" in msg) {
+      job.reject(new Error(msg.error));
+    } else {
+      job.resolve(msg);
+    }
+  });
+
+  worker.on("error", (err) => {
+    failAllPending(err instanceof Error ? err.message : "frames_worker_error");
+  });
+
+  worker.on("exit", (code) => {
+    if (pending.size > 0) {
+      failAllPending(`frames_worker_exited:${String(code)}`);
+    } else {
+      const idx = workerPool.indexOf(slot);
+      if (idx !== -1) {
+        workerPool.splice(idx, 1);
+      }
+    }
+  });
+
+  return slot;
+}
+
+function acquireWorkerSlot(): PooledWorkerSlot | undefined {
+  if (workerEntryDisabled) return undefined;
+  for (const slot of workerPool) {
+    if (slot.pending.size === 0) {
+      return slot;
+    }
+  }
+  if (workerPool.length < MAX_FRAMES_WORKER_POOL_SIZE) {
+    const urls = resolveFramesWorkerUrls();
+    for (const url of urls) {
+      try {
+        const slot = createPooledWorkerSlot(url);
+        workerPool.push(slot);
+        return slot;
+      } catch {
+        // Try next candidate URL (e.g. compiled dist worker).
+      }
+    }
+    workerEntryDisabled = true;
+    return undefined;
+  }
+  const slot = workerPool[workerRoundRobin % workerPool.length];
+  workerRoundRobin += 1;
+  return slot;
+}
+
+async function runFramesWorkerOp(
+  buildRequest: (id: number) => FramesWorkerRequest,
+): Promise<FramesWorkerResponse | undefined> {
+  const slot = acquireWorkerSlot();
+  if (!slot) return undefined;
+  const id = nextWorkerJobId;
+  nextWorkerJobId += 1;
+  const req = buildRequest(id);
+  return new Promise<FramesWorkerResponse | undefined>((resolve) => {
+    slot.pending.set(id, {
+      resolve: (res) => {
+        completedWorkerJobsCount += 1;
+        resolve(res);
+      },
+      reject: () => {
+        resolve(undefined);
+      },
+    });
+    slot.worker.ref();
+    try {
+      slot.worker.postMessage(req);
+    } catch {
+      slot.pending.delete(id);
+      if (slot.pending.size === 0) {
+        slot.worker.unref();
+      }
+      resolve(undefined);
+    }
+  });
+}
+
+export function getFramesWorkerPoolStats(): {
+  readonly activeWorkers: number;
+  readonly completedWorkerJobs: number;
+  readonly syncFallbackJobs: number;
+} {
+  return {
+    activeWorkers: workerPool.length,
+    completedWorkerJobs: completedWorkerJobsCount,
+    syncFallbackJobs: syncFallbackJobsCount,
+  };
+}
+
+export async function shutdownFramesWorkerPool(): Promise<void> {
+  const slots = workerPool.splice(0, workerPool.length);
+  await Promise.all(
+    slots.map(async (slot) => {
+      for (const [id, job] of slot.pending) {
+        slot.pending.delete(id);
+        job.reject(new Error("frames_worker_shutdown"));
+      }
+      await slot.worker.terminate().catch(() => undefined);
+    }),
+  );
+  workerEntryDisabled = false;
+}
 
 interface DecodedRgbaImage {
   readonly width: number;
@@ -91,6 +283,15 @@ export interface LiveFrameStoreOptions {
    * on `capture()`. Returning `false` skips waiting and returns `latest()` immediately.
    */
   readonly requestCompanionCapture?: () =>
+    | boolean
+    | void
+    | Promise<boolean | void>;
+  /**
+   * Optional immediate on-demand frame request hook used by `captureForPreflight`.
+   * Unlike `requestCompanionCapture`, callers should emit `computer.inspect.request`
+   * immediately without a 1.5s staleness threshold.
+   */
+  readonly requestPreflightCapture?: () =>
     | boolean
     | void
     | Promise<boolean | void>;
@@ -287,6 +488,546 @@ export function cropJpegRegion(
     sourceWidth: srcW,
     sourceHeight: srcH,
   };
+}
+
+export const DEFAULT_4K_ROI_MIN_SOURCE_EDGE = 2560;
+export const DEFAULT_ROI_MIN_DOWNSCALED_SOURCE_EDGE = 1600;
+export const DEFAULT_ROI_MIN_FRAME_EDGE = 640;
+export const DEFAULT_ROI_MIN_DOWNSCALE_RATIO = 1.15;
+export const DEFAULT_4K_ROI_HIGH_DOWNSCALE_RATIO = 2.0;
+export const DEFAULT_4K_ROI_CROP_SIZE = 512;
+export const DEFAULT_4K_ROI_INITIAL_CROP_SIZE = 768;
+export const DEFAULT_ROI_ZOOM_OUT_MAX_SIZE = 1024;
+export const DEFAULT_ROI_CONSISTENCY_AGREE = 0.18;
+export const DEFAULT_ROI_CONSISTENCY_RECENTER = 0.25;
+export const DEFAULT_ROI_MAX_HOPS = 3;
+export const DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE = 0.45;
+
+export interface RoiZoomProfile {
+  readonly initialCropSize: number;
+  readonly refineCropSize: number;
+  readonly zoomOutMaxSize: number;
+  readonly tauAgree: number;
+  readonly tauRecenter: number;
+  readonly maxHops: number;
+  readonly downscaleRatio: number;
+}
+
+/**
+ * Selects the coarse-to-fine Zoom Consistency Router crop profile based on the
+ * frame's downscale ratio relative to its native source resolution:
+ * - High-res / >=2x downscale (e.g. 2560..6016px -> 1280px): `768 -> 512`
+ * - Moderate downscale (e.g. 1920x1080 -> 1280x720): `512 -> 512`
+ * Both crop sizes stay within a 1024-visual-token 1:1 native budget.
+ */
+export function selectRoiZoomProfile(frame: LiveFrame): RoiZoomProfile {
+  const srcW = Math.max(1, frame.sourceWidth ?? frame.width);
+  const srcH = Math.max(1, frame.sourceHeight ?? frame.height);
+  const frameW = Math.max(1, frame.width > 0 ? frame.width : srcW);
+  const frameH = Math.max(1, frame.height > 0 ? frame.height : srcH);
+  const downscaleRatio = Math.max(srcW / frameW, srcH / frameH);
+  const useWideInitial =
+    Math.max(srcW, srcH) > DEFAULT_4K_ROI_MIN_SOURCE_EDGE ||
+    downscaleRatio >= DEFAULT_4K_ROI_HIGH_DOWNSCALE_RATIO;
+  return {
+    initialCropSize: useWideInitial
+      ? DEFAULT_4K_ROI_INITIAL_CROP_SIZE
+      : DEFAULT_4K_ROI_CROP_SIZE,
+    refineCropSize: DEFAULT_4K_ROI_CROP_SIZE,
+    zoomOutMaxSize: DEFAULT_ROI_ZOOM_OUT_MAX_SIZE,
+    tauAgree: DEFAULT_ROI_CONSISTENCY_AGREE,
+    tauRecenter: DEFAULT_ROI_CONSISTENCY_RECENTER,
+    maxHops: DEFAULT_ROI_MAX_HOPS,
+    downscaleRatio,
+  };
+}
+
+/**
+ * Extracts a concise single-line target objective from multi-line task wrappers
+ * (e.g. trailing `Target request: ...` / `Target: ...` / `Objective: ...`).
+ */
+export function extractRoiTargetObjective(rawGoal: string): string {
+  const trimmed = rawGoal.trim();
+  if (!trimmed) return "";
+  const updateSep = trimmed.indexOf(" | Live user updates:");
+  const updateSuffix = updateSep >= 0 ? trimmed.slice(updateSep) : "";
+  const body = updateSep >= 0 ? trimmed.slice(0, updateSep) : trimmed;
+  const lines = body.split(/\r?\n/);
+  let matched: string | undefined;
+  for (const line of lines) {
+    const m =
+      /^\s*(?:target\s+request|target|locate|objective)\s*:\s*(.+?)\s*$/i.exec(
+        line,
+      );
+    if (m && m[1]) {
+      matched = m[1].trim();
+    }
+  }
+  const core = matched && matched.length > 0 ? matched : body.trim();
+  return `${core}${updateSuffix}`.trim();
+}
+
+const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)\b/i;
+const ROI_POINT_FALLBACK_RE =
+  /^(?:(?:click|double_click|right_click)\s+)?[[(]?\s*(?:x\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[,;\s]+\s*(?:y\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[\])]?$/i;
+
+/**
+ * Strictly anchored fallback parser for Stage-2 ROI crop replies when a VLM
+ * emits bracketed/comma/bare coordinate pairs (e.g. `click [494, 341]`,
+ * `464 466`, `X 566 Y 497`) or `noop`. Rejects arbitrary prose and ambiguous
+ * `[0, 1]` fractional pairs in `norm1000` space.
+ */
+export function parseRoiRefinementFallback(
+  raw: string,
+  maxX: number,
+  maxY: number,
+):
+  | { readonly kind: "point"; readonly x: number; readonly y: number }
+  | { readonly kind: "noop" }
+  | undefined {
+  const trimmed = raw
+    .trim()
+    .replace(/^`+|`+$/g, "")
+    .trim();
+  if (!trimmed) return undefined;
+  if (ROI_NOOP_RE.test(trimmed)) {
+    return { kind: "noop" };
+  }
+  const m = ROI_POINT_FALLBACK_RE.exec(trimmed);
+  if (!m) return undefined;
+  const rawX = m[1]!;
+  const rawY = m[2]!;
+  const x = Number(rawX);
+  const y = Number(rawY);
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    x < 0 ||
+    y < 0 ||
+    x > maxX ||
+    y > maxY
+  ) {
+    return undefined;
+  }
+  if (
+    maxX === 1000 &&
+    maxY === 1000 &&
+    (rawX.includes(".") || rawY.includes(".")) &&
+    x <= 1 &&
+    y <= 1 &&
+    !(x === 0 && y === 0)
+  ) {
+    return undefined;
+  }
+  return { kind: "point", x, y };
+}
+
+const ABSENT_CLAIM_RE =
+  /\b(?:absent|not\s+found|not\s+visible|not\s+present|missing|does\s+not\s+exist|doesn't\s+exist|cannot\s+find|can't\s+find|couldn't\s+find|no\s+such|unavailable|unable\s+to\s+locate|not\s+on\s+(?:this|the)\s+screen)\b/i;
+const NEGATIVE_CLICK_INTENT_RE = /\b(?:do\s+not|don't|never)\s+click\b/i;
+
+/**
+ * Returns `true` ONLY when a drive-mode click task ended with an "absent /
+ * not found" claim without clicking on a heavily downscaled >=2x
+ * high-resolution (>=2560px) screenshot (never fires on 1280x720 CapBench/Arena,
+ * 1920x1080 OSWorld-G, guide mode, or read-only "do not click" checks).
+ */
+export function shouldTriggerHighResQuadrantRescue(
+  frame: LiveFrame | undefined,
+  doneSummary?: string,
+  userReply?: string,
+  options?: {
+    readonly mode?: string;
+    readonly taskGoal?: string;
+  },
+): boolean {
+  if (!frame || frame.secureInput === true) return false;
+  if (options?.mode !== undefined && options.mode !== "drive") return false;
+  if (
+    options?.taskGoal !== undefined &&
+    NEGATIVE_CLICK_INTENT_RE.test(options.taskGoal)
+  ) {
+    return false;
+  }
+  const srcW = Math.max(1, frame.sourceWidth ?? frame.width);
+  const srcH = Math.max(1, frame.sourceHeight ?? frame.height);
+  if (Math.max(srcW, srcH) < DEFAULT_4K_ROI_MIN_SOURCE_EDGE) return false;
+  if (Math.max(frame.width, frame.height) < DEFAULT_ROI_MIN_FRAME_EDGE) {
+    return false;
+  }
+  if (frame.width <= 0 || frame.height <= 0) return false;
+  const profile = selectRoiZoomProfile(frame);
+  if (profile.downscaleRatio < DEFAULT_4K_ROI_HIGH_DOWNSCALE_RATIO)
+    return false;
+  const combined = `${doneSummary ?? ""} ${userReply ?? ""}`.trim();
+  if (!combined) return false;
+  return ABSENT_CLAIM_RE.test(combined);
+}
+
+export interface Conditional4KRoiGateInput {
+  readonly command: LiveCommand;
+  readonly frame: LiveFrame | undefined;
+  readonly hasHighConfidenceAxHit: boolean;
+  readonly isMotionTurn: boolean;
+  readonly isTaskKind: boolean;
+  readonly isSpeculative: boolean;
+  readonly hasQueuedGuiFollowup?: boolean;
+  readonly minSourceEdge?: number;
+  readonly minDownscaleRatio?: number;
+}
+
+const ROI_POINT_CLICK_VERBS = new Set(["click", "double_click", "right_click"]);
+
+/**
+ * Strictly gated ROI zoom trigger: returns `true` ONLY when ALL conditions hold:
+ * (1) frame lost native resolution via downscaling (`downscaleRatio > 1.15`, e.g.
+ *     1920x1080/2560x1440/4K/5K/6K -> 1280px) OR `max(sourceWidth, sourceHeight) > 2560`
+ *     (so non-downscaled 1280x720 CapBench/Arena frames pay zero latency cost),
+ * (2) no high-confidence AX/UIA control hit at the coarse coordinate, AND
+ * (3) non-motion / non-continuous drag/game turn on a single-action task step.
+ */
+export function shouldTriggerConditional4KRoiZoom(
+  input: Conditional4KRoiGateInput,
+): boolean {
+  if (!input.isTaskKind || input.isSpeculative) return false;
+  if (input.hasQueuedGuiFollowup) return false;
+  if (input.hasHighConfidenceAxHit) return false;
+  if (input.isMotionTurn) return false;
+
+  const frame = input.frame;
+  if (!frame || frame.secureInput === true) return false;
+  if (
+    input.command.kind !== "gui" ||
+    !ROI_POINT_CLICK_VERBS.has(input.command.verb)
+  ) {
+    return false;
+  }
+  const rawX = input.command.args.x;
+  const rawY = input.command.args.y;
+  if (
+    typeof rawX !== "number" ||
+    typeof rawY !== "number" ||
+    !Number.isFinite(rawX) ||
+    !Number.isFinite(rawY)
+  ) {
+    return false;
+  }
+
+  const minEdge = input.minSourceEdge ?? DEFAULT_4K_ROI_MIN_SOURCE_EDGE;
+  const srcW = frame.sourceWidth ?? frame.width;
+  const srcH = frame.sourceHeight ?? frame.height;
+  if (Math.max(srcW, srcH) > minEdge) return true;
+  if (
+    input.minSourceEdge !== undefined &&
+    input.minDownscaleRatio === undefined
+  ) {
+    return false;
+  }
+  const minRatio = input.minDownscaleRatio ?? DEFAULT_ROI_MIN_DOWNSCALE_RATIO;
+  const srcMax = Math.max(srcW, srcH);
+  const frameMax = Math.max(frame.width, frame.height);
+  if (
+    frameMax >= DEFAULT_ROI_MIN_FRAME_EDGE &&
+    srcMax > DEFAULT_ROI_MIN_DOWNSCALED_SOURCE_EDGE &&
+    frame.width > 0 &&
+    frame.height > 0
+  ) {
+    const downscaleRatio = Math.max(srcW / frame.width, srcH / frame.height);
+    if (downscaleRatio > minRatio) return true;
+  }
+  return false;
+}
+
+export interface Roi512Plan {
+  readonly sourceWidth: number;
+  readonly sourceHeight: number;
+  readonly sourcePixelRect: readonly [number, number, number, number];
+  readonly coordRect: readonly [number, number, number, number];
+  readonly coarseSourcePx: readonly [number, number];
+}
+
+/**
+ * Computes a clamped `512x512` 1:1 native-resolution ROI crop rectangle centered
+ * on the coarse coordinate `(coarseX, coarseY)` in `coordinateSpace`.
+ */
+export function computeRoi512Plan(input: {
+  readonly frame: LiveFrame;
+  readonly coarseX: number;
+  readonly coarseY: number;
+  readonly coordinateSpace: ResolvedCoordinateSpace;
+  readonly cropSize?: number;
+}): Roi512Plan {
+  const srcW = Math.max(1, input.frame.sourceWidth ?? input.frame.width);
+  const srcH = Math.max(1, input.frame.sourceHeight ?? input.frame.height);
+  const frameW = Math.max(1, input.frame.width > 0 ? input.frame.width : srcW);
+  const frameH = Math.max(
+    1,
+    input.frame.height > 0 ? input.frame.height : srcH,
+  );
+  const targetSize = Math.max(
+    32,
+    Math.round(input.cropSize ?? DEFAULT_4K_ROI_CROP_SIZE),
+  );
+
+  let coarseSrcX: number;
+  let coarseSrcY: number;
+  if (input.coordinateSpace === "norm1000") {
+    coarseSrcX = (Math.max(0, Math.min(1000, input.coarseX)) / 1000) * srcW;
+    coarseSrcY = (Math.max(0, Math.min(1000, input.coarseY)) / 1000) * srcH;
+  } else {
+    coarseSrcX = (Math.max(0, Math.min(frameW, input.coarseX)) / frameW) * srcW;
+    coarseSrcY = (Math.max(0, Math.min(frameH, input.coarseY)) / frameH) * srcH;
+  }
+
+  const roiSrcW = Math.min(targetSize, srcW);
+  const roiSrcH = Math.min(targetSize, srcH);
+  const x0 = Math.max(
+    0,
+    Math.min(srcW - roiSrcW, Math.round(coarseSrcX - roiSrcW / 2)),
+  );
+  const y0 = Math.max(
+    0,
+    Math.min(srcH - roiSrcH, Math.round(coarseSrcY - roiSrcH / 2)),
+  );
+
+  const coordRect: readonly [number, number, number, number] =
+    input.coordinateSpace === "norm1000"
+      ? [
+          +((x0 / srcW) * 1000).toFixed(3),
+          +((y0 / srcH) * 1000).toFixed(3),
+          +((roiSrcW / srcW) * 1000).toFixed(3),
+          +((roiSrcH / srcH) * 1000).toFixed(3),
+        ]
+      : [
+          +((x0 / srcW) * frameW).toFixed(3),
+          +((y0 / srcH) * frameH).toFixed(3),
+          +((roiSrcW / srcW) * frameW).toFixed(3),
+          +((roiSrcH / srcH) * frameH).toFixed(3),
+        ];
+
+  return {
+    sourceWidth: srcW,
+    sourceHeight: srcH,
+    sourcePixelRect: [x0, y0, roiSrcW, roiSrcH],
+    coordRect,
+    coarseSourcePx: [coarseSrcX, coarseSrcY],
+  };
+}
+
+export interface RoiConsistencyResult {
+  readonly accepted: boolean;
+  readonly reason: "accepted" | "stage2_refused" | "out_of_bounds" | "diverged";
+  readonly x: number;
+  readonly y: number;
+  /** Normalized Euclidean distance `||p2 - m||_2` in `[0, 1]` crop units. */
+  readonly centerConsistencyNorm: number;
+  /** Euclidean distance `||p2 - m||_2` in 512px native crop pixel units. */
+  readonly centerConsistencyPx: number;
+}
+
+/**
+ * Evaluates Stage-2 ROI refinement consistency metric `c = ||p2 - m||_2` and
+ * maps valid refined coordinates back to full-screen `coordinateSpace`, safely
+ * falling back to `(coarseX, coarseY)` if Stage-2 refuses or diverges wildly.
+ */
+export function resolveRoiConsistencyRefinement(input: {
+  readonly coarseX: number;
+  readonly coarseY: number;
+  readonly roiRectCoord: readonly [number, number, number, number];
+  readonly roiImageWidth: number;
+  readonly roiImageHeight: number;
+  readonly stage2X: number | undefined;
+  readonly stage2Y: number | undefined;
+  readonly coordinateSpace: ResolvedCoordinateSpace;
+  readonly frameWidth?: number;
+  readonly frameHeight?: number;
+  readonly maxDivergenceNorm?: number;
+}): RoiConsistencyResult {
+  const {
+    coarseX,
+    coarseY,
+    roiRectCoord,
+    roiImageWidth,
+    roiImageHeight,
+    stage2X,
+    stage2Y,
+    coordinateSpace,
+  } = input;
+
+  if (
+    stage2X === undefined ||
+    stage2Y === undefined ||
+    !Number.isFinite(stage2X) ||
+    !Number.isFinite(stage2Y)
+  ) {
+    return {
+      accepted: false,
+      reason: "stage2_refused",
+      x: coarseX,
+      y: coarseY,
+      centerConsistencyNorm: Number.POSITIVE_INFINITY,
+      centerConsistencyPx: Number.POSITIVE_INFINITY,
+    };
+  }
+
+  const u2 =
+    coordinateSpace === "norm1000"
+      ? stage2X / 1000
+      : stage2X / Math.max(1, roiImageWidth);
+  const v2 =
+    coordinateSpace === "norm1000"
+      ? stage2Y / 1000
+      : stage2Y / Math.max(1, roiImageHeight);
+
+  if (u2 < 0 || u2 > 1 || v2 < 0 || v2 > 1) {
+    return {
+      accepted: false,
+      reason: "out_of_bounds",
+      x: coarseX,
+      y: coarseY,
+      centerConsistencyNorm: Number.POSITIVE_INFINITY,
+      centerConsistencyPx: Number.POSITIVE_INFINITY,
+    };
+  }
+
+  const [rx, ry, rw, rh] = roiRectCoord;
+  const uCoarse = Math.max(0, Math.min(1, (coarseX - rx) / Math.max(1e-6, rw)));
+  const vCoarse = Math.max(0, Math.min(1, (coarseY - ry) / Math.max(1e-6, rh)));
+
+  const cNorm = Math.hypot(u2 - uCoarse, v2 - vCoarse);
+  const cPx = Math.hypot(
+    (u2 - uCoarse) * Math.max(1, roiImageWidth),
+    (v2 - vCoarse) * Math.max(1, roiImageHeight),
+  );
+  const maxDiv =
+    input.maxDivergenceNorm ?? DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE;
+
+  if (cNorm > maxDiv) {
+    return {
+      accepted: false,
+      reason: "diverged",
+      x: coarseX,
+      y: coarseY,
+      centerConsistencyNorm: cNorm,
+      centerConsistencyPx: cPx,
+    };
+  }
+
+  const maxX =
+    coordinateSpace === "norm1000"
+      ? 1000
+      : Math.max(1, input.frameWidth ?? roiImageWidth);
+  const maxY =
+    coordinateSpace === "norm1000"
+      ? 1000
+      : Math.max(1, input.frameHeight ?? roiImageHeight);
+
+  const refinedX = Math.max(0, Math.min(maxX, Math.round(rx + u2 * rw)));
+  const refinedY = Math.max(0, Math.min(maxY, Math.round(ry + v2 * rh)));
+
+  return {
+    accepted: true,
+    reason: "accepted",
+    x: refinedX,
+    y: refinedY,
+    centerConsistencyNorm: cNorm,
+    centerConsistencyPx: cPx,
+  };
+}
+
+/**
+ * Computes exact clamped ROI `[cx, cy, cw, ch]` from a `cropJpegRegion` pixel
+ * result or raw bounds in `coordinateSpace`.
+ */
+export function clampRoiRectToBounds(input: {
+  readonly rect: readonly [number, number, number, number];
+  readonly coordinateSpace: ResolvedCoordinateSpace;
+  readonly cropped?: Pick<
+    CroppedJpegRegionResult,
+    "pixelRect" | "sourceWidth" | "sourceHeight"
+  >;
+  readonly referenceDimensions?: {
+    readonly width: number;
+    readonly height: number;
+  };
+}): readonly [number, number, number, number] {
+  const { coordinateSpace, cropped, referenceDimensions } = input;
+  if (cropped && cropped.sourceWidth > 0 && cropped.sourceHeight > 0) {
+    const [x0, y0, cropW, cropH] = cropped.pixelRect;
+    const x1 = x0 + cropW;
+    const y1 = y0 + cropH;
+    if (coordinateSpace === "norm1000") {
+      const cx = Math.max(
+        0,
+        Math.min(999, Math.round((x0 / cropped.sourceWidth) * 1000)),
+      );
+      const cy = Math.max(
+        0,
+        Math.min(999, Math.round((y0 / cropped.sourceHeight) * 1000)),
+      );
+      const cxEnd = Math.max(
+        cx + 1,
+        Math.min(1000, Math.round((x1 / cropped.sourceWidth) * 1000)),
+      );
+      const cyEnd = Math.max(
+        cy + 1,
+        Math.min(1000, Math.round((y1 / cropped.sourceHeight) * 1000)),
+      );
+      return [cx, cy, cxEnd - cx, cyEnd - cy];
+    }
+    const refW =
+      referenceDimensions && referenceDimensions.width > 0
+        ? referenceDimensions.width
+        : cropped.sourceWidth;
+    const refH =
+      referenceDimensions && referenceDimensions.height > 0
+        ? referenceDimensions.height
+        : cropped.sourceHeight;
+    const cx = Math.max(
+      0,
+      Math.min(refW - 1, Math.round((x0 / cropped.sourceWidth) * refW)),
+    );
+    const cy = Math.max(
+      0,
+      Math.min(refH - 1, Math.round((y0 / cropped.sourceHeight) * refH)),
+    );
+    const cxEnd = Math.max(
+      cx + 1,
+      Math.min(refW, Math.round((x1 / cropped.sourceWidth) * refW)),
+    );
+    const cyEnd = Math.max(
+      cy + 1,
+      Math.min(refH, Math.round((y1 / cropped.sourceHeight) * refH)),
+    );
+    return [cx, cy, cxEnd - cx, cyEnd - cy];
+  }
+
+  const [rx, ry, rw, rh] = input.rect;
+  if (coordinateSpace === "norm1000") {
+    const cx = Math.max(0, Math.min(999, Math.round(rx)));
+    const cy = Math.max(0, Math.min(999, Math.round(ry)));
+    const cxEnd = Math.max(cx + 1, Math.min(1000, Math.round(rx + rw)));
+    const cyEnd = Math.max(cy + 1, Math.min(1000, Math.round(ry + rh)));
+    return [cx, cy, cxEnd - cx, cyEnd - cy];
+  }
+  if (
+    referenceDimensions &&
+    referenceDimensions.width > 0 &&
+    referenceDimensions.height > 0
+  ) {
+    const refW = referenceDimensions.width;
+    const refH = referenceDimensions.height;
+    const cx = Math.max(0, Math.min(refW - 1, Math.round(rx)));
+    const cy = Math.max(0, Math.min(refH - 1, Math.round(ry)));
+    const cxEnd = Math.max(cx + 1, Math.min(refW, Math.round(rx + rw)));
+    const cyEnd = Math.max(cy + 1, Math.min(refH, Math.round(ry + rh)));
+    return [cx, cy, cxEnd - cx, cyEnd - cy];
+  }
+  const cx = Math.max(0, Math.round(rx));
+  const cy = Math.max(0, Math.round(ry));
+  const cw = Math.max(1, Math.round(rw));
+  const ch = Math.max(1, Math.round(rh));
+  return [cx, cy, cw, ch];
 }
 
 const LANCZOS_A = 3;
@@ -497,6 +1238,48 @@ export function downscaleJpeg(
   quality: number = LIVE_PARAMS.frameJpegQuality,
 ): Uint8Array {
   return downscaleJpegWithDimensions(jpeg, maxEdge, quality).jpeg;
+}
+
+/**
+ * Offloads JPEG decode + Lanczos-3 downscale + re-encode to the pooled
+ * `worker_threads` helper when the input is a non-trivial JPEG (`>= 512` bytes),
+ * falling back synchronously for tiny buffers, non-JPEG fixtures, or
+ * worker-unavailable environments.
+ */
+export async function downscaleJpegWithDimensionsAsync(
+  jpeg: Uint8Array,
+  maxEdge: number = LIVE_PARAMS.frameMaxEdge,
+  quality: number = LIVE_PARAMS.frameJpegQuality,
+  fallbackDims?: { readonly width: number; readonly height: number },
+): Promise<DownscaledJpegResult> {
+  if (!isWorkerCandidateJpeg(jpeg)) {
+    syncFallbackJobsCount += 1;
+    return downscaleJpegWithDimensions(jpeg, maxEdge, quality, fallbackDims);
+  }
+  const copy = new Uint8Array(jpeg.byteLength);
+  copy.set(jpeg);
+  const item: DownscaleWorkerItem = {
+    jpeg: copy,
+    maxEdge,
+    quality,
+    width: Math.max(0, Math.round(fallbackDims?.width ?? 0)),
+    height: Math.max(0, Math.round(fallbackDims?.height ?? 0)),
+  };
+  const response = await runFramesWorkerOp((id) => ({
+    id,
+    op: "downscaleBatch",
+    items: [item],
+  }));
+  if (
+    response &&
+    "op" in response &&
+    response.op === "downscaleBatch" &&
+    response.results[0]
+  ) {
+    return response.results[0];
+  }
+  syncFallbackJobsCount += 1;
+  return downscaleJpegWithDimensions(jpeg, maxEdge, quality, fallbackDims);
 }
 
 function setPixelRgba(
@@ -835,6 +1618,261 @@ export function computeVisualDiffRatio(
   return computeGridDiffRatio(prevGrid, currGrid, options);
 }
 
+export interface TargetPatchSwapResult {
+  readonly swapped: boolean;
+  readonly reason?: "chromatic_control_swap";
+  readonly rgbDist: number;
+  readonly chromaL1Delta: number;
+  readonly chromaBefore: number;
+  readonly chromaAfter: number;
+  readonly changedRatio: number;
+}
+
+interface DominantPatchColor {
+  readonly r: number;
+  readonly g: number;
+  readonly b: number;
+  readonly chroma: number;
+}
+
+function isInsidePointerCrosshairMask(
+  px: number,
+  py: number,
+  marker: readonly [number, number] | undefined,
+  minDim: number,
+): boolean {
+  if (!marker) return false;
+  const ringR =
+    minDim >= 64 ? 14 : Math.max(4, Math.min(14, Math.floor(minDim * 0.24)));
+  const armR = minDim >= 64 ? ringR + 7 : Math.max(6, Math.round(ringR * 1.45));
+  const dotR = minDim >= 64 ? 3 : Math.max(2, Math.round(ringR * 0.2));
+  const dx = px - marker[0];
+  const dy = py - marker[1];
+  const dist = Math.hypot(dx, dy);
+  return (
+    dist <= dotR + 2 ||
+    (dist >= ringR - 3.5 && dist <= ringR + 4) ||
+    (Math.abs(dx) <= armR + 2.5 && Math.abs(dy) <= 3.5) ||
+    (Math.abs(dy) <= armR + 2.5 && Math.abs(dx) <= 3.5)
+  );
+}
+
+function computeDominantPatchColor(
+  samples: readonly (readonly [number, number, number])[],
+): DominantPatchColor {
+  const withChroma = samples.map(([r, g, b]) => ({
+    r,
+    g,
+    b,
+    chroma: Math.max(r, g, b) - Math.min(r, g, b),
+  }));
+  const sorted = [...withChroma].sort((a, b) => b.chroma - a.chroma);
+  const topCount = Math.max(1, Math.ceil(sorted.length / 2));
+  let sr = 0;
+  let sg = 0;
+  let sb = 0;
+  let sc = 0;
+  for (let i = 0; i < topCount; i += 1) {
+    const s = sorted[i]!;
+    sr += s.r;
+    sg += s.g;
+    sb += s.b;
+    sc += s.chroma;
+  }
+  return {
+    r: sr / topCount,
+    g: sg / topCount,
+    b: sb / topCount,
+    chroma: sc / topCount,
+  };
+}
+
+/**
+ * NOCA pre-click visual preflight: compares a local patch centered at the
+ * planned click coordinate between the observed frame and the newest live frame.
+ * Flags in-place chromatic control replacements (e.g. a green claim button
+ * flipping into a red cancel button while the model was thinking) without
+ * falsely aborting moving buttons over neutral backgrounds, subtle hovers,
+ * or red pointer-landing crosshairs.
+ */
+export function detectTargetPatchSwap(
+  observed: LiveFrame | undefined,
+  latest: LiveFrame | undefined,
+  targetPoint: { readonly x: number; readonly y: number },
+  coordinateSpace: ResolvedCoordinateSpace = "pixels",
+): TargetPatchSwapResult {
+  const noSwap: TargetPatchSwapResult = {
+    swapped: false,
+    rgbDist: 0,
+    chromaL1Delta: 0,
+    chromaBefore: 0,
+    chromaAfter: 0,
+    changedRatio: 0,
+  };
+  if (
+    !observed ||
+    !latest ||
+    latest.seq <= observed.seq ||
+    observed.secureInput === true ||
+    latest.secureInput === true ||
+    (observed.activeDisplayId !== undefined &&
+      latest.activeDisplayId !== undefined &&
+      observed.activeDisplayId !== latest.activeDisplayId) ||
+    !Number.isFinite(targetPoint.x) ||
+    !Number.isFinite(targetPoint.y) ||
+    byteEquals(observed.jpeg, latest.jpeg)
+  ) {
+    return noSwap;
+  }
+
+  const prevDecoded = decodeJpegSafe(observed.jpeg);
+  const currDecoded = decodeJpegSafe(latest.jpeg);
+  if (!prevDecoded || !currDecoded) {
+    return noSwap;
+  }
+
+  const project = (
+    decoded: DecodedRgbaImage,
+    refW: number,
+    refH: number,
+  ): { x: number; y: number } => {
+    if (coordinateSpace === "norm1000") {
+      return {
+        x: (targetPoint.x / 1000) * decoded.width,
+        y: (targetPoint.y / 1000) * decoded.height,
+      };
+    }
+    const sx = refW > 0 ? decoded.width / refW : 1;
+    const sy = refH > 0 ? decoded.height / refH : 1;
+    return {
+      x: targetPoint.x * sx,
+      y: targetPoint.y * sy,
+    };
+  };
+
+  const scaleMarker = (
+    marker: readonly [number, number] | undefined,
+    decoded: DecodedRgbaImage,
+    refW: number,
+    refH: number,
+  ): readonly [number, number] | undefined => {
+    if (!marker) return undefined;
+    const sx = refW > 0 ? decoded.width / refW : 1;
+    const sy = refH > 0 ? decoded.height / refH : 1;
+    return [marker[0] * sx, marker[1] * sy];
+  };
+
+  const pPrev = project(prevDecoded, observed.width, observed.height);
+  const pCurr = project(currDecoded, observed.width, observed.height);
+  const prevMarker = scaleMarker(
+    observed.pointerMarker,
+    prevDecoded,
+    observed.width,
+    observed.height,
+  );
+  const currMarker = scaleMarker(
+    latest.pointerMarker,
+    currDecoded,
+    latest.width,
+    latest.height,
+  );
+  const prevMinDim = Math.min(prevDecoded.width, prevDecoded.height);
+  const currMinDim = Math.min(currDecoded.width, currDecoded.height);
+  const halfPrev = Math.max(12, Math.round(prevMinDim * 0.025));
+  const halfCurr = Math.max(12, Math.round(currMinDim * 0.025));
+
+  const grid = 9;
+  const maxPrevX = prevDecoded.width - 1;
+  const maxPrevY = prevDecoded.height - 1;
+  const maxCurrX = currDecoded.width - 1;
+  const maxCurrY = currDecoded.height - 1;
+  const beforeSamples: Array<[number, number, number]> = [];
+  const afterSamples: Array<[number, number, number]> = [];
+  for (let iy = 0; iy < grid; iy += 1) {
+    const ny = (iy / (grid - 1)) * 2 - 1;
+    const py1 = Math.min(
+      maxPrevY,
+      Math.max(0, Math.round(pPrev.y + ny * halfPrev)),
+    );
+    const py2 = Math.min(
+      maxCurrY,
+      Math.max(0, Math.round(pCurr.y + ny * halfCurr)),
+    );
+    for (let ix = 0; ix < grid; ix += 1) {
+      const nx = (ix / (grid - 1)) * 2 - 1;
+      const px1 = Math.min(
+        maxPrevX,
+        Math.max(0, Math.round(pPrev.x + nx * halfPrev)),
+      );
+      const px2 = Math.min(
+        maxCurrX,
+        Math.max(0, Math.round(pCurr.x + nx * halfCurr)),
+      );
+      if (
+        isInsidePointerCrosshairMask(px1, py1, prevMarker, prevMinDim) ||
+        isInsidePointerCrosshairMask(px2, py2, currMarker, currMinDim)
+      ) {
+        continue;
+      }
+      const idx1 = (py1 * prevDecoded.width + px1) * 4;
+      const idx2 = (py2 * currDecoded.width + px2) * 4;
+      beforeSamples.push([
+        prevDecoded.data[idx1]!,
+        prevDecoded.data[idx1 + 1]!,
+        prevDecoded.data[idx1 + 2]!,
+      ]);
+      afterSamples.push([
+        currDecoded.data[idx2]!,
+        currDecoded.data[idx2 + 1]!,
+        currDecoded.data[idx2 + 2]!,
+      ]);
+    }
+  }
+
+  if (beforeSamples.length < 16) {
+    return noSwap;
+  }
+
+  let changed = 0;
+  const total = beforeSamples.length;
+  for (let i = 0; i < total; i += 1) {
+    const a = beforeSamples[i]!;
+    const b = afterSamples[i]!;
+    const maxChDiff = Math.max(
+      Math.abs(a[0] - b[0]),
+      Math.abs(a[1] - b[1]),
+      Math.abs(a[2] - b[2]),
+    );
+    if (maxChDiff >= 32) changed += 1;
+  }
+  const changedRatio = changed / total;
+  const db = computeDominantPatchColor(beforeSamples);
+  const da = computeDominantPatchColor(afterSamples);
+  const rgbDist =
+    (Math.abs(da.r - db.r) + Math.abs(da.g - db.g) + Math.abs(da.b - db.b)) / 3;
+  const chromaL1Delta =
+    Math.abs(da.r - da.g - (db.r - db.g)) +
+    Math.abs(da.r - da.b - (db.r - db.b)) +
+    Math.abs(da.g - da.b - (db.g - db.b));
+
+  const swapped =
+    db.chroma >= 35 &&
+    da.chroma >= 35 &&
+    rgbDist >= 40 &&
+    chromaL1Delta >= 120 &&
+    changedRatio >= 0.35;
+
+  return {
+    swapped,
+    ...(swapped ? { reason: "chromatic_control_swap" as const } : {}),
+    rgbDist,
+    chromaL1Delta,
+    chromaBefore: db.chroma,
+    chromaAfter: da.chroma,
+    changedRatio,
+  };
+}
+
 function isFrameFreshAfter(frame: LiveFrame, afterTs: number): boolean {
   if (frame.captureMonotonicMs !== undefined) {
     const afterIsWallClock =
@@ -937,7 +1975,12 @@ export class LiveFrameStore implements LiveFrameSource {
     | boolean
     | void
     | Promise<boolean | void>;
+  readonly #requestPreflightCapture?: () =>
+    | boolean
+    | void
+    | Promise<boolean | void>;
   readonly #captureTimeoutMs: number;
+  #preflightDisabled = false;
   readonly #persistentMotionMinMs: number;
   readonly #enablePersistentMotionFilter: boolean;
   #nativeSelfExcludedExplicit: boolean | undefined;
@@ -955,6 +1998,7 @@ export class LiveFrameStore implements LiveFrameSource {
   readonly #flipStartTs = new Float64Array(DIFF_GRID_CELLS);
   readonly #persistentMask = new Uint8Array(DIFF_GRID_CELLS);
   readonly #waiters = new Set<FreshFrameWaiter>();
+  readonly #frameVisionShm = new WeakMap<LiveFrame, VisionShmDescriptor>();
 
   constructor(options: LiveFrameStoreOptions = {}) {
     this.#params = resolveLiveParams(options.params);
@@ -963,6 +2007,7 @@ export class LiveFrameStore implements LiveFrameSource {
     this.#captureFrame = options.captureFrame;
     this.#fallbackCaptureFrame = options.fallbackCaptureFrame;
     this.#requestCompanionCapture = options.requestCompanionCapture;
+    this.#requestPreflightCapture = options.requestPreflightCapture;
     this.#captureTimeoutMs = Math.max(
       1,
       Math.round(
@@ -999,6 +2044,17 @@ export class LiveFrameStore implements LiveFrameSource {
   /** Returns the latest frame only when `secureInput` is not active (spec §8). */
   latestAttachable(): LiveFrame | undefined {
     return this.#latestFrame?.secureInput ? undefined : this.#latestFrame;
+  }
+
+  /** Returns the valid `vision_shm` descriptor associated with `frame` if un-downscaled and non-secure. */
+  getVisionShm(frame: LiveFrame | undefined): VisionShmDescriptor | undefined {
+    if (!frame || frame.secureInput === true) return undefined;
+    return this.#frameVisionShm.get(frame);
+  }
+
+  /** Returns the `vision_shm` descriptor for the latest attachable frame, if available. */
+  latestVisionShm(): VisionShmDescriptor | undefined {
+    return this.getVisionShm(this.latestAttachable());
   }
 
   /** Toggle idle mode so persistent-motion masking applies only while idle (§15). */
@@ -1109,6 +2165,53 @@ export class LiveFrameStore implements LiveFrameSource {
     return this.#latestFrame;
   }
 
+  resetPreflightProbe(): void {
+    this.#preflightDisabled = false;
+  }
+
+  async captureForPreflight(options: {
+    readonly signal: AbortSignal;
+    readonly timeoutMs?: number;
+  }): Promise<LiveFrame | undefined> {
+    if (options.signal.aborted || this.#preflightDisabled) {
+      return this.#latestFrame;
+    }
+    const requester =
+      this.#requestPreflightCapture ?? this.#requestCompanionCapture;
+    if (!requester) {
+      return this.#latestFrame;
+    }
+    const timeoutMs = Math.max(
+      1,
+      Math.min(200, Math.round(options.timeoutMs ?? 120)),
+    );
+    const { promise, cancel } = this.#waitNextArrival(timeoutMs);
+    let resolveAbort!: (res: LiveFreshFrameResult) => void;
+    const abortPromise = new Promise<LiveFreshFrameResult>((resolve) => {
+      resolveAbort = resolve;
+    });
+    const onAbort = (): void => {
+      cancel();
+      resolveAbort({ frame: this.#latestFrame, fresh: false });
+    };
+    options.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const requested = await requester();
+      if (requested === false || options.signal.aborted) {
+        cancel();
+        return this.#latestFrame;
+      }
+      const result = await Promise.race([promise, abortPromise]);
+      if (!result.fresh && !options.signal.aborted) {
+        this.#preflightDisabled = true;
+      }
+      return result.frame ?? this.#latestFrame;
+    } finally {
+      cancel();
+      options.signal.removeEventListener("abort", onAbort);
+    }
+  }
+
   #waitNextArrival(timeoutMs: number): {
     readonly promise: Promise<LiveFreshFrameResult>;
     readonly cancel: () => void;
@@ -1169,6 +2272,18 @@ export class LiveFrameStore implements LiveFrameSource {
         pointerMarker,
         secureInput,
       );
+      if (
+        !secureInput &&
+        byteEquals(prevFrame.jpeg, jpeg) &&
+        isValidVisionShmDescriptor(meta.vision_shm)
+      ) {
+        this.#frameVisionShm.set(refreshed, meta.vision_shm);
+      } else if (!secureInput) {
+        const prevShm = this.#frameVisionShm.get(prevFrame);
+        if (prevShm && byteEquals(prevFrame.jpeg, jpeg)) {
+          this.#frameVisionShm.set(refreshed, prevShm);
+        }
+      }
       this.#latestFrame = refreshed;
       this.#notifyFreshWaiters(refreshed);
       return {
@@ -1232,7 +2347,7 @@ export class LiveFrameStore implements LiveFrameSource {
       lumaGridCache.set(scaledJpeg, currGrid);
     }
 
-    this.#lastRawCompanionJpeg = jpeg;
+    this.#lastRawCompanionJpeg = secureInput ? undefined : jpeg;
 
     // Scaled output bytes identical to previous stored frame -> deduplicate.
     if (prevFrame && byteEquals(prevFrame.jpeg, scaledJpeg)) {
@@ -1243,6 +2358,13 @@ export class LiveFrameStore implements LiveFrameSource {
         pointerMarker,
         secureInput,
       );
+      if (
+        !secureInput &&
+        scaledJpeg === jpeg &&
+        isValidVisionShmDescriptor(meta.vision_shm)
+      ) {
+        this.#frameVisionShm.set(refreshed, meta.vision_shm);
+      }
       this.#latestFrame = refreshed;
       this.#notifyFreshWaiters(refreshed);
       return {
@@ -1321,8 +2443,8 @@ export class LiveFrameStore implements LiveFrameSource {
       height: scaledHeight,
       companionSeq: meta.seq,
       frameGen: meta.frame_gen,
-      sourceWidth: meta.width,
-      sourceHeight: meta.height,
+      sourceWidth: meta.source_width ?? meta.width,
+      sourceHeight: meta.source_height ?? meta.height,
       activeDisplayId: meta.display_id,
       activeDisplayRect: meta.active_display_rect,
       ...(meta.displays.length > 0 ? { displays: meta.displays } : {}),
@@ -1338,6 +2460,14 @@ export class LiveFrameStore implements LiveFrameSource {
         ? { frontmostApp: meta.frontmost_app }
         : {}),
     };
+
+    if (
+      !secureInput &&
+      scaledJpeg === jpeg &&
+      isValidVisionShmDescriptor(meta.vision_shm)
+    ) {
+      this.#frameVisionShm.set(frame, meta.vision_shm);
+    }
 
     this.#latestFrame = frame;
     this.#metrics?.increment("framesIngested");
@@ -1385,8 +2515,20 @@ export class LiveFrameStore implements LiveFrameSource {
     fallbackFrame?: LiveFrame,
   ): CroppedJpegRegionResult | undefined {
     const refFrame = fallbackFrame ?? this.#latestFrame;
-    if (refFrame?.secureInput === true) return undefined;
-    const sourceJpeg = this.#lastRawCompanionJpeg ?? refFrame?.jpeg;
+    if (
+      refFrame?.secureInput === true ||
+      this.#latestFrame?.secureInput === true
+    ) {
+      return undefined;
+    }
+    const rawMatchesRef =
+      this.#lastRawCompanionJpeg !== undefined &&
+      (!fallbackFrame ||
+        this.#latestFrame === undefined ||
+        fallbackFrame.seq === this.#latestFrame.seq);
+    const sourceJpeg = rawMatchesRef
+      ? this.#lastRawCompanionJpeg
+      : refFrame?.jpeg;
     if (!sourceJpeg) return undefined;
     return cropJpegRegion(sourceJpeg, rect, space, {
       quality: 90,
@@ -1446,6 +2588,148 @@ export class LiveFrameStore implements LiveFrameSource {
     return result;
   }
 
+  /**
+   * Async motion sampler that offloads uncached luma-grid extraction and
+   * intermediate Lanczos-3 JPEG downscaling to the pooled `worker_threads`
+   * worker (`frames-worker.ts`), keeping Node's event loop unblocked for 50 Hz
+   * audio/SSE while falling back synchronously for tiny/synthetic fixtures.
+   */
+  async sampleMotionAsync(
+    frames: readonly LiveFrame[],
+    maxFrames: number = this.#params.motionSampleMaxFrames,
+  ): Promise<LiveFrame[]> {
+    const attachable = frames.filter((f) => !f.secureInput);
+    if (attachable.length === 0) return [];
+    if (attachable.length === 1) return [...attachable];
+
+    // Pre-populate missing luma grids via worker thread for candidate JPEGs so
+    // `selectSettledMotionKeyframes` runs purely from cached 64x36 grids.
+    const uncachedIndices: number[] = [];
+    const uncachedJpegs: Uint8Array[] = [];
+    for (let i = 0; i < attachable.length; i += 1) {
+      const frame = attachable[i]!;
+      if (!lumaGridCache.has(frame.jpeg) && isWorkerCandidateJpeg(frame.jpeg)) {
+        const copy = new Uint8Array(frame.jpeg.byteLength);
+        copy.set(frame.jpeg);
+        uncachedIndices.push(i);
+        uncachedJpegs.push(copy);
+      }
+    }
+    if (uncachedJpegs.length > 0) {
+      const gridRes = await runFramesWorkerOp((id) => ({
+        id,
+        op: "lumaGridBatch",
+        items: uncachedJpegs,
+      }));
+      if (gridRes && "op" in gridRes && gridRes.op === "lumaGridBatch") {
+        for (let j = 0; j < uncachedIndices.length; j += 1) {
+          const grid = gridRes.results[j];
+          const frame = attachable[uncachedIndices[j]!]!;
+          if (grid) {
+            lumaGridCache.set(frame.jpeg, grid);
+          }
+        }
+      }
+    }
+
+    const cap = Math.min(
+      HARD_CAP_SETTLED_MOTION_KEYFRAMES,
+      Math.max(1, Math.floor(maxFrames)),
+    );
+    const picked = selectSettledMotionKeyframes(
+      attachable,
+      (prev, curr) =>
+        computeVisualDiffRatio(prev.jpeg, curr.jpeg, {
+          nativeSelfExcluded: this.#nativeSelfExcluded,
+        }),
+      { maxFrames: cap },
+    );
+
+    if (picked.length <= 1) {
+      return [...picked];
+    }
+
+    const intermediatesCount = picked.length - 1;
+    const result: LiveFrame[] = new Array<LiveFrame>(picked.length);
+    result[intermediatesCount] = picked[intermediatesCount]!;
+
+    const workerIndices: number[] = [];
+    const workerItems: DownscaleWorkerItem[] = [];
+
+    for (let i = 0; i < intermediatesCount; i += 1) {
+      const frame = picked[i]!;
+      if (isWorkerCandidateJpeg(frame.jpeg)) {
+        const copy = new Uint8Array(frame.jpeg.byteLength);
+        copy.set(frame.jpeg);
+        workerIndices.push(i);
+        workerItems.push({
+          jpeg: copy,
+          maxEdge: this.#params.motionFrameMaxEdge,
+          quality: this.#params.motionFrameJpegQuality,
+          width: frame.width,
+          height: frame.height,
+        });
+      } else {
+        syncFallbackJobsCount += 1;
+        const scaled = downscaleJpegWithDimensions(
+          frame.jpeg,
+          this.#params.motionFrameMaxEdge,
+          this.#params.motionFrameJpegQuality,
+          { width: frame.width, height: frame.height },
+        );
+        result[i] = {
+          ...frame,
+          jpeg: scaled.jpeg,
+          width: scaled.width,
+          height: scaled.height,
+        };
+      }
+    }
+
+    if (workerItems.length > 0) {
+      const workerRes = await runFramesWorkerOp((id) => ({
+        id,
+        op: "downscaleBatch",
+        items: workerItems,
+      }));
+      for (let j = 0; j < workerIndices.length; j += 1) {
+        const idx = workerIndices[j]!;
+        const frame = picked[idx]!;
+        const scaled: DownscaleWorkerResult | undefined =
+          workerRes && "op" in workerRes && workerRes.op === "downscaleBatch"
+            ? workerRes.results[j]
+            : undefined;
+        if (scaled) {
+          result[idx] = {
+            ...frame,
+            jpeg: scaled.jpeg,
+            width: scaled.width,
+            height: scaled.height,
+          };
+        } else {
+          syncFallbackJobsCount += 1;
+          const fallback = downscaleJpegWithDimensions(
+            frame.jpeg,
+            this.#params.motionFrameMaxEdge,
+            this.#params.motionFrameJpegQuality,
+            { width: frame.width, height: frame.height },
+          );
+          result[idx] = {
+            ...frame,
+            jpeg: fallback.jpeg,
+            width: fallback.width,
+            height: fallback.height,
+          };
+        }
+      }
+    }
+
+    if (result.length >= 2) {
+      this.#metrics?.increment("motionSamplesRecorded", result.length);
+    }
+    return result;
+  }
+
   #refreshDeduplicatedFrame(
     prevFrame: LiveFrame,
     meta: MediaFrameMetaData,
@@ -1475,8 +2759,8 @@ export class LiveFrameStore implements LiveFrameSource {
       ts,
       companionSeq: meta.seq,
       frameGen: meta.frame_gen,
-      sourceWidth: meta.width,
-      sourceHeight: meta.height,
+      sourceWidth: meta.source_width ?? meta.width,
+      sourceHeight: meta.source_height ?? meta.height,
       activeDisplayId: meta.display_id,
       activeDisplayRect: meta.active_display_rect,
       displays: meta.displays.length > 0 ? meta.displays : undefined,
@@ -1562,4 +2846,148 @@ export class LiveFrameStore implements LiveFrameSource {
       }
     }
   }
+}
+
+// Match textured blocks inside the receiving viewport. A positive wheel delta
+// moves content in the negative direction. Count separated agreeing blocks,
+// not just changed pixels (a blinking caret or a moving HUD is insufficient).
+export function scrollProbe(
+  before: LiveFrame,
+  pane: readonly [number, number, number, number],
+  horizontal: boolean,
+  delta: number,
+): ((after: LiveFrame) => boolean) | undefined {
+  const rect = before.activeDisplayRect;
+  const a = lumaGridCache.get(before.jpeg);
+  if (!rect || !a) return;
+  const [x, y, w, h] = pane,
+    [ox, oy, dw, dh] = rect;
+  const left = Math.ceil(((x - ox) * DIFF_GRID_COLS) / dw);
+  const right = Math.floor(((x + w - ox) * DIFF_GRID_COLS) / dw);
+  const top = Math.max(1, Math.ceil(((y - oy) * DIFF_GRID_ROWS) / dh));
+  const bottom = Math.floor(((y + h - oy) * DIFF_GRID_ROWS) / dh);
+  const range = Math.ceil((horizontal ? right - left : bottom - top) / 2);
+  if (right - left < 12 || bottom - top < 10) return;
+  return (after) => {
+    if (
+      before.width !== after.width ||
+      before.height !== after.height ||
+      before.frameGen !== after.frameGen ||
+      before.activeDisplayId !== after.activeDisplayId ||
+      before.companionSeq >= after.companionSeq ||
+      !after.activeDisplayRect ||
+      rect.some((v, i) => v !== after.activeDisplayRect![i])
+    )
+      return false;
+    const b = lumaGridCache.get(after.jpeg);
+    if (!b) return false;
+    const votes = new Map<number, number>();
+    for (let row = top; row + 5 <= bottom; row += 5) {
+      for (let col = left; col + 6 <= right; col += 6) {
+        let still = 0,
+          negative = Infinity,
+          positive = Infinity,
+          shift = 0;
+        for (let d = -range; d <= range; d++) {
+          const dx = horizontal ? d : 0,
+            dy = horizontal ? 0 : d;
+          if (
+            col + dx < left ||
+            col + dx + 6 > right ||
+            row + dy < top ||
+            row + dy + 5 > bottom
+          )
+            continue;
+          let error = 0;
+          for (let i = row; i < row + 5; i++)
+            for (let j = col; j < col + 6; j++) {
+              error += Math.min(
+                55,
+                Math.abs(
+                  a[i * DIFF_GRID_COLS + j]! -
+                    b[(i + dy) * DIFF_GRID_COLS + j + dx]!,
+                ),
+              );
+            }
+          if (!d) still = error;
+          else {
+            if (error < Math.min(negative, positive)) shift = d;
+            if (d < 0) negative = Math.min(negative, error);
+            else positive = Math.min(positive, error);
+          }
+        }
+        const best = Math.min(negative, positive);
+        const other = Math.max(negative, positive);
+        if (still > 150 && best < still * 0.65 && best < other * 0.85) {
+          votes.set(shift, (votes.get(shift) ?? 0) + 1);
+        }
+      }
+    }
+    // Repeated rows can match at several offsets in both directions.
+    // Compare the strongest signed clusters, allowing sub-cell rounding.
+    const cells =
+      delta * (horizontal ? DIFF_GRID_COLS / dw : DIFF_GRID_ROWS / dh);
+    let expected = 0,
+      reverse = 0;
+    for (const [shift, n] of votes) {
+      const support =
+        n + (votes.get(shift - 1) ?? 0) + (votes.get(shift + 1) ?? 0);
+      if (Math.abs(shift + cells) <= 1) expected = Math.max(expected, support);
+      if (shift * delta > 0) reverse = Math.max(reverse, support);
+    }
+    if (expected >= 4 && expected > reverse * 1.25) return true;
+
+    // Repeated lines can alias to one cell in the opposite direction. On an
+    // ambiguous grid only, check the actual requested translation in pixels.
+    if (!votes.size || before.width * before.height > 1920 * 1080) return false;
+    for (const frame of [before, after]) {
+      const dims = readJpegDimensions(frame.jpeg);
+      if (dims?.width !== frame.width || dims.height !== frame.height)
+        return false;
+    }
+    const first = decodeJpegSafe(before.jpeg),
+      last = decodeJpegSafe(after.jpeg);
+    if (!first || !last) return false;
+    const sx = before.width / dw,
+      sy = before.height / dh;
+    const dx = horizontal ? Math.round(delta * sx) : 0,
+      dy = horizontal ? 0 : Math.round(delta * sy);
+    const x0 = Math.ceil((x - ox) * sx) + Math.abs(dx),
+      y0 = Math.ceil((y - oy) * sy) + Math.abs(dy);
+    const x1 = Math.floor((x + w - ox) * sx) - Math.abs(dx),
+      y1 = Math.floor((y + h - oy) * sy) - Math.abs(dy);
+    let forward = 0,
+      backward = 0;
+    // Compare both directions against the same stationary reference. A
+    // single blinking caret, moving pointer or animated tile cannot win.
+    for (let row = 0; row < 4; row++)
+      for (let col = 0; col < 4; col++) {
+        let still = 0,
+          correct = 0,
+          opposite = 0,
+          samples = 0;
+        for (let j = 0; j < 24; j++)
+          for (let i = 0; i < 24; i++) {
+            const px = Math.floor(
+              x0 + ((col + (i + 0.5) / 24) * (x1 - x0)) / 4,
+            );
+            const py = Math.floor(
+              y0 + ((row + (j + 0.5) / 24) * (y1 - y0)) / 4,
+            );
+            const now = sampleBilinearLuma(last, px, py);
+            still += Math.abs(now - sampleBilinearLuma(first, px, py));
+            correct += Math.abs(
+              now - sampleBilinearLuma(first, px + dx, py + dy),
+            );
+            opposite += Math.abs(
+              now - sampleBilinearLuma(first, px - dx, py - dy),
+            );
+            samples++;
+          }
+        if (still < samples * 3) continue;
+        if (correct < Math.min(still, opposite) * 0.65) forward++;
+        if (opposite < Math.min(still, correct) * 0.65) backward++;
+      }
+    return forward >= 4 && forward > backward * 2;
+  };
 }
