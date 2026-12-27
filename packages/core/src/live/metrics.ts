@@ -47,6 +47,9 @@ export interface VoiceTriageMetricsSnapshot {
   readonly soft_steer: number;
   readonly hard_steer: number;
   readonly new_task: number;
+  readonly progress_query: number;
+  readonly queue_task: number;
+  readonly clarify: number;
   readonly holdCount: number;
   readonly holdBypassCount: number;
   readonly holdDurationP95Ms: number;
@@ -132,6 +135,9 @@ export class LiveMetrics implements LiveMetricsSink {
     soft_steer: 0,
     hard_steer: 0,
     new_task: 0,
+    progress_query: 0,
+    queue_task: 0,
+    clarify: 0,
   };
   #speechHoldCount = 0;
   #speechHoldBypassCount = 0;
@@ -232,6 +238,9 @@ export class LiveMetrics implements LiveMetricsSink {
       | "soft_steer"
       | "hard_steer"
       | "steer"
+      | "progress_query"
+      | "queue_task"
+      | "clarify"
       | "new_task",
   ): void {
     if (decision === "steer") {
@@ -330,6 +339,9 @@ export class LiveMetrics implements LiveMetricsSink {
       soft_steer: 0,
       hard_steer: 0,
       new_task: 0,
+      progress_query: 0,
+      queue_task: 0,
+      clarify: 0,
     };
     this.#speechHoldCount = 0;
     this.#speechHoldBypassCount = 0;
@@ -426,6 +438,9 @@ export class LiveMetrics implements LiveMetricsSink {
         soft_steer: this.#voiceTriageCounts.soft_steer,
         hard_steer: this.#voiceTriageCounts.hard_steer,
         new_task: this.#voiceTriageCounts.new_task,
+        progress_query: this.#voiceTriageCounts.progress_query,
+        queue_task: this.#voiceTriageCounts.queue_task,
+        clarify: this.#voiceTriageCounts.clarify,
         holdCount: this.#speechHoldCount,
         holdBypassCount: this.#speechHoldBypassCount,
         holdDurationP95Ms: this.#computeSpeechHoldP95Ms(),

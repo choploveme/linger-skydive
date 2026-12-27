@@ -27,3 +27,4 @@ export {
 export * from "./onset-frame-anchor.js";
 export * from "./gemini-live-provider.js";
 export * from "./utterance-triage.js";
+export * from "./jev-intent.js";

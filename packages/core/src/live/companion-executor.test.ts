@@ -235,6 +235,86 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
     executor.dispose();
   });
 
+  it.each([true, false])(
+    "settles unknown input only with a confirmed native cleanup after takeover (confirmed=%s)",
+    async (allowCleanup) => {
+      const sent: ComputerCommandsData[] = [];
+      const executor = new CompanionExecutor({
+        transport: {
+          isClientConnected: true,
+          sendJson(type, data) {
+            if (type !== "computer.commands") return true;
+            const packet = data as ComputerCommandsData;
+            sent.push(packet);
+            // macOS ComputerCommandsPayload.isHeldInputCleanup forbids
+            // capture provenance on the standalone release packet.
+            const release = packet.cmds[0]?.verb === "release";
+            const clean =
+              release &&
+              packet.cmds.length === 1 &&
+              packet.input_capture_monotonic_ms === undefined &&
+              packet.input_capture_ntp_ms === undefined &&
+              packet.input_capture_pid === undefined &&
+              packet.check_id === undefined &&
+              !packet.stream_updates?.length;
+            const ok = release ? clean && allowCleanup : sent.length > 1;
+            queueMicrotask(() =>
+              executor.onCommandResult({
+                cmd_id: packet.cmd_id,
+                ok,
+                status: ok ? "succeeded" : "error",
+                code: ok
+                  ? "ok"
+                  : release
+                    ? "stale_lease_epoch"
+                    : "effect_unknown",
+              }),
+            );
+            return true;
+          },
+        },
+        getMode: () => "drive",
+        getSessionId: () => "test-takeover",
+        getCoordinateSpace: () => "norm1000",
+      });
+      try {
+        const now = Date.now();
+        executor.onFrameMeta({ ...makeFrameMeta(1, now), capture_ntp_ms: now });
+        const execute = (raw: string) =>
+          executor.execute(
+            parseLiveCommand(raw)!,
+            makeFrame(1, now),
+            new AbortController().signal,
+          );
+        executor.beginTask();
+        expect(await execute('type "draft"')).toMatchObject({
+          ok: false,
+          error: "effect_unknown",
+        });
+        expect(executor.hasUnsettledInput()).toBe(true);
+        executor.onInputNack({
+          reason: "user_takeover",
+          scope: "pointer",
+          held_released: [],
+        });
+        await executor.endTask();
+        expect(executor.hasUnsettledInput()).toBe(!allowCleanup);
+        executor.beginTask();
+        const next = await execute("scroll 500 500 0 -5");
+        expect(next.ok).toBe(allowCleanup);
+        if (!allowCleanup) expect(next.error).toBe("lease_preempted");
+        expect(sent.map((p) => p.cmds[0]?.verb)).toEqual(
+          allowCleanup ? ["type", "release", "scroll"] : ["type", "release"],
+        );
+        expect(sent[0]?.input_capture_monotonic_ms).toBe(now);
+        expect(sent[1]?.input_capture_monotonic_ms).toBeUndefined();
+        expect(sent[1]?.input_capture_ntp_ms).toBeUndefined();
+        await executor.endTask();
+      } finally {
+        executor.dispose();
+      }
+    },
+  );
   it("auto-heartbeats across a multi-step task running past leaseTtlMs without lease_preempted", async () => {
     vi.useFakeTimers();
     try {

@@ -375,6 +375,12 @@ export interface CompanionExecutorTransport {
 }
 
 export interface CompanionExecutorOptions {
+  /** Ephemeral evidence for progress replies. Never added to the action ledger. */
+  readonly onVoiceReceipt?: (
+    command: LiveCommand,
+    outcome: "ok" | "failed" | "unknown",
+    button?: string,
+  ) => void;
   readonly transport: SkydiveCompanionTransport | CompanionExecutorTransport;
   readonly targetOs?: "macos" | "windows";
   readonly getMode?: () => SkydiveMode;
@@ -500,6 +506,7 @@ interface ProjectedPoint {
 }
 
 interface BuiltGuiCommands {
+  readonly observedButton?: string;
   readonly cmds: readonly ComputerCommandItem[];
   readonly landing?: [number, number];
   readonly holdsInput: boolean;
@@ -1001,6 +1008,7 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #onBeforeDispatch:
     | ((cmdId: string, summary: string) => void)
     | undefined;
+  readonly #onVoiceReceipt: CompanionExecutorOptions["onVoiceReceipt"];
   readonly #onAbortDispatch: ((cmdId: string) => void) | undefined;
   readonly #onSay: ((text: string) => void | Promise<void>) | undefined;
   readonly #onCaption: ((text: string, ttlMs?: number) => void) | undefined;
@@ -1056,6 +1064,7 @@ export class CompanionExecutor implements LiveExecutor {
 
   constructor(options: CompanionExecutorOptions) {
     this.#transport = options.transport;
+    this.#onVoiceReceipt = options.onVoiceReceipt;
     this.#targetOs =
       options.targetOs ??
       (process.platform === "win32" ? "windows" : "macos");
@@ -2231,8 +2240,13 @@ export class CompanionExecutor implements LiveExecutor {
       this.#cancelReceiptWaiter(cmdId);
       return;
     }
-    const { receipt } = await receiptPromise;
-    if (receipt.ok) {
+    const { receipt, settledByCompanion } = await receiptPromise;
+    if (
+      settledByCompanion &&
+      receipt.ok &&
+      receipt.status !== "skipped" &&
+      receipt.status !== "error"
+    ) {
       this.createInputRecoveryConfirm(sessionId)?.();
     }
   }
@@ -3057,6 +3071,23 @@ export class CompanionExecutor implements LiveExecutor {
         }
       }
 
+      if (
+        this.#onVoiceReceipt &&
+        !signal.aborted &&
+        !this.#isSecureInputActive()
+      ) {
+        const applied =
+          receipt.ok &&
+          receipt.status !== "skipped" &&
+          receipt.status !== "error";
+        this.#onVoiceReceipt(
+          cmd,
+          !settledByCompanion ? "unknown" : applied ? "ok" : "failed",
+          settledByCompanion && !approvedGrant
+            ? built.observedButton
+            : undefined,
+        );
+      }
       const errorText = receipt.ok
         ? undefined
         : (receipt.error ?? receipt.code ?? "execution_failed");
@@ -4000,6 +4031,12 @@ export class CompanionExecutor implements LiveExecutor {
                 click_count: isDouble ? 2 : 1,
               },
             ],
+            observedButton:
+              this.#onVoiceReceipt &&
+              axMatch.element.role === "AXButton" &&
+              axMatch.element.enabled !== false
+                ? axMatch.element.name?.trim().slice(0, 48)
+                : undefined,
             landing: snappedLanding,
             holdsInput: false,
             releasesMouse: false,

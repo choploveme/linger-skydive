@@ -36,6 +36,7 @@ import type {
   SttAdapter,
   TtsAdapter,
   VoiceRouterModel,
+  VoiceIntentClassifier,
   XaiLiveEndpointConfig,
 } from "../../voice/index.js";
 import type { LiveMetricsTargetOs } from "../metrics.js";
@@ -279,6 +280,8 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
   readonly targetOs?: LiveMetricsTargetOs;
   readonly episodicVaultPath?: string;
   readonly episodicVaultKey?: Uint8Array;
+  /** Auto-detect on the active model by default. False disables discovery. */
+  readonly voiceIntent?: VoiceIntentClassifier | false;
   readonly speechHoldTimeoutMs?: number;
   readonly turnTimeoutMs?: number;
   readonly nowMs?: LiveClock;

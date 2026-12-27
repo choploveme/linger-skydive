@@ -138,6 +138,7 @@ export interface SlowGearReflectInput {
   readonly postFrameVisionShm?: VisionShmDescriptor;
   readonly attachPostFrame?: boolean;
   readonly warnings: readonly string[];
+  readonly beforeCommit?: () => Promise<void>;
   readonly signal: AbortSignal;
 }
 
@@ -815,10 +816,7 @@ export class SlowGear {
       tag: "arbiter_verdict",
     });
 
-    let decision = await this.#completeAndCommitDecision(
-      input.step,
-      input.signal,
-    );
+    let decision = await this.#completeAndCommitDecision(input);
     let toolRounds = 0;
     let usedRoiZoom = false;
     const recalledSnippets: string[] = [];
@@ -840,10 +838,7 @@ export class SlowGear {
           maxRounds,
           input.signal,
         );
-        decision = await this.#completeAndCommitDecision(
-          input.step,
-          input.signal,
-        );
+        decision = await this.#completeAndCommitDecision(input);
         continue;
       }
 
@@ -857,10 +852,7 @@ export class SlowGear {
           maxRounds,
         );
         recalledSnippets.push(recalled);
-        decision = await this.#completeAndCommitDecision(
-          input.step,
-          input.signal,
-        );
+        decision = await this.#completeAndCommitDecision(input);
         continue;
       }
 
@@ -875,10 +867,7 @@ export class SlowGear {
           maxRounds,
           input.signal,
         );
-        decision = await this.#completeAndCommitDecision(
-          input.step,
-          input.signal,
-        );
+        decision = await this.#completeAndCommitDecision(input);
         continue;
       }
 
@@ -893,10 +882,7 @@ export class SlowGear {
           maxRounds,
           input.signal,
         );
-        decision = await this.#completeAndCommitDecision(
-          input.step,
-          input.signal,
-        );
+        decision = await this.#completeAndCommitDecision(input);
         continue;
       }
 
@@ -1047,11 +1033,17 @@ export class SlowGear {
     return completion;
   }
 
-  async #completeAndCommitDecision(
-    step: number,
-    signal: AbortSignal,
-  ): Promise<LiveSlowDecision> {
+  async #completeAndCommitDecision({
+    step,
+    signal,
+    beforeCommit,
+  }: SlowGearReflectInput): Promise<LiveSlowDecision> {
+    signal.throwIfAborted();
     const completion = await this.#callSlowModel(signal);
+    await beforeCommit?.();
+    // A backend may finish after the user superseded this request. Keep its
+    // accounting, but don't commit its reply, launch tools, or run JSON rescue.
+    signal.throwIfAborted();
     let decision =
       parseSlowDecisionJson(completion.content) ??
       parseSlowDecisionJson(completion.reasoning);
@@ -1086,6 +1078,8 @@ export class SlowGear {
       tag: "slow_json_rescue",
     });
     const rescue = await this.#callSlowModel(signal);
+    await beforeCommit?.();
+    signal.throwIfAborted();
     decision = parseSlowDecisionJson(rescue.content) ??
       parseSlowDecisionJson(rescue.reasoning) ?? {
         taskCompleted: false,

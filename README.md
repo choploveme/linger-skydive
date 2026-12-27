@@ -137,6 +137,8 @@ pnpm linger-skydive serve `
 
 You can also use `pnpm standalone --configure` / `pnpm standalone` on macOS or Windows to auto-reuse local models/BYOK or set up standalone SenseVoice + Silero VAD voice.
 
+Skydive automatically checks for calibrated PolyStrata JEV support on the selected local, private-network or supported PolyStrata model endpoint. When available, a single request sends the final transcript and brief task context to classify voice follow-ups. Otherwise the original local rules stay active. Set `SKYDIVE_JEV_ROUTING=off` to opt out. See [voice intent routing](benchmarks/voice-intent/README.md) for details.
+
 See the [macOS acceptance guide](docs/macos-acceptance.md) for permissions, shortcuts, local history and the isolated desktop profile.
 See [the Codex adapter guide](docs/codex-adapter.md) for streaming and recovery details.
 

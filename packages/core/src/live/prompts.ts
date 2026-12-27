@@ -351,6 +351,7 @@ function withMsSinceLastAction(
 }
 
 export function firstTaskTurn(input: {
+  readonly notes?: readonly string[];
   readonly ts: number;
   readonly request: string;
   readonly source: string;
@@ -376,6 +377,7 @@ export function firstTaskTurn(input: {
     resolutionNote(effectiveFrame, input.coordinateSpace),
     ...(msLine ? [msLine] : []),
     stepLine(input.step, input.maxSteps),
+    ...(input.notes ?? []),
     REFLEX_OUTPUT_CONTRACT,
   ].join("\n");
 }

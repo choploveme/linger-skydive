@@ -234,6 +234,11 @@ interface ActiveRunHandle {
   readonly taskId: string;
   readonly kind: LiveTaskKind;
   readonly abortController: AbortController;
+  // One per Slow request, scoped to the speech it has already seen.
+  reflection?: AbortController;
+  pendingIntent?: Promise<void>;
+  // Only retained during this run. An unknown effect is not a failed write.
+  uncertainText?: Set<string>;
   interruptStatus?: "cancelled" | "superseded";
   interruptReason?: string;
   donePromise: Promise<LiveTaskCompletedEvent>;
@@ -301,6 +306,16 @@ function classifyFatalPermissionError(
   const trimmed = error.trim();
   if (!trimmed) return undefined;
   return FATAL_PERMISSION_ERROR_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function isUncertainTyping(result: LiveActionResult): boolean {
+  return (
+    result.command.verb === "type" &&
+    !result.ok &&
+    (result.error === "effect_unknown" ||
+      result.error === "receipt_timeout" ||
+      result.error === "command_result_timeout")
+  );
 }
 
 function isStaleContextError(error: string | undefined): boolean {
@@ -975,6 +990,28 @@ export class LiveLoop {
     }
   }
 
+  /** A final already arrived. Only delay committing a Slow verdict until
+   * the bounded semantic score determines whether it supersedes that verdict.
+   * Never wait for a dependent task to run, or for a second scheduling score. */
+  holdSlowVerdict(): () => void {
+    const handle = this.#activeRun;
+    if (handle?.kind !== "task") return () => {};
+    let resolve!: () => void;
+    const pending = new Promise<void>((done) => {
+      resolve = done;
+    });
+    handle.pendingIntent = pending;
+    const release = () => {
+      handle.abortController.signal.removeEventListener("abort", release);
+      if (handle.pendingIntent === pending) handle.pendingIntent = undefined;
+      resolve();
+    };
+    handle.abortController.signal.addEventListener("abort", release, {
+      once: true,
+    });
+    return release;
+  }
+
   /** Feeds live speech transcripts or motion frames into an active task. */
   pushLive(update: LivePushUpdate): void {
     if (this.#closed) return;
@@ -991,6 +1028,9 @@ export class LiveLoop {
             );
           }
           this.#hasPendingLiveSpeech = true;
+          // An accepted update invalidates just the old verdict. Never abort
+          // the task or renew its action budget when the user steers.
+          this.#activeRun?.reflection?.abort();
           if (update.wakeWait !== false) {
             this.#hasUrgentLiveSpeech = true;
           }
@@ -1717,6 +1757,8 @@ export class LiveLoop {
     this.#liveFrames = [];
     this.#liveNotes = [];
     this.#hasPendingLiveSpeech = false;
+    this.#hasUrgentLiveSpeech = false;
+    this.#goalAmendments = [];
     this.#lastLiveFrameAt = Number.NEGATIVE_INFINITY;
 
     this.#emit({
@@ -2323,7 +2365,6 @@ export class LiveLoop {
     const abortedTargetSeqs = new Set<number>();
     const targetAbortState = { count: 0 };
     const burstExecutedAccumulator: ExecutedLineInfo[] = [];
-    this.#goalAmendments = [];
 
     const resolveEffectiveGoal = (): string =>
       this.#goalAmendments.length === 0
@@ -2341,6 +2382,28 @@ export class LiveLoop {
           reason: "budget_exceeded",
         };
       }
+      if (handle.reflection?.signal.aborted) {
+        // Keep receipts and the pending mic notes. Do not carry an obsolete
+        // plan, recall, target or completion into the next Fast request.
+        activePlan = recalledSummary = undefined;
+        justReflected = skipNext4KRoiZoom = false;
+        burst = consecutiveWaitSteps = 0;
+        cycleWindow.clear();
+        burstExecutedAccumulator.length = 0;
+        nextTurnWarnings.push(
+          "A live update superseded the previous assessment. Use the latest input and existing receipts. Do not replay earlier actions.",
+        );
+        const latest = this.#frames.latest();
+        if (
+          latest &&
+          !latest.secureInput &&
+          latest.seq > (currentFrame?.seq ?? 0)
+        ) {
+          currentFrame = latest;
+          pendingFrames = [latest];
+        }
+      }
+      handle.reflection = undefined;
       step += 1;
       burst += 1;
       const stepTs = this.#clock();
@@ -2379,6 +2442,7 @@ export class LiveLoop {
         if (this.#ledger.turns.length === 0) {
           userText = firstTaskTurn({
             ts: stepTs,
+            notes: drainedNotes,
             request: goal,
             source,
             frame: promptFrameDims,
@@ -2560,6 +2624,7 @@ export class LiveLoop {
       const guiResults = stepRes.results.filter((r) =>
         isLiveGuiCommand(r.command),
       );
+      const uncertainType = guiResults.some(isUncertainTyping);
       const succeededGuiResults = guiResults.filter((r) => r.ok);
       const hasGuiAction = guiResults.length > 0;
       const stepHadError =
@@ -2774,7 +2839,32 @@ export class LiveLoop {
           latestBeforeWait !== undefined ||
           this.#liveFrames.length > 0;
 
-        if (companionAlreadyDeliveredFreshFrame && latestBeforeWait) {
+        if (uncertainType) {
+          // Typing may be visible despite failed native readback. A staler
+          // frame cannot establish what was inserted or justify another try.
+          const fresh = await this.#frames.waitFresh(
+            freshAfterTs,
+            this.#params.postActionFreshTimeoutMs,
+          );
+          if (signal.aborted) break;
+          if (
+            !fresh.fresh ||
+            !fresh.frame ||
+            fresh.frame.secureInput ||
+            fresh.frame.seq <= preStepLatestSeq
+          ) {
+            return {
+              steps: step,
+              status: "failed",
+              reason: "type_effect_unknown",
+            };
+          }
+          postFrame = currentFrame = fresh.frame;
+          this.#history.recordFrame(postFrame, "post_action");
+          slowWarnings.push(
+            "The latest text input may already have taken effect. Do not retype it. Verify the field on the fresh screen before proceeding. If the result is unclear, pause and tell the user.",
+          );
+        } else if (companionAlreadyDeliveredFreshFrame && latestBeforeWait) {
           // Companion ActionSettler / post-open activation already delivered a
           // settled post-action frame before `finishedAt` — reuse it immediately
           // instead of stalling for `postActionSettleMs + 400ms waitFresh`.
@@ -3021,6 +3111,7 @@ export class LiveLoop {
       const burstCapReached = burst >= maxBurst;
       const maxStepsReached = step >= maxSteps;
       const stopFast =
+        uncertainType ||
         noCommands ||
         stepRes.sawDone ||
         stepRes.sawEscalate ||
@@ -3194,6 +3285,14 @@ export class LiveLoop {
         }
       })();
 
+      const reflection = new AbortController();
+      handle.reflection = reflection;
+      const reflectSignal = AbortSignal.any([signal, reflection.signal]);
+      const waitForIntent = async () => {
+        // A newer final can replace the pending one while we are waiting.
+        while (handle.pendingIntent && !reflectSignal.aborted)
+          await handle.pendingIntent;
+      };
       let slowRes;
       try {
         const slowPostVisionShm =
@@ -3211,7 +3310,8 @@ export class LiveLoop {
             : {}),
           attachPostFrame: attachPostToSlow,
           warnings: slowWarnings,
-          signal,
+          signal: reflectSignal,
+          beforeCommit: waitForIntent,
         });
       } catch (err) {
         if (signal.aborted || handle.interruptStatus) {
@@ -3236,12 +3336,14 @@ export class LiveLoop {
             reason: "budget_exceeded",
           };
         }
-        throw err;
+        if (!reflection.signal.aborted) throw err;
       } finally {
         thinkAbort.abort();
         signal.removeEventListener("abort", onParentAbort);
         await thinkRecorderPromise;
       }
+      // A new final may also arrive while draining the recorder.
+      if (handle.pendingIntent) await waitForIntent();
 
       if (attachPostToSlow && slowPostFrame) {
         this.#lastCommittedFrame = slowPostFrame;
@@ -3260,6 +3362,17 @@ export class LiveLoop {
             ? { reason: handle.interruptReason }
             : {}),
         };
+      }
+
+      if (!slowRes || reflection.signal.aborted) {
+        this.#logger?.info("skydive.live.slow_superseded", {
+          taskId: handle.taskId,
+          step,
+        });
+        const newest = thinkFrames.at(-1);
+        pendingFrames = newest && !newest.secureInput ? [newest] : [];
+        if (newest) currentFrame = newest;
+        continue;
       }
 
       this.#emit({
@@ -3290,6 +3403,7 @@ export class LiveLoop {
         return parseLiveCommand(`say "${escaped}"`) ?? undefined;
       };
 
+      if (reflectSignal.aborted) continue;
       if (slowRes.decision.taskCompleted || !slowRes.decision.shouldContinue) {
         if (
           !quadrantRescueAttempted &&
@@ -3313,7 +3427,7 @@ export class LiveLoop {
             currentFrame,
             resolveEffectiveGoal(),
             this.#getCoordinateSpace(),
-            signal,
+            reflectSignal,
           );
           if (rescued.budgetExceeded) {
             return {
@@ -3325,6 +3439,8 @@ export class LiveLoop {
               reason: "budget_exceeded",
             };
           }
+          if (handle.pendingIntent) await waitForIntent();
+          if (reflectSignal.aborted) continue;
           if (rescued.point && !signal.aborted) {
             // Route the rescued coordinate back through Fast gear so it obeys
             // mode, soft-pause, NOCA preflight, post-action settle, and waitFresh
@@ -3349,9 +3465,7 @@ export class LiveLoop {
             continue;
           }
         }
-      }
 
-      if (slowRes.decision.taskCompleted) {
         const leadingSay =
           extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
           buildReplyCommand(slowRes.decision.userReply);
@@ -3363,6 +3477,7 @@ export class LiveLoop {
             command: leadingSay,
             step,
           });
+          if (reflectSignal.aborted) continue;
           const sayRes = await this.#executor.execute(
             leadingSay,
             currentFrame,
@@ -3378,44 +3493,12 @@ export class LiveLoop {
             result: sayRes,
           });
         }
+        if (handle.pendingIntent) await waitForIntent();
+        if (reflectSignal.aborted) continue;
         return {
           steps: step,
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
-          status: "completed",
-        };
-      }
-
-      if (!slowRes.decision.shouldContinue) {
-        const leadingSay =
-          extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
-          buildReplyCommand(slowRes.decision.userReply);
-        if (leadingSay && !signal.aborted) {
-          onFirstAction(this.#clock());
-          this.#emit({
-            type: "command.dispatched",
-            taskId: handle.taskId,
-            command: leadingSay,
-            step,
-          });
-          const sayRes = await this.#executor.execute(
-            leadingSay,
-            currentFrame,
-            signal,
-          );
-          if (!sayRes.preempted) {
-            this.#recordActionFinished(sayRes.finishedAt);
-          }
-          this.#history.recordActionResult(step, sayRes);
-          this.#emit({
-            type: "command.result",
-            taskId: handle.taskId,
-            result: sayRes,
-          });
-        }
-        return {
-          steps: step,
-          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
-          status: "paused",
+          status: slowRes.decision.taskCompleted ? "completed" : "paused",
         };
       }
 
@@ -3825,6 +3908,16 @@ export class LiveLoop {
           continue;
         }
 
+        if (
+          cmd.verb === "type" &&
+          typeof cmd.args.text === "string" &&
+          handle.uncertainText?.has(cmd.args.text)
+        ) {
+          fatalErrorReason = "type_effect_unknown";
+          stopStepCommands = true;
+          scheduleTerminalStreamAbort?.();
+          break;
+        }
         let effectiveCmd = cmd;
         const executorHasHeldInput =
           (this.#executor as { hasHeldInput?: boolean }).hasHeldInput === true;
@@ -4038,10 +4131,25 @@ export class LiveLoop {
         });
 
         if (!res.ok) {
-          const fatalPerm = classifyFatalPermissionError(res.error);
-          if (fatalPerm !== undefined) {
-            fatalErrorReason = fatalPerm;
+          // The executor has exhausted any safe, bounded epoch retry.
+          // Replanning cannot acquire ownership. Drop the rest of this batch.
+          const fatal =
+            !input.localCommand &&
+            (res.error === "lease_preempted" ||
+              res.error === "stale_lease_epoch")
+              ? res.error
+              : classifyFatalPermissionError(res.error);
+          if (isUncertainTyping(res)) {
+            if (typeof effectiveCmd.args.text === "string") {
+              (handle.uncertainText ??= new Set()).add(effectiveCmd.args.text);
+            }
+            // Do not drain queued commands such as Enter on an unverified field.
             stopStepCommands = true;
+            scheduleTerminalStreamAbort?.();
+          } else if (fatal !== undefined) {
+            fatalErrorReason = fatal;
+            stopStepCommands = true;
+            scheduleTerminalStreamAbort?.();
           } else if (
             isStaleContextError(res.error) &&
             input.executionFrame === undefined &&
