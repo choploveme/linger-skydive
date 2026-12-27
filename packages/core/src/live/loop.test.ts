@@ -468,13 +468,126 @@ describe("LiveLoop & SlowGear", () => {
     await loop.close();
   });
 
+  it("keeps only the system prompt pinned and prunes the first screenshot at idle", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const loop = new LiveLoop({
+      model,
+      executor: new FakeExecutor(clock),
+      frames: new FakeFrameSource(clock),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    const system = loop.ledger.messages()[0];
+    try {
+      for (let i = 1; i <= 9; i += 1) {
+        model.enqueueFast(['done "ok"\n']);
+        const result = await loop.submitTask(`Inspect screen ${String(i)}`);
+        expect(result.status).toBe("completed");
+      }
+
+      // All nine images reach the last Fast call before idle pruning.
+      const request = model.fastRequests.at(-1)!;
+      expect(request.filter((m) => countMessageImages(m) > 0)).toHaveLength(9);
+      expect(
+        loop.ledger.turns.flatMap((t) => t.images.map((img) => img.seq)),
+      ).toEqual([6, 7, 8, 9]);
+      expect(loop.ledger.turns.every((t) => !t.pinned)).toBe(true);
+      expect(loop.ledger.turns[0]?.text).toContain("Inspect screen 1");
+      expect(loop.ledger.messages()[0]).toBe(system);
+      expect(model.prefillCalls).toBe(1);
+      expect(model.allRequests.at(-1)).toEqual({
+        gear: "prefill",
+        messages: loop.ledger.messages(),
+      });
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("schedules one prefill per pruned prefix even when the next task cancels it", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const metrics = new FakeMetrics();
+    const loop = new LiveLoop({
+      model,
+      metrics,
+      executor: new FakeExecutor(clock),
+      frames: new FakeFrameSource(clock),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    const attempts: number[] = [];
+    const signals: AbortSignal[] = [];
+    model.onPrefill = async (_, signal) => {
+      attempts.push(loop.ledger.prefixEpoch);
+      signals.push(signal);
+      if (attempts.length === 1) {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }
+    };
+    try {
+      for (let i = 1; i <= 15; i += 1) {
+        model.enqueueFast(['say "OK"\ndone "answered"\n']);
+        const result = await loop.submitTask(`Inspect screen ${String(i)}`);
+        expect(result.status).toBe("completed");
+        if (i === 9) expect(signals[0]?.aborted).toBe(false);
+        if (i === 13) {
+          expect(signals[0]?.aborted).toBe(true);
+          expect(metrics.counters.prefills).toBe(0);
+          expect(attempts).toEqual([1]);
+        }
+      }
+      expect(attempts).toEqual([1, 2]);
+      expect(metrics.counters.prefills).toBe(1);
+      expect(loop.ledger.needsPrefill).toBe(false);
+      expect(
+        loop.ledger.turns.flatMap((t) => t.images.map((img) => img.seq)),
+      ).toEqual([11, 12, 13, 14, 15]);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("does not retry failed background work until a new prefix requests it", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const metrics = new FakeMetrics();
+    const loop = new LiveLoop({
+      model,
+      metrics,
+      executor: new FakeExecutor(clock),
+      frames: new FakeFrameSource(clock),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    model.onPrefill = () => Promise.reject(new Error("prefill failed"));
+    try {
+      for (let i = 1; i <= 11; i += 1) {
+        model.enqueueFast(['say "OK"\ndone "answered"\n']);
+        await loop.submitTask(`Inspect screen ${String(i)}`);
+      }
+      expect(model.prefillCalls).toBe(1);
+      expect(metrics.counters.prefills).toBe(0);
+      expect(loop.setCustomInstructions("Use concise replies")).toBe(true);
+      model.enqueueFast(['say "OK"\ndone "answered"\n']);
+      await loop.submitTask("Check again");
+      expect(model.prefillCalls).toBe(2);
+      expect(metrics.counters.prefills).toBe(0);
+    } finally {
+      await loop.close();
+    }
+  });
+
   it("leaves ledger unchanged on ephemeral watch noop, commits watch say, and cleans up resolved watches (spec §16.1 case 3)", async () => {
     const clock = new FakeClock();
     const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
     const executor = new FakeExecutor(clock);
     const model = new FakeModel();
 
-    // Seed an initial user request so session has user history and a pinned opening pair.
+    // Seed an initial user request so the session has user history.
     model.enqueueFast(['say "Watching the build"\ndone "ok"\n']);
 
     const loop = new LiveLoop({

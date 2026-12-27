@@ -1312,6 +1312,83 @@ describe("LiveTriggerRouter idle screen watch & adaptive backoff (spec §3 & §1
 // ---------------------------------------------------------------------------
 
 describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter bridge (spec §7)", () => {
+  it.each([false, true])(
+    "warms the local Fast prefix first and skips Slow on interruption (interrupt=%s)",
+    async (interrupt) => {
+      const ac = new AbortController();
+      const events: string[] = [];
+      const client = new LiveModelClient({
+        provider: "openai-compatible",
+        baseUrl: "http://127.0.0.1:8000/v1",
+        model: "qwen4-35b",
+        fetchFn: async (_url, init) => {
+          if (typeof init?.body !== "string") {
+            return new Response(null, { status: 404 });
+          }
+          const body = JSON.parse(init.body) as {
+            max_tokens: number;
+            chat_template_kwargs: { enable_thinking: boolean };
+          };
+          expect(body.max_tokens).toBe(1);
+          const slow = body.chat_template_kwargs.enable_thinking;
+          events.push(slow ? "slow" : "fast");
+          if (!slow) {
+            // Hold Fast across a turn of the event loop to detect concurrent dispatch.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            events.push("fast response");
+            if (interrupt) ac.abort();
+          }
+          return new Response("data: [DONE]\n\n", {
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        },
+      });
+      const batch = client.prefill(
+        [{ role: "system", content: "sys" }],
+        ac.signal,
+        { priority: "background" },
+      );
+      if (interrupt) {
+        await expect(batch).rejects.toMatchObject({ name: "AbortError" });
+        expect(events).toEqual(["fast", "fast response"]);
+      } else {
+        await batch;
+        expect(events).toEqual(["fast", "fast response", "slow"]);
+      }
+    },
+  );
+
+  it("does not warm the same template twice after Fast discovers a single-template endpoint", async () => {
+    const attempts: boolean[] = [];
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      model: "qwen4-35b",
+      fetchFn: async (_url, init) => {
+        if (typeof init?.body !== "string") {
+          return new Response(null, { status: 404 });
+        }
+        const body = JSON.parse(init.body) as Record<string, unknown>;
+        const hasTemplate = "chat_template_kwargs" in body;
+        attempts.push(hasTemplate);
+        if (hasTemplate) {
+          return new Response("unknown field chat_template_kwargs", {
+            status: 400,
+          });
+        }
+        return new Response("data: [DONE]\n\n", {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      },
+    });
+    await client.prefill(
+      [{ role: "system", content: "sys" }],
+      new AbortController().signal,
+      { priority: "background" },
+    );
+    expect(attempts).toEqual([true, false]);
+  });
+
   it("runs completeSlow with enable_thinking=true, rescues JSON from reasoning, and detects max_model_len", async () => {
     let modelsHits = 0;
     const bodies: Record<string, unknown>[] = [];

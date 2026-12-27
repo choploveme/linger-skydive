@@ -396,6 +396,9 @@ function toFrameDims(frame: LiveFrame | undefined): FrameDims | undefined {
     ...(frame.activeDisplayId !== undefined
       ? { activeDisplayId: frame.activeDisplayId }
       : {}),
+    ...(frame.activeDisplayRect !== undefined
+      ? { activeDisplayRect: frame.activeDisplayRect }
+      : {}),
     ...(frame.displays && frame.displays.length > 0
       ? { displays: frame.displays }
       : {}),
@@ -725,8 +728,11 @@ export class LiveLoop {
         messages: ChatMessage[],
         signal: AbortSignal,
         options?: LiveModelCallOptions,
-      ) =>
-        ext.streamFast(messages, signal, {
+      ) => {
+        if (options?.auxiliary !== true) {
+          this.#cancelPreencode();
+        }
+        return ext.streamFast(messages, signal, {
           priority: options?.priority ?? this.#priority,
           sessionId: options?.sessionId ?? this.#sessionId,
           ...(options?.maxTokens !== undefined
@@ -747,13 +753,15 @@ export class LiveLoop {
             }
             options?.onMetrics?.(metrics);
           },
-        }),
+        });
+      },
       completeSlow: (
         messages: ChatMessage[],
         signal: AbortSignal,
         options?: LiveModelCallOptions,
-      ) =>
-        ext.completeSlow(messages, signal, {
+      ) => {
+        this.#cancelPreencode();
+        return ext.completeSlow(messages, signal, {
           priority: options?.priority ?? this.#priority,
           sessionId: options?.sessionId ?? this.#sessionId,
           onContextOverflow:
@@ -775,7 +783,8 @@ export class LiveLoop {
             this.#lastCallMetrics = metrics;
             options?.onMetrics?.(metrics);
           },
-        }),
+        });
+      },
       prefill: (messages, signal) =>
         ext.prefill(messages, signal, {
           priority: "background",
@@ -1038,6 +1047,12 @@ export class LiveLoop {
           this.#lastActionFinishedAt > 0
         ) {
           void this.maybePreencodeIdleFrame(frame, { idlePostSettle: true });
+        } else if (
+          this.#waitWaker !== undefined &&
+          !this.#activeWaitHasQueuedFollowUps &&
+          this.#lastActionFinishedAt > 0
+        ) {
+          void this.maybePreencodeIdleFrame(frame, { activeSettle: true });
         }
       }
     }
@@ -1925,10 +1940,7 @@ export class LiveLoop {
         if (this.#ledger.rolloverIfIdle()) {
           this.#metrics?.increment("evictions");
         }
-        if (this.#ledger.needsPrefill && this.#params.prefillOnRollover) {
-          this.#startBackgroundPrefill();
-          startedPrefill = true;
-        }
+        startedPrefill = this.#maybeStartBackgroundPrefill();
       }
     }
 
@@ -2432,7 +2444,7 @@ export class LiveLoop {
             coordinateSpace: coordSpace,
             surfaceMode,
           });
-          appendOptions = { pinned: true, tag: "first_task", ts: stepTs };
+          appendOptions = { tag: "first_task", ts: stepTs };
         } else {
           userText = newTaskTurn({
             ts: stepTs,
@@ -4548,6 +4560,11 @@ export class LiveLoop {
     readonly rectOverride?: readonly [number, number, number, number];
     readonly maxImageEdge?: number;
     readonly systemPromptFactory?: (coordSpec: string) => string;
+    readonly precropped?: {
+      readonly jpeg: Uint8Array;
+      readonly width: number;
+      readonly height: number;
+    };
   }): Promise<{
     readonly consistency: RoiConsistencyResult;
     readonly budgetExceeded: boolean;
@@ -4609,7 +4626,11 @@ export class LiveLoop {
     let roiJpeg: Uint8Array | undefined;
     let roiW = 0;
     let roiH = 0;
-    if (this.#inspectRoi) {
+    if (input.precropped) {
+      roiJpeg = input.precropped.jpeg;
+      roiW = input.precropped.width;
+      roiH = input.precropped.height;
+    } else if (this.#inspectRoi) {
       try {
         const res = await this.#inspectRoi({
           rect: roiRect,
@@ -4936,29 +4957,111 @@ export class LiveLoop {
     const quadSystemPromptFactory = (coordSpec: string): string =>
       `You are a precise GUI grounding model. Coordinates are ${coordSpec}. Output strictly one line: \`click X Y\` if the target UI control is clearly visible in this quadrant, or \`noop\` if it is NOT visible here.`;
 
+    const preencodeFn = (
+      this.#model as LiveModel & {
+        preencodeFrame?: (
+          jpegBytes: Uint8Array,
+          opts?: {
+            readonly signal?: AbortSignal;
+            readonly sessionId?: string;
+            readonly priority?: SkydivePriority;
+          },
+        ) => Promise<unknown>;
+      }
+    ).preencodeFrame;
+    const precroppedQuads = !this.#inspectRoi
+      ? quadPixels.map(([qx, qy]) => {
+          const rect = toCoordRect(qx, qy, qw, qh);
+          const cropped = cropJpegRegion(frame.jpeg, rect, coordSpace, {
+            quality: 92,
+            maxEdge: 1024,
+            ...(frame.width > 0 && frame.height > 0
+              ? {
+                  referenceDimensions: {
+                    width: frame.width,
+                    height: frame.height,
+                  },
+                }
+              : {}),
+          });
+          return cropped
+            ? {
+                jpeg: cropped.jpeg,
+                width: cropped.width,
+                height: cropped.height,
+              }
+            : undefined;
+        })
+      : undefined;
+
     let totalBudgetExceeded = false;
     const candidates: Array<readonly [number, number]> = [];
-    for (const [qx, qy] of quadPixels) {
-      if (signal.aborted || totalBudgetExceeded) break;
-      const rect = toCoordRect(qx, qy, qw, qh);
-      const center = fromSrcPx(qx + qw / 2, qy + qh / 2);
-      const pass = await this.#runSingleRoiCropPass({
-        cmd: probeCmd,
-        frame,
-        centerX: center[0],
-        centerY: center[1],
-        cropSize: Math.max(qw, qh),
-        objective,
-        coordSpace,
-        signal,
-        rectOverride: rect,
-        maxImageEdge: 1024,
-        systemPromptFactory: quadSystemPromptFactory,
-      });
-      totalBudgetExceeded ||= pass.budgetExceeded;
-      if (pass.consistency.accepted) {
-        candidates.push(toSrcPx(pass.consistency.x, pass.consistency.y));
+    const quadPreencodeAc = new AbortController();
+    const onParentAbort = (): void => quadPreencodeAc.abort(signal.reason);
+    signal.addEventListener("abort", onParentAbort, { once: true });
+    try {
+      for (let i = 0; i < quadPixels.length; i += 1) {
+        if (signal.aborted || totalBudgetExceeded) break;
+        const [qx, qy] = quadPixels[i]!;
+        const rect = toCoordRect(qx, qy, qw, qh);
+        const center = fromSrcPx(qx + qw / 2, qy + qh / 2);
+        const precropped = precroppedQuads?.[i];
+        if (precroppedQuads && !precropped) {
+          continue;
+        }
+        const nextPre =
+          precroppedQuads &&
+          typeof preencodeFn === "function" &&
+          i + 1 < precroppedQuads.length
+            ? precroppedQuads[i + 1]
+            : undefined;
+        // Dispatch foreground Q(i) FIRST so it enters server admission / Vision.lock ahead of
+        // background preencode(Q(i+1)) (prevents lock inversion and HOL-blocking on non-concurrent hosts).
+        const passPromise = this.#runSingleRoiCropPass({
+          cmd: probeCmd,
+          frame,
+          centerX: center[0],
+          centerY: center[1],
+          cropSize: Math.max(qw, qh),
+          objective,
+          coordSpace,
+          signal,
+          rectOverride: rect,
+          maxImageEdge: 1024,
+          systemPromptFactory: quadSystemPromptFactory,
+          ...(precropped ? { precropped } : {}),
+        });
+        let preTimer: ReturnType<typeof setTimeout> | undefined;
+        if (nextPre && preencodeFn) {
+          preTimer = setTimeout(() => {
+            preTimer = undefined;
+            if (quadPreencodeAc.signal.aborted || signal.aborted) return;
+            void Promise.resolve(
+              preencodeFn.call(this.#model, nextPre.jpeg, {
+                signal: quadPreencodeAc.signal,
+                sessionId: this.#sessionId,
+                priority: "background",
+              }),
+            ).catch(() => undefined);
+          }, 5);
+          preTimer.unref?.();
+        }
+        let pass: Awaited<typeof passPromise>;
+        try {
+          pass = await passPromise;
+        } finally {
+          if (preTimer !== undefined) {
+            clearTimeout(preTimer);
+          }
+        }
+        totalBudgetExceeded ||= pass.budgetExceeded;
+        if (pass.consistency.accepted) {
+          candidates.push(toSrcPx(pass.consistency.x, pass.consistency.y));
+        }
       }
+    } finally {
+      signal.removeEventListener("abort", onParentAbort);
+      quadPreencodeAc.abort();
     }
 
     if (candidates.length === 0 || signal.aborted || totalBudgetExceeded) {
@@ -5557,11 +5660,9 @@ export class LiveLoop {
           !ac.signal.aborted &&
           !this.#closed &&
           this.#state === "idle" &&
-          this.#activeRun === undefined &&
-          this.#ledger.needsPrefill &&
-          this.#params.prefillOnRollover
+          this.#activeRun === undefined
         ) {
-          this.#startBackgroundPrefill();
+          this.#maybeStartBackgroundPrefill();
         }
       }
       return result.compactedImages > 0;
@@ -5585,6 +5686,7 @@ export class LiveLoop {
     frame: LiveFrame,
     opts: {
       readonly idlePostSettle?: boolean;
+      readonly activeSettle?: boolean;
       readonly continuousSpeechMs?: number;
       readonly diffRatio?: number;
     } = {},
@@ -5599,6 +5701,7 @@ export class LiveLoop {
           opts?: {
             readonly signal?: AbortSignal;
             readonly idlePostSettle?: boolean;
+            readonly activeSettle?: boolean;
             readonly continuousSpeechMs?: number;
             readonly diffRatio?: number;
             readonly serverIdle?: boolean;
@@ -5608,26 +5711,45 @@ export class LiveLoop {
     ).preencodeFrame;
     if (typeof preencodeFn !== "function") return false;
 
-    const isIdlePostSettle =
-      opts.idlePostSettle === true &&
-      this.#state === "idle" &&
-      this.#activeRun === undefined;
-    const isStaticSpeech =
-      typeof opts.continuousSpeechMs === "number" &&
-      Number.isFinite(opts.continuousSpeechMs) &&
-      opts.continuousSpeechMs >= 450 &&
-      typeof opts.diffRatio === "number" &&
-      Number.isFinite(opts.diffRatio) &&
-      opts.diffRatio >= 0 &&
-      opts.diffRatio < 0.005 &&
-      (this.#state === "idle" || this.#waitWaker !== undefined);
+    const isWindowStillValid = (): {
+      readonly idlePostSettle: boolean;
+      readonly activeSettle: boolean;
+      readonly staticSpeech: boolean;
+    } => ({
+      idlePostSettle:
+        opts.idlePostSettle === true &&
+        this.#state === "idle" &&
+        this.#activeRun === undefined,
+      activeSettle:
+        opts.activeSettle === true &&
+        this.#activeRun !== undefined &&
+        this.#waitWaker !== undefined &&
+        !this.#activeWaitHasQueuedFollowUps,
+      staticSpeech:
+        typeof opts.continuousSpeechMs === "number" &&
+        Number.isFinite(opts.continuousSpeechMs) &&
+        opts.continuousSpeechMs >= 450 &&
+        typeof opts.diffRatio === "number" &&
+        Number.isFinite(opts.diffRatio) &&
+        opts.diffRatio >= 0 &&
+        opts.diffRatio < 0.005 &&
+        (this.#state === "idle" || this.#waitWaker !== undefined),
+    });
 
-    if (!isIdlePostSettle && !isStaticSpeech) {
+    const initialWindow = isWindowStillValid();
+    if (
+      !initialWindow.idlePostSettle &&
+      !initialWindow.activeSettle &&
+      !initialWindow.staticSpeech
+    ) {
       return false;
     }
 
     if (this.streamsVision) {
-      this.offerVisionFrame(frame, isStaticSpeech ? "speech" : "settled");
+      this.offerVisionFrame(
+        frame,
+        initialWindow.staticSpeech ? "speech" : "settled",
+      );
       return true;
     }
     this.#cancelPreencode();
@@ -5654,13 +5776,22 @@ export class LiveLoop {
       }
 
       if (this.#closed || ac.signal.aborted) return false;
+      const postProbeWindow = isWindowStillValid();
+      if (
+        !postProbeWindow.idlePostSettle &&
+        !postProbeWindow.activeSettle &&
+        !postProbeWindow.staticSpeech
+      ) {
+        return false;
+      }
       const frameVisionShm = this.#frames.getVisionShm?.(frame);
       const res = await preencodeFn.call(this.#model, frame.jpeg, {
         signal: ac.signal,
         sessionId: this.#sessionId,
         priority: "background",
         ...(frameVisionShm !== undefined ? { visionShm: frameVisionShm } : {}),
-        ...(isIdlePostSettle ? { idlePostSettle: true } : {}),
+        ...(postProbeWindow.idlePostSettle ? { idlePostSettle: true } : {}),
+        ...(postProbeWindow.activeSettle ? { activeSettle: true } : {}),
         ...(opts.continuousSpeechMs !== undefined
           ? { continuousSpeechMs: opts.continuousSpeechMs }
           : {}),
@@ -5686,11 +5817,16 @@ export class LiveLoop {
     }
   }
 
-  #startBackgroundPrefill(): void {
+  #maybeStartBackgroundPrefill(): boolean {
+    if (!this.#params.prefillOnRollover) return false;
+    // A new input can cancel either template. Retrying the batch on every
+    // append would compete with foreground requests for the same prefix.
+    const epoch = this.#ledger.takePrefillRequest();
+    if (epoch === undefined) return false;
+
     this.#cancelPrefill();
     const ac = new AbortController();
     this.#prefillAbort = ac;
-    const epoch = this.#ledger.prefixEpoch;
     const messages = this.#ledger.messages();
     const sessionId = this.#sessionId;
 
@@ -5701,7 +5837,6 @@ export class LiveLoop {
           sessionId,
         });
         if (!ac.signal.aborted && this.#ledger.prefixEpoch === epoch) {
-          this.#ledger.markPrefilled();
           this.#metrics?.increment("prefills");
         }
       } catch {
@@ -5712,5 +5847,6 @@ export class LiveLoop {
         }
       }
     })();
+    return true;
   }
 }

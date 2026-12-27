@@ -3256,14 +3256,11 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     const completed = await loop.submitTask("Run 17-step visual sequence");
     expect(completed.status).toBe("completed");
     expect(loop.ledger.contextWindow).toBe(131_072);
-    // Steps 1..14 grow linearly 1..14 (zero prefix mutation across 14 steps);
-    // Step 15 exceeds threshold 14 -> batch-prunes down to pinned (1) + keepTurns (5) = 6, then Steps 16..17 tail-append 7, 8!
+    // Step 15 exceeds the threshold of 14. Only the latest five turns keep images.
     expect(seenImageCounts.slice(0, 14)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
     ]);
-    expect(seenImageCounts[14]).toBe(6);
-    expect(seenImageCounts[15]).toBe(7);
-    expect(seenImageCounts[16]).toBe(8);
+    expect(seenImageCounts.slice(14)).toEqual([5, 6, 7]);
     await loop.close();
 
     // Multi-frame motion turns (5 frames/turn): pruning at threshold=32 must cap kept unpinned images <= 16
@@ -3382,12 +3379,11 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     });
     const smallDone = await smallLoop.submitTask("Run small-window 720p test");
     expect(smallDone.status).toBe("completed");
-    // 32768 - 6144 = 26624 inputBudget; 0.65 * 26624 / 1536 = 11 -> batch-prunes at step 12 down to pinned(1) + keepTurns(5) = 6!
+    // The 26,624-token input budget caps this run at 11 images, keeping five at step 12.
     expect(smallWindowCounts.slice(0, 11)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
-    expect(smallWindowCounts[11]).toBe(6);
-    expect(smallWindowCounts[12]).toBe(7);
+    expect(smallWindowCounts.slice(11, 13)).toEqual([5, 6]);
     await smallLoop.close();
   });
 
