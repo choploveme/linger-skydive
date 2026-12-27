@@ -1723,7 +1723,25 @@ export class LiveModelClient implements LiveModel {
               // Consume 1-token thinking-template prefill response and discard output.
             }
           };
-          await Promise.all([drainFast(), drainSlow()]);
+          if (
+            options?.priority === "background" &&
+            cfg.providerProfile.supportsDualTemplatePrefill
+          ) {
+            // The next live task starts in Fast. Keep Slow out of the local
+            // inference queue until Fast finishes and the loop is still idle.
+            await drainFast();
+            signal.throwIfAborted();
+            // Fast may have fallen back to a single template on HTTP 400.
+            if (
+              !this.#unsupportedChatTemplateKwargsEndpoints.has(
+                this.#endpointKey(cfg),
+              )
+            ) {
+              await drainSlow();
+            }
+          } else {
+            await Promise.all([drainFast(), drainSlow()]);
+          }
         } else {
           await drainFast();
         }

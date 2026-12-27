@@ -264,8 +264,16 @@ export class LiveLedger {
     return this.#evictions;
   }
 
+  /** A prefix rewrite has queued a background attempt. This is not a cache-hit signal. */
   get needsPrefill(): boolean {
     return this.#needsPrefill;
+  }
+
+  /** Claim the current rewrite once, before dispatch. Only a new rewrite can queue another. */
+  takePrefillRequest(): number | undefined {
+    if (!this.#needsPrefill) return undefined;
+    this.#needsPrefill = false;
+    return this.#prefixEpoch;
   }
 
   get lastUsage(): Usage | undefined {

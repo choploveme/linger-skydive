@@ -312,6 +312,25 @@ describe("LiveLedger", () => {
     expect(ledger.stats().attachedImages).toBe(5);
   });
 
+  it("offers one prefill for the latest rewrite and drops unclaimed work on reset", () => {
+    const ledger = new LiveLedger({ systemPrompt: "Initial" });
+    expect(ledger.takePrefillRequest()).toBeUndefined();
+    ledger.appendUser("Question", []);
+    ledger.appendAssistant("Answer");
+    ledger.setSystemPrompt("Second");
+    ledger.setSystemPrompt("Third");
+    expect(ledger.takePrefillRequest()).toBe(2);
+    expect(ledger.needsPrefill).toBe(false);
+    ledger.appendUser("Follow-up", []);
+    ledger.appendAssistant("Answer");
+    expect(ledger.takePrefillRequest()).toBeUndefined();
+    ledger.setSystemPrompt("Fourth");
+    expect(ledger.takePrefillRequest()).toBe(3);
+    ledger.setSystemPrompt("Fifth");
+    ledger.reset();
+    expect(ledger.takePrefillRequest()).toBeUndefined();
+  });
+
   it("supports setSystemPrompt hot-switch without churning prefixEpoch when unchanged and preserves unique facts/img seqs in compacted summaries", () => {
     const ledger = new LiveLedger({
       systemPrompt: "Prompt macOS",
