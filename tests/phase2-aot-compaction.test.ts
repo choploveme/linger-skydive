@@ -428,50 +428,65 @@ describe("Phase 2 M2-1: Client AOT Idle-Slice Frame Compaction (640x352)", () =>
     await loop.close();
   });
 
-  it("LiveSkydiveHost.triggerAotIdleMaintenance delegates to idle AOT compaction safely", async () => {
-    const { hostTransport } = createInMemoryCompanionTransportPair();
-    const host = new LiveSkydiveHost({
-      transport: hostTransport,
-      liveModel: {
-        async *streamFast(): AsyncIterable<string> {
-          yield 'say "ok"\ndone "done"\n';
+  it.each(["success", "failed", "disabled"])(
+    "counts only successful prefill batches after host AOT compaction (%s)",
+    async (mode) => {
+      let attempts = 0;
+      const { hostTransport } = createInMemoryCompanionTransportPair();
+      const host = new LiveSkydiveHost({
+        transport: hostTransport,
+        liveModel: {
+          async *streamFast(): AsyncIterable<string> {
+            yield 'say "ok"\ndone "done"\n';
+          },
+          async completeSlow(): Promise<LiveSlowCompletion> {
+            return {
+              content: JSON.stringify({
+                goal_met: true,
+                keep_running: false,
+                next_plan: "",
+              }),
+              elapsedMs: 1,
+            };
+          },
+          async prefill() {
+            attempts++;
+            if (mode === "failed") throw new Error("prefill failed");
+          },
+          async detectMaxModelLen() {
+            return undefined;
+          },
         },
-        async completeSlow(): Promise<LiveSlowCompletion> {
-          return {
-            content: JSON.stringify({
-              goal_met: true,
-              keep_running: false,
-              next_plan: "",
-            }),
-            elapsedMs: 1,
-          };
+        params: {
+          contextWindowTokens: 10_000,
+          slowMaxTokens: 1_000,
+          rolloverIdleRatio: 0.9,
+          prefillOnRollover: mode !== "disabled",
         },
-        async prefill() {},
-        async detectMaxModelLen() {
-          return undefined;
-        },
-      },
-      params: {
-        contextWindowTokens: 10_000,
-        slowMaxTokens: 1_000,
-        rolloverIdleRatio: 0.9,
-        prefillOnRollover: false,
-      },
-    });
-    await host.start();
-    host.loop.ledger.setMaxModelLen(10_000);
-    for (let i = 1; i <= 6; i += 1) {
-      host.loop.ledger.appendUser(`Step ${String(i)}`, [
-        makeJpegLedgerImage(i, 1280, 704),
-      ]);
-      host.loop.ledger.appendAssistant("noop");
-    }
+      });
+      await host.start();
+      try {
+        host.loop.ledger.setMaxModelLen(10_000);
+        const image = makeJpegLedgerImage(1, 1280, 704);
+        for (let i = 1; i <= 6; i += 1) {
+          host.loop.ledger.appendUser(`Step ${String(i)}`, [
+            { ...image, seq: i, ts: image.ts + (i - 1) * 100 },
+          ]);
+          host.loop.ledger.appendAssistant("noop");
+        }
 
-    expect(await host.triggerAotIdleMaintenance()).toBe(true);
-    expect(host.loop.ledger.turns[0]?.images[0]?.width).toBe(640);
-    expect(host.loop.ledger.turns[0]?.images[0]?.height).toBe(352);
-    expect(makeFrame(1, 640, 352).width).toBe(640);
+        expect(await host.triggerAotIdleMaintenance()).toBe(true);
+        expect(host.loop.ledger.turns[0]?.images[0]?.width).toBe(640);
+        expect(host.loop.ledger.turns[0]?.images[0]?.height).toBe(352);
+        expect(makeFrame(1, 640, 352).width).toBe(640);
 
-    await host.stop("shutdown");
-  });
+        expect(attempts).toBe(mode === "disabled" ? 0 : 1);
+        expect(host.metrics.counter("prefills")).toBe(
+          mode === "success" ? 1 : 0,
+        );
+      } finally {
+        await host.stop("shutdown");
+      }
+    },
+  );
 });

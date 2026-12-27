@@ -505,6 +505,72 @@ describe("LiveLoop & SlowGear", () => {
     }
   });
 
+  it("keeps remote image pruning independent from local idle pruning", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const loop = new LiveLoop({
+      model,
+      executor: new FakeExecutor(clock),
+      frames: new FakeFrameSource(clock),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      isRemoteEndpoint: true,
+    });
+    try {
+      for (let i = 1; i <= 13; i += 1) {
+        model.enqueueFast(['say "OK"\ndone "answered"\n']);
+        const task = await loop.submitTask(`Inspect screen ${String(i)}`);
+        expect(task.status).toBe("completed");
+        expect(loop.ledger.stats().attachedImages).toBe(i <= 12 ? i : 4);
+      }
+      expect(loop.ledger.prefixEpoch).toBe(1);
+      expect(
+        loop.ledger.turns.flatMap((t) => t.images.map((img) => img.seq)),
+      ).toEqual([10, 11, 12, 13]);
+      expect(model.prefillCalls).toBe(0);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("cancels a running prefill only when the rendered prompt changes", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const signals: AbortSignal[] = [];
+    model.onPrefill = (_, signal) => {
+      signals.push(signal);
+      return new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    };
+    const loop = new LiveLoop({
+      model,
+      executor: new FakeExecutor(clock),
+      frames: new FakeFrameSource(clock),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    try {
+      loop.ledger.appendUser("First request");
+      loop.ledger.appendAssistant("done");
+      expect(loop.setCustomInstructions("Be concise")).toBe(true);
+      model.enqueueFast(['say "OK"\ndone "answered"\n']);
+      await loop.submitTask("Next request");
+      expect(loop.setCustomInstructions(" Be concise ")).toBe(false);
+      expect(loop.syncTargetPrompt()).toBe(false);
+      expect(signals[0]?.aborted).toBe(false);
+      expect(loop.setCustomInstructions("Give details")).toBe(true);
+      expect(signals[0]?.aborted).toBe(true);
+      expect(loop.ledger.needsPrefill).toBe(true);
+      model.enqueueFast(['say "OK"\ndone "answered"\n']);
+      await loop.submitTask("Follow-up");
+      expect(signals).toHaveLength(2);
+      expect(signals[1]?.aborted).toBe(false);
+    } finally {
+      await loop.close();
+    }
+  });
+
   it("schedules one prefill per pruned prefix even when the next task cancels it", async () => {
     const clock = new FakeClock();
     const model = new FakeModel();

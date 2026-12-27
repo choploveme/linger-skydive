@@ -881,7 +881,7 @@ export class LiveLoop {
       this.#os = normalizeLiveTargetOs(os);
     }
     if (this.#hasExplicitSystemPrompt) return false;
-    return this.#ledger.setSystemPrompt(
+    const changed = this.#ledger.setSystemPrompt(
       buildLiveSystemPrompt({
         os: this.#os,
         coordinateSpace: this.#getCoordinateSpace(),
@@ -890,6 +890,8 @@ export class LiveLoop {
           : {}),
       }),
     );
+    if (changed) this.#cancelPrefill();
+    return changed;
   }
 
   addWatch(item: string): void {
@@ -1860,7 +1862,8 @@ export class LiveLoop {
 
     // Post-task remote image pruning (§4 & §9.9) — run only on real completed tasks,
     // never on speculative partial probes or proactive screen watches.
-    if (kind === "task" && this.#isRemote()) {
+    const remote = this.#isRemote();
+    if (kind === "task" && remote) {
       this.#ledger.stripImagesForRemote(
         this.#params.remoteImageStripThreshold,
         this.#params.remoteImageKeepTurns,
@@ -1889,7 +1892,7 @@ export class LiveLoop {
       ) {
         shouldScheduleAot = true;
       } else {
-        if (this.#ledger.rolloverIfIdle()) {
+        if (this.#ledger.rolloverIfIdle({ pruneLocalImages: !remote })) {
           this.#metrics?.increment("evictions");
         }
         startedPrefill = this.#maybeStartBackgroundPrefill();
