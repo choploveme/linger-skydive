@@ -70,7 +70,7 @@ export interface LiveCommand {
   /** Local control commands cannot degrade into an unbound coordinate click. */
   readonly exactControl?: {
     readonly tableId: string;
-    readonly role: "AXTab" | "AXLink";
+    readonly role: "AXTab" | "AXLink" | "AXRadioButton";
     readonly index: number;
     readonly seq: number;
     readonly pid: number;

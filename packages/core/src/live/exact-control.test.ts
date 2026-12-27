@@ -28,6 +28,7 @@ interface Scene {
   selected?: boolean;
   target?: Partial<AxElementEntry>;
   postTarget?: Partial<AxElementEntry>;
+  viewGroup?: boolean;
   peer?: "reciprocal" | "unchanged" | "elsewhere";
   heading?: "new" | "existing" | "unrelated";
   sameImage?: boolean;
@@ -148,6 +149,15 @@ async function runScene(scene: Scene = {}) {
           n: count + 1,
           bounds: [0, 24, 100, 60],
           ...scene.extra,
+        });
+      if (scene.viewGroup)
+        elements.push({
+          ...target,
+          n: count + 4,
+          name: "列表",
+          ax_identifier: "list",
+          bounds: [200, 24, 180, 80],
+          value: selected ? "0" : "1",
         });
       if (scene.peer)
         elements.push({
@@ -288,6 +298,56 @@ async function runScene(scene: Scene = {}) {
 }
 
 describe("exact AX tab activation", () => {
+  const view = { role: "AXRadioButton", name: "图表", selection_group: 7 };
+  it.each(["帮我切回那个图表报表。", "请点击窗口上的 图表。", "切到图表"])(
+    "selects a native toolbar choice: %s",
+    async (goal) => {
+      expect(
+        await runScene({
+          goal,
+          meta: { frontmost_app: "报表" },
+          target: view,
+          viewGroup: true,
+        }),
+      ).toMatchObject({
+        fast: 0,
+        slow: 0,
+        selected: true,
+        turn: { status: "completed" },
+      });
+    },
+  );
+  it("keeps a selected toolbar choice idle", async () => {
+    expect(
+      await runScene({
+        goal: "点击图表",
+        target: view,
+        viewGroup: true,
+        selected: true,
+      }),
+    ).toMatchObject({ fast: 0, sent: [], turn: { status: "completed" } });
+  });
+  it.each([
+    { target: { ...view, selection_group: undefined } },
+    { viewGroup: false },
+    { goal: "切回那个图表报表", meta: { frontmost_app: "表单" } },
+    { goal: "切回图表然后导出" },
+    { target: { ...view, value: "2" } },
+    { target: { ...view, enabled: false } },
+    { extra: { name: "图表", selection_group: 6 } },
+  ])(
+    "leaves ambiguous or non-toolbar choices to the model: %j",
+    async (opts) => {
+      const result = await runScene({
+        goal: "点击图表",
+        target: view,
+        viewGroup: true,
+        ...opts,
+      });
+      expect(result.fast).toBeGreaterThan(0);
+      expect(result.sent).toHaveLength(0);
+    },
+  );
   it.each([2, 301])(
     "uses the sole same-frame AXTab at index %i, then verifies the new selected state",
     async (count) => {

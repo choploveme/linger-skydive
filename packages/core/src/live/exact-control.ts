@@ -12,7 +12,10 @@ import { computeVisualDiffRatio } from "./frames.js";
 import type { LiveFrame } from "./types.js";
 
 type Rect = AxElementEntry["bounds"];
-type Control = AxElementEntry & { role: "AXLink" | "AXTab"; window_id: number };
+type Control = AxElementEntry & {
+  role: "AXLink" | "AXTab" | "AXRadioButton";
+  window_id: number;
+};
 const normalize = (s: string) =>
   s.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
 function inside([x, y, w, h]: Rect, [l, t, width, height]: Rect): boolean {
@@ -38,7 +41,7 @@ export function exactControlLabel(
     "",
   );
   const match =
-    /^(?:(?:点击|点开|选择|切换到|点到|点|打开)(?:一下)?\s*|(?:please )?(?:click(?: on)?|select|switch to) )(.+)$/u.exec(
+    /^(?:(?:点击|点开|选择|切换到|切换回|切回|切到|点到|点|打开)(?:一下)?\s*|(?:please )?(?:click(?: on)?|select|switch to) )(.+)$/u.exec(
       request,
     );
   if (!match) return;
@@ -57,6 +60,7 @@ export function exactControlLabel(
     name = name.slice(location[0].length);
   }
   name = name.replace(/^(?:呃|嗯)\s*,?\s*/u, "").trim();
+  if (request.startsWith("切")) name = name.replace(/^(?:那个|这个)\s*/u, "");
   if (
     !/^[\p{L}\p{N}][\p{L}\p{N} _-]{0,47}$/u.test(name) ||
     isSensitiveOperation(name) ||
@@ -72,9 +76,7 @@ function label(el: AxElementEntry): string {
   // AXTreeCompactor preserves the link handle but renders its host. Never
   // send this descriptor to a model, follow its URL, or parse arbitrary Markdown.
   if (el.role === "AXLink") {
-    const wrapped = /^\[([^[\]]+)\]\(https?:\/\/[a-z0-9.-]+\)$/iu.exec(
-      el.name,
-    );
+    const wrapped = /^\[([^[\]]+)\]\(https?:\/\/[a-z0-9.-]+\)$/iu.exec(el.name);
     if (wrapped) return normalize(wrapped[1]!);
   }
   return normalize(el.name);
@@ -163,7 +165,13 @@ function uniqueControl(
   for (const el of ax.elements) {
     if (el === win || el.role === "AXStaticText" || label(el) !== name)
       continue;
-    if (target || (el.role !== "AXTab" && el.role !== "AXLink")) return;
+    if (
+      target ||
+      (el.role !== "AXTab" &&
+        el.role !== "AXLink" &&
+        el.role !== "AXRadioButton")
+    )
+      return;
     target = el;
   }
   if (
@@ -189,7 +197,7 @@ function uniqueControl(
       cy >= y &&
       cx <= x + width &&
       cy <= y + height &&
-      (["AXButton", "AXTab", "AXLink"].includes(el.role) ||
+      (["AXButton", "AXTab", "AXLink", "AXRadioButton"].includes(el.role) ||
         el.actions.some((a) => a !== "AXScrollToVisible" && a !== "AXShowMenu"))
     )
       return;
@@ -205,19 +213,54 @@ export function exactControl(
 ) {
   const win = surface(frame, meta, ax);
   if (!win) return;
-  const target = uniqueControl(name, win, meta.active_display_rect, ax);
+  let target = uniqueControl(name, win, meta.active_display_rect, ax);
+  // Only an explicit active-app suffix may qualify a view. Never shorten
+  // a conflicting literal label, or turn the shorter label into a web link.
+  const app = normalize(meta.frontmost_app ?? "");
+  if (
+    !target &&
+    app &&
+    name.length > app.length &&
+    name.endsWith(app) &&
+    !ax.elements.some((el) => label(el) === name)
+  ) {
+    target = uniqueControl(
+      name.slice(0, -app.length).trim(),
+      win,
+      meta.active_display_rect,
+      ax,
+    );
+    if (target?.role !== "AXRadioButton" && target?.role !== "AXTab") return;
+  }
   if (!target || target.enabled !== true || !target.actions.includes("AXPress"))
     return;
   if (
-    target.role === "AXTab" &&
+    target.role !== "AXLink" &&
     !["0", "1", "true", "false"].includes(target.value ?? "")
   )
     return;
+  if (target.role === "AXRadioButton") {
+    const group = target.selection_group;
+    if (!group) return;
+    const peers = ax.elements.filter((el) => el.selection_group === group);
+    if (
+      peers.length < 2 ||
+      peers.filter(selectedControl).length !== 1 ||
+      peers.some(
+        (el) =>
+          el.role !== "AXRadioButton" ||
+          el.window_id !== win.window_id ||
+          !["0", "1", "true", "false"].includes(el.value ?? ""),
+      )
+    )
+      return;
+  }
   return target;
 }
 
-export const selectedTab = (el: AxElementEntry) =>
-  el.role === "AXTab" && (el.value === "1" || el.value === "true");
+export const selectedControl = (el: AxElementEntry) =>
+  (el.role === "AXTab" || el.role === "AXRadioButton") &&
+  (el.value === "1" || el.value === "true");
 
 function wasCurrentPeer(target: Control, peer: AxElementEntry): boolean {
   if (
@@ -254,10 +297,11 @@ export function controlEvidence(
   const win = surface(after, meta, fresh);
   if (!win || win.window_id !== target.window_id) return "invalid";
   const name = label(target);
-  if (target.role === "AXTab") {
+  if (target.role !== "AXLink") {
     const selected = exactControl(name, after, meta, fresh);
     return !!selected &&
-      selectedTab(selected) &&
+      selected.role === target.role &&
+      selectedControl(selected) &&
       selected.ax_identifier === target.ax_identifier &&
       selected.bounds.every((v, i) => v === target.bounds[i])
       ? "confirmed"

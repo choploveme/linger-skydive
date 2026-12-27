@@ -465,6 +465,23 @@ final class ObservationTests: XCTestCase {
         XCTAssertEqual(published, ["table-1", "table-12"])
     }
 
+    func testViewChoicesOnlyRefreshOnCurrentCompleteScans() throws {
+        var queue = AXObservationQueue()
+        let entry = AXElementEntry(n: 1, role: "AXRadioButton", name: "Board", value: "0",
+                                   bounds: [20, 32, 42, 15], actions: ["AXPress"], selectionGroup: 4)
+        func choice(_ seq: UInt64) -> AXSnapshotResult {
+            AXSnapshotResult(tableId: "t\(seq)", frameSeq: seq, targetBundleID: "app", targetPID: 21,
+                             truncated: false, elements: [entry])
+        }
+        let first = try XCTUnwrap(queue.enqueue(frameSeq: 1, captureMs: 1, target: foreground))
+        XCTAssertTrue(queue.accept(choice(1), for: first))
+        let late = try XCTUnwrap(queue.enqueue(frameSeq: 2, captureMs: 2, target: foreground))
+        let now = try XCTUnwrap(queue.enqueue(frameSeq: 3, captureMs: 3, target: foreground))
+        XCTAssertFalse(queue.accept(choice(2), for: late))
+        XCTAssertTrue(queue.accept(choice(3), for: now))
+        XCTAssertFalse(queue.accept(choice(3), for: now))
+    }
+
     func testBusyScannerCoalescesPendingFramesAndNeverPublishesBackwards() throws {
         var observations = AXObservationQueue()
         let first = try XCTUnwrap(observations.enqueue(frameSeq: 1, captureMs: 10, target: foreground))

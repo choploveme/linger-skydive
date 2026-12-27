@@ -999,6 +999,7 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
     public let isCancel: Bool?
     public let inDialog: Bool?
     public let shortcut: String?
+    public let selectionGroup: Int?
     public let isSelectableRow: Bool?
     public let isFocusedEditable: Bool?
 
@@ -1010,6 +1011,7 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         case isCancel = "is_cancel"
         case inDialog = "in_dialog"
         case shortcut
+        case selectionGroup = "selection_group"
         case isSelectableRow = "is_selectable_row"
         case isFocusedEditable = "is_focused_editable"
     }
@@ -1028,6 +1030,7 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         isCancel: Bool? = nil,
         inDialog: Bool? = nil,
         shortcut: String? = nil,
+        selectionGroup: Int? = nil,
         isSelectableRow: Bool? = nil,
         isFocusedEditable: Bool? = nil
     ) {
@@ -1044,6 +1047,7 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         self.isCancel = isCancel
         self.inDialog = inDialog
         self.shortcut = shortcut
+        self.selectionGroup = selectionGroup
         self.isSelectableRow = isSelectableRow
         self.isFocusedEditable = isFocusedEditable
     }

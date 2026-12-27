@@ -796,6 +796,8 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
               isNonNegativeSafeInt(el.window_id)) &&
             (el.is_focused_editable === undefined ||
               isBoolean(el.is_focused_editable)) &&
+            (el.selection_group === undefined ||
+              isNonNegativeSafeInt(el.selection_group)) &&
             (el.is_selectable_row === undefined ||
               isBoolean(el.is_selectable_row)) &&
             (el.is_default === undefined || isBoolean(el.is_default)) &&

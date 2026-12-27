@@ -546,6 +546,7 @@ public struct AXSnapshotResult: Sendable {
             if let windowId = item.windowId {
                 obj["window_id"] = .int(Int64(windowId))
             }
+            if let group = item.selectionGroup { obj["selection_group"] = .int(Int64(group)) }
             if let isDefault = item.isDefault, isDefault {
                 obj["is_default"] = .bool(true)
             }
@@ -661,7 +662,10 @@ struct AXObservationQueue {
                   (snapshot.frameSeq == published.frameSeq && refresh) else { return false }
             if !force && published.targetPID == snapshot.targetPID && published.truncated == snapshot.truncated &&
                 published.elements == snapshot.elements {
-                return false
+                // Re-publish a newly scanned, current toolbar table even if
+                // its state did not change. Never re-stamp the old handles.
+                guard request == latest, !request.target.background, !snapshot.truncated,
+                      snapshot.elements.contains(where: { $0.selectionGroup != nil }) else { return false }
             }
         }
         published = snapshot
@@ -778,6 +782,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         let inDialog: Bool
         let shortcut: String?
         var promptName: String?
+        var selectionGroup: Int?
         var traversalIndex = 0
     }
 
@@ -1057,7 +1062,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             if !rowContainsSecure { selectionAllowed.insert(el) }
             // The general AX fallback treats unknown enabled as true. Do not
             // expose a usable tab selection proof without an explicit AXEnabled.
-            let tabUnavailable = role == "AXTab" && (props[6] as? Bool) != true
+            let tabUnavailable = (role == "AXTab" || role == "AXRadioButton") && (props[6] as? Bool) != true
             rawValue = tabUnavailable ? nil : AXSecurityFilter.sanitizeValue(rawUncensoredValue, inSensitiveRow: rowContainsSecure)
 
             let bounds = Self.bounds(position: props[0], size: props[1])
@@ -1205,6 +1210,21 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             forest.append((depth, node.replacing(children: children)))
         }
         let rawRoot = AXRawNode(role: "AXApplication", name: "", children: forest.reversed().map { $0.1 })
+        // Before compaction removes unnamed containers, retain only the
+        // group identity of toolbar view choices. A radio button in a form
+        // cannot qualify. This walks the existing tree, without AX calls.
+        var group = 0
+        func markChoices(_ node: AXRawNode, toolbar: Bool) {
+            if toolbar && node.role == "AXRadioGroup" {
+                group += 1
+                for child in node.children where child.role == "AXRadioButton" {
+                    if let index = child.sourceIndex { candidates[index].selectionGroup = group }
+                }
+            }
+            let inToolbar = (toolbar || node.role == "AXToolbar") && node.role != "AXWebArea"
+            for child in node.children { markChoices(child, toolbar: inToolbar) }
+        }
+        markChoices(rawRoot, toolbar: false)
         var compacted: [CandidateNode] = []
         func appendNode(_ node: AXRawNode) {
             if let index = node.sourceIndex {
@@ -1386,6 +1406,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                     isCancel: item.isCancel ? true : nil,
                     inDialog: item.inDialog ? true : nil,
                     shortcut: item.shortcut,
+                    selectionGroup: item.selectionGroup,
                     isSelectableRow: selectable ? true : nil,
                     isFocusedEditable: editable ? true : nil
                 )

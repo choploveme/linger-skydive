@@ -56,7 +56,7 @@ import {
   exactControl,
   exactControlLabel,
   permitsControl,
-  selectedTab,
+  selectedControl,
   controlEvidence,
   isControlText,
 } from "./exact-control.js";
@@ -1175,9 +1175,9 @@ export class CompanionExecutor implements LiveExecutor {
       !permitsControl(this.assessCommandSafetySync(boundClick, frame, built))
     )
       return;
-    const alreadySelected = selectedTab(control);
+    const alreadySelected = selectedControl(control);
     const command: LiveCommand = alreadySelected
-      ? parseLiveCommand("done")!
+      ? { ...parseLiveCommand("done")!, exactControl: binding }
       : boundClick;
     if (!alreadySelected) this.#controlBinding = binding;
     // Only a still-bound, safe observation can be pending. A different
