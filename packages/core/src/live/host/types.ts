@@ -280,8 +280,8 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
   readonly targetOs?: LiveMetricsTargetOs;
   readonly episodicVaultPath?: string;
   readonly episodicVaultKey?: Uint8Array;
-  /** Optional, local-only final transcript classifier. */
-  readonly voiceIntent?: VoiceIntentClassifier;
+  /** Auto-detect on the active model by default. False disables discovery. */
+  readonly voiceIntent?: VoiceIntentClassifier | false;
   readonly speechHoldTimeoutMs?: number;
   readonly turnTimeoutMs?: number;
   readonly nowMs?: LiveClock;

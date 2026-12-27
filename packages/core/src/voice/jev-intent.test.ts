@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  hostVoiceIntentFromEnv,
   intentRequest,
   parseJointScore,
   jointRequest,
@@ -49,7 +50,10 @@ describe("JEV intent protocol", () => {
       jointRequest({ ...input, status: "idle", last_user: "old" }).state,
     ).toEqual({ goal: "", status: "idle", utterance: input.utterance });
     const url = { SKYDIVE_JEV_BASE_URL: "http://127.0.0.1:8080" };
-    expect(voiceIntentFromEnv(url)?.transition).toBeTypeOf("function");
+    expect(voiceIntentFromEnv(url)?.transition).toBeUndefined();
+    expect(
+      voiceIntentFromEnv({ ...url, SKYDIVE_JEV_ROUTING: "serial" })?.transition,
+    ).toBeTypeOf("function");
     const joint = voiceIntentFromEnv({ ...url, SKYDIVE_JEV_ROUTING: "joint" });
     expect(joint).toBeTypeOf("function");
     expect(joint?.transition).toBeUndefined();
@@ -194,7 +198,20 @@ describe("JEV intent protocol", () => {
     expect(() => parseTransitionScore(reply("NEW"))).toThrow();
     expect(() => parseIntentScore(reply("NOW"))).toThrow();
   });
-  it("requires explicit loopback configuration", () => {
+  it("defaults to discovery, respects opt-out and fails closed on an invalid override", () => {
+    expect(hostVoiceIntentFromEnv({})).toBeUndefined();
+    expect(hostVoiceIntentFromEnv({ SKYDIVE_JEV_ROUTING: "off" })).toBe(false);
+    expect(
+      hostVoiceIntentFromEnv({
+        SKYDIVE_JEV_ROUTING: "off",
+        SKYDIVE_JEV_BASE_URL: "http://localhost:8080",
+      }),
+    ).toBe(false);
+    expect(
+      hostVoiceIntentFromEnv({ SKYDIVE_JEV_BASE_URL: "https://example.com" }),
+    ).toBe(false);
+  });
+  it("requires loopback for a separate classifier override", () => {
     expect(
       voiceIntentFromEnv({ OPENAI_BASE_URL: "http://127.0.0.1" }),
     ).toBeUndefined();

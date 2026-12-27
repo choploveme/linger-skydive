@@ -22,7 +22,7 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import {
   LiveSkydiveHost,
-  voiceIntentFromEnv,
+  hostVoiceIntentFromEnv,
   StdioCompanionTransport,
   buildProvisionModelConfig,
   buildProvisionVoiceConfig,
@@ -1135,7 +1135,7 @@ export async function runStandalone(
     : undefined;
 
   const engine = new LiveSkydiveHost({
-    voiceIntent: voiceIntentFromEnv(env),
+    voiceIntent: hostVoiceIntentFromEnv(env),
     storagePath: storageDir,
     ...(stdioTransport ? { transport: stdioTransport } : {}),
     allowHardwareVerifiedSpeakerFullDuplex: Boolean(

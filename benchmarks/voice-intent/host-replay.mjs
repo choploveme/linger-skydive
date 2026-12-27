@@ -54,7 +54,7 @@ async function replay(arm, trial, scenario) {
   let t;
   const host = new LiveSkydiveHost({
     transport: hostTransport,
-    voiceIntent: arm === "jev" ? classifier : undefined,
+    voiceIntent: arm === "jev" ? classifier : false,
     dbPath: ":memory:",
     targetOs: "macos",
     enableHostDirectOpen: false,

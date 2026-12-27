@@ -24,7 +24,7 @@ import {
 } from "../../packages/core/dist/transport/loopback-http.js";
 const dir = process.argv[2];
 const env = process.env;
-const joint = env.SKYDIVE_JEV_ROUTING === "joint";
+const joint = env.SKYDIVE_JEV_ROUTING !== "serial";
 const url = normalizeLoopbackApiV1BaseUrl(env.SKYDIVE_JEV_BASE_URL);
 const repetitions = Number(env.REPS || 1);
 const model = env.SKYDIVE_JEV_MODEL;

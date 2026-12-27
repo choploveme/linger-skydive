@@ -100,9 +100,11 @@ import {
 } from "../storage/session-memory.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
 import { VoiceProgress } from "./voice-progress.js";
+import { voiceIntentConnection } from "./voice-intent-provider.js";
 import { SkydiveControlServer } from "../transport/uds-server.js";
 import {
   INTENT_TIMEOUT_MS,
+  detectJev,
   needsTransition,
   routeIntent,
   type IntentRoute,
@@ -548,8 +550,10 @@ export class LiveSkydiveHost extends EventEmitter {
   #consecutivePartialStopCount = 0;
   #recentDroppedVoiceTimestamps: number[] = [];
   #adaptiveHoldBypassUntilMs = 0;
-  readonly #voiceIntent?: VoiceIntentClassifier;
-  readonly #progress?: VoiceProgress;
+  readonly #autoVoiceIntent: boolean;
+  #voiceIntentLifecycle?: AbortController;
+  #voiceIntent?: VoiceIntentClassifier;
+  #progress?: VoiceProgress;
   #intentRequest?: AbortController;
   #queuedVoice?: {
     taskId: string;
@@ -661,7 +665,8 @@ export class LiveSkydiveHost extends EventEmitter {
     super();
     this.#logger = options.logger ?? createNoopLogger();
     this.#clock = options.nowMs ?? Date.now;
-    this.#voiceIntent = options.voiceIntent;
+    this.#autoVoiceIntent = options.voiceIntent === undefined;
+    this.#voiceIntent = options.voiceIntent || undefined;
     if (options.voiceIntent) this.#progress = new VoiceProgress();
     this.#params = resolveLiveParams(options.params);
     this.#targetOs = options.targetOs ?? defaultTargetOs();
@@ -806,6 +811,7 @@ export class LiveSkydiveHost extends EventEmitter {
         : {}),
       onFailover: () => {
         this.#metrics.recordFailoverSwitch();
+        this.#refreshVoiceIntent();
       },
       onContextOverflow: (info) => {
         if (
@@ -833,10 +839,11 @@ export class LiveSkydiveHost extends EventEmitter {
     );
 
     this.#executor = new CompanionExecutor({
-      onVoiceReceipt: this.#progress
-        ? (cmd, outcome, label) =>
-            this.#progress?.observeReceipt(cmd, outcome, label)
-        : undefined,
+      onVoiceReceipt:
+        this.#autoVoiceIntent || this.#progress
+          ? (cmd, outcome, label) =>
+              this.#progress?.observeReceipt(cmd, outcome, label)
+          : undefined,
       transport: this.#server,
       targetOs: this.#targetOs === "windows" ? "windows" : "macos",
       getMode: () => this.#settings.mode,
@@ -1528,10 +1535,7 @@ export class LiveSkydiveHost extends EventEmitter {
     }
     this.#memory?.setPrivacyHold(this.#privacyHoldActive);
     const socketPath = await this.#server.start();
-    // Prepare a static, data-free prefix off the critical path.
-    void this.#voiceIntent?.prepare?.(AbortSignal.timeout(3000)).catch(() => {
-      this.#logger.warn("skydive.voice.intent_prepare_unavailable");
-    });
+    this.#refreshVoiceIntent(true);
     this.#emitStatus();
     return socketPath;
   }
@@ -1541,6 +1545,8 @@ export class LiveSkydiveHost extends EventEmitter {
     timeoutMs = 450,
   ): Promise<void> {
     this.#retiring = true;
+    this.#voiceIntentLifecycle?.abort();
+    this.#voiceIntentLifecycle = undefined;
     this.#cancelIntent(true);
     const deadline = performance.now() + Math.max(60, timeoutMs);
     this.#voiceRevision += 1;
@@ -6175,6 +6181,68 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
+  // Until a data-free probe succeeds, the full original path (including
+  // partial speech handling) stays in effect. Model changes invalidate both
+  // the in-flight probe and any requests bound to the previous provider.
+  #refreshVoiceIntent(starting = false): void {
+    if (this.#retiring || (!starting && !this.#voiceIntentLifecycle)) return;
+    this.#voiceIntentLifecycle?.abort();
+    const lifecycle = new AbortController();
+    this.#voiceIntentLifecycle = lifecycle;
+    if (this.#voiceIntent || this.#progress) {
+      const classifying = !!this.#intentRequest;
+      this.#cancelIntent(true);
+      if (classifying) this.#releaseSpeechHold("discard");
+    }
+    if (this.#autoVoiceIntent) {
+      this.#voiceIntent = undefined;
+      this.#progress = undefined;
+      if (this.#voice.voiceMode === "off") return;
+    }
+    // A settings reload can replace provider, model and base URL together.
+    // Only probe the last resolved endpoint, never an intermediate pairing.
+    queueMicrotask(() => {
+      if (!lifecycle.signal.aborted)
+        void this.#prepareVoiceIntent(lifecycle.signal);
+    });
+  }
+
+  async #prepareVoiceIntent(signal: AbortSignal): Promise<void> {
+    if (this.#autoVoiceIntent) {
+      try {
+        const connection = voiceIntentConnection(
+          this.#modelClient.resolvedConfig,
+        );
+        if (!connection) return;
+        // A task can start while the probe is pending. Keep its context
+        // local so a successful probe can route a follow-up mid-task.
+        this.#progress = new VoiceProgress();
+        const probe = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+        const classifier = await detectJev(connection, probe);
+        if (probe.aborted || this.#retiring) return;
+        this.#voiceIntent = classifier;
+        this.#logger.info("skydive.voice.intent_detected", {
+          routing: "joint",
+        });
+      } catch {
+        if (signal.aborted) return;
+        this.#progress = undefined;
+        this.#logger.info("skydive.voice.intent_unavailable", {
+          routing: "rules",
+        });
+        return;
+      }
+    }
+    try {
+      await this.#voiceIntent?.prepare?.(
+        AbortSignal.any([signal, AbortSignal.timeout(3000)]),
+      );
+    } catch {
+      if (!signal.aborted)
+        this.#logger.warn("skydive.voice.intent_prepare_unavailable");
+    }
+  }
+
   #handleFinalVoiceUtterance(rawText: string): void {
     const now = this.#clock();
     const trimmed = rawText.trim();
@@ -6923,6 +6991,7 @@ export class LiveSkydiveHost extends EventEmitter {
         : {}),
     });
 
+    this.#refreshVoiceIntent();
     this.#metrics.setProviderProfile(updated.providerProfile.key);
     if (updated.providerProfile.key !== this.#activeBudgetProfileKey) {
       this.#activeBudgetProfileKey = updated.providerProfile.key;
@@ -7015,8 +7084,11 @@ export class LiveSkydiveHost extends EventEmitter {
       if (this.#speechHeld || this.#pendingSpeechSeq !== undefined) {
         this.#releaseSpeechHold();
       }
+      const wasOff = this.#voice.voiceMode === "off";
       await this.#voice.reconfigure(resolved);
       if (this.#voiceRevision !== revision) return;
+      if (this.#autoVoiceIntent && wasOff !== (this.#voice.voiceMode === "off"))
+        this.#refreshVoiceIntent();
       if (this.#speechHeld || this.#pendingSpeechSeq !== undefined) {
         this.#releaseSpeechHold();
       }

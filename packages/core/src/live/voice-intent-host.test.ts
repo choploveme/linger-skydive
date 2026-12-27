@@ -7,6 +7,7 @@ import type {
   VoiceIntentClassifier,
 } from "../voice/jev-intent.js";
 import { LiveSkydiveHost } from "./host.js";
+import type { LiveSkydiveHostOptions } from "./host/types.js";
 import { VoiceProgress } from "./voice-progress.js";
 
 const score = (choice: VoiceIntent): IntentScore => ({
@@ -25,17 +26,19 @@ afterEach(async () => {
 });
 
 async function fixture(
-  voiceIntent?: VoiceIntentClassifier,
+  voiceIntent?: VoiceIntentClassifier | false,
   spokenRepliesEnabled = false,
   pending?: Promise<void>,
   fail = false,
   onStream?: () => void,
+  modelConfigResolver?: LiveSkydiveHostOptions["modelConfigResolver"],
 ) {
   const synthesized: string[] = [];
   const pair = createInMemoryCompanionTransportPair();
   const host = (cleanup = new LiveSkydiveHost({
     transport: pair.hostTransport,
     voiceIntent,
+    modelConfigResolver,
     settings: { mode: "drive", voiceMode: "local-live", spokenRepliesEnabled },
     ttsAdapter: {
       id: "fixture",
@@ -423,5 +426,145 @@ describe("voice final intent routing", () => {
     decide();
     await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
     expect(submit).toHaveBeenCalledWith("写一份周报", "voice");
+  });
+});
+
+describe("automatic voice routing", () => {
+  function requestBody(init?: RequestInit) {
+    if (typeof init?.body !== "string")
+      throw Error("expected JSON classifier request");
+    return JSON.parse(init.body);
+  }
+  const result = (choice: string) =>
+    Response.json({
+      answers: {
+        intent: { choice, calibrated: true, confidence: 0.94, margin: 0.89 },
+      },
+      usage: { completion_tokens: 0 },
+    });
+  function setup(fetchFn: typeof fetch, enabled = true) {
+    const config = {
+      provider: "openai-compatible" as const,
+      baseUrl: "http://127.0.0.1:8080/v1",
+      model: "selected-model",
+      apiKey: "fixture",
+      supportsVision: true,
+      fetchFn,
+    };
+    return {
+      config,
+      start: () =>
+        fixture(
+          enabled ? undefined : false,
+          false,
+          undefined,
+          false,
+          undefined,
+          () => config,
+        ),
+    };
+  }
+  it("probes without a transcript and routes a final with one joint request", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = requestBody(init);
+      if (body.options.kv_cache.prepare) return Response.json({});
+      return result(body.state.utterance ? "ASK" : "IGNORE");
+    });
+    const { host, send, counters } = await setup(fetchFn).start();
+    await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(5));
+    const [url, opts] = fetchFn.mock.calls[0]!;
+    expect(url).toBe("http://127.0.0.1:8080/v1/classifier");
+    expect(opts?.redirect).toBe("error");
+    expect(new Headers(opts?.headers).get("authorization")).toBe(
+      "Bearer fixture",
+    );
+    for (const [, req] of fetchFn.mock.calls) {
+      const body = requestBody(req);
+      expect(body.model).toBe("selected-model");
+      expect(body.state).toMatchObject({ goal: "", utterance: "" });
+    }
+    vi.spyOn(host.loop, "hasActiveTask", "get").mockReturnValue(true);
+    send("进展怎么样？");
+    await vi.waitFor(() => expect(counters().progress_query).toBe(1));
+    expect(fetchFn).toHaveBeenCalledTimes(6);
+    const body = requestBody(fetchFn.mock.calls[5]![1]);
+    expect(body.questions.intent.criteria).toHaveProperty("NEW_NOW");
+    expect(body.state.utterance).toBe("进展怎么样？");
+    send("停");
+    await vi.waitFor(() => expect(counters().stop).toBe(1));
+    expect(fetchFn).toHaveBeenCalledTimes(6);
+  });
+  it.each(["missing", "uncalibrated", "network", "disabled"])(
+    "keeps main triage without sending user text when discovery is %s",
+    async (kind) => {
+      const fetchFn = vi.fn<typeof fetch>(async () => {
+        if (kind === "network") throw new Error("offline");
+        if (kind === "missing") return new Response(null, { status: 404 });
+        return Response.json({
+          answers: {
+            intent: {
+              choice: "ASK",
+              calibrated: false,
+              confidence: 1,
+              margin: 1,
+            },
+          },
+          usage: { completion_tokens: 0 },
+        });
+      });
+      const { host, send, counters } = await setup(
+        fetchFn,
+        kind !== "disabled",
+      ).start();
+      vi.spyOn(host.loop, "hasActiveTask", "get").mockReturnValue(true);
+      vi.spyOn(host.loop, "pushLive").mockImplementation(() => {});
+      await new Promise((r) => setImmediate(r));
+      send("进度怎么样？");
+      await vi.waitFor(() => expect(counters().soft_steer).toBe(1));
+      expect(fetchFn).toHaveBeenCalledTimes(kind === "disabled" ? 0 : 1);
+      if (kind !== "disabled")
+        expect(requestBody(fetchFn.mock.calls[0]![1]).state.utterance).toBe("");
+    },
+  );
+  it("does not probe a text-only host until voice is enabled", async () => {
+    const fetchFn = vi.fn<typeof fetch>(
+      async () => new Response(null, { status: 404 }),
+    );
+    const { hostTransport } = createInMemoryCompanionTransportPair();
+    const { config } = setup(fetchFn);
+    const host = (cleanup = new LiveSkydiveHost({
+      transport: hostTransport,
+      modelConfigResolver: () => config,
+      settings: { voiceMode: "off" },
+    }));
+    await host.start();
+    await new Promise((r) => setImmediate(r));
+    expect(fetchFn).not.toHaveBeenCalled();
+    await host.reconfigureVoice({ voiceMode: "push-to-talk" });
+    await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledOnce());
+    await host.reconfigureVoice({ voiceMode: "off" });
+    await host.reconfigureModelAdapter();
+    await new Promise((r) => setImmediate(r));
+    expect(fetchFn).toHaveBeenCalledOnce();
+  });
+  it("does not install a late probe after a model change or forward a final to the old service", async () => {
+    let resolve!: (r: Response) => void;
+    const slow = new Promise<Response>((r) => {
+      resolve = r;
+    });
+    const fetchFn = vi.fn<typeof fetch>(async () => slow);
+    const { config, start } = setup(fetchFn);
+    const { host, send, counters } = await start();
+    await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledOnce());
+    config.baseUrl = "https://other.example/v1";
+    await host.reconfigureModelAdapter();
+    expect(fetchFn.mock.calls[0]![1]?.signal?.aborted).toBe(true);
+    resolve(result("ASK"));
+    await new Promise((r) => setImmediate(r));
+    vi.spyOn(host.loop, "hasActiveTask", "get").mockReturnValue(true);
+    vi.spyOn(host.loop, "pushLive").mockImplementation(() => {});
+    send("现在呢？");
+    await vi.waitFor(() => expect(counters().soft_steer).toBe(1));
+    expect(fetchFn).toHaveBeenCalledOnce();
   });
 });

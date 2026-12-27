@@ -317,12 +317,12 @@ function parseScore<K extends string>(
   };
 }
 
-/** Explicit opt-in only. Never inherit the chat provider URL or credentials. */
+/** A separate, explicitly configured loopback endpoint takes precedence over discovery. */
 export function voiceIntentFromEnv(
   env: NodeJS.ProcessEnv,
 ): VoiceIntentClassifier | undefined {
   const url = env.SKYDIVE_JEV_BASE_URL?.trim();
-  if (!url) return;
+  if (!url || env.SKYDIVE_JEV_ROUTING === "off") return;
   let endpoint: string;
   try {
     endpoint = normalizeLoopbackApiV1BaseUrl(url) + "/classifier";
@@ -330,42 +330,97 @@ export function voiceIntentFromEnv(
     return;
   }
   const key = env.SKYDIVE_JEV_API_KEY?.trim();
-  const model = env.SKYDIVE_JEV_MODEL?.trim();
+  return createJevClassifier({
+    endpoint,
+    model: env.SKYDIVE_JEV_MODEL?.trim(),
+    headers: key ? { authorization: "Bearer " + key } : {},
+    fetchFn: loopbackFetch,
+    joint: env.SKYDIVE_JEV_ROUTING !== "serial",
+  });
+}
+
+/** Invalid explicit settings must not fall through to a different endpoint. */
+export function hostVoiceIntentFromEnv(env: NodeJS.ProcessEnv) {
+  if (env.SKYDIVE_JEV_ROUTING === "off") return false;
+  return env.SKYDIVE_JEV_BASE_URL?.trim()
+    ? (voiceIntentFromEnv(env) ?? false)
+    : undefined;
+}
+
+const empty: IntentInput = {
+  goal: "",
+  status: "idle",
+  amendments: [],
+  current_action: "",
+  last_result: "",
+  last_user: "",
+  last_assistant: "",
+  utterance: "",
+};
+
+export interface JevConnection {
+  endpoint: string;
+  model?: string;
+  headers: Readonly<Record<string, string>>;
+  fetchFn: typeof fetch;
+  joint?: boolean;
+}
+
+class JevHttpError extends Error {
+  constructor(readonly status: number) {
+    super("voice_decision_unavailable");
+  }
+}
+
+// A prepare response or a generic HTTP 200 cannot prove calibrated scoring.
+// Validate an empty, data-free choice using the selected model before exposing
+// the classifier to the host. Older deployments can score without KV snapshots.
+export async function detectJev(
+  connection: JevConnection,
+  signal: AbortSignal,
+): Promise<VoiceIntentClassifier> {
+  let classifier = createJevClassifier(connection);
+  try {
+    await classifier(empty, signal);
+  } catch (err) {
+    if (!(err instanceof JevHttpError) || ![400, 422, 503].includes(err.status))
+      throw err;
+    signal.throwIfAborted();
+    classifier = createJevClassifier(connection, false);
+    await classifier(empty, signal);
+  }
+  signal.throwIfAborted();
+  return classifier;
+}
+
+function createJevClassifier(
+  { endpoint, model, headers, fetchFn, joint = true }: JevConnection,
+  cache = true,
+): VoiceIntentClassifier {
   const post = async (body: object, signal: AbortSignal): Promise<unknown> => {
-    const response = await loopbackFetch(endpoint, {
+    signal.throwIfAborted();
+    const response = await fetchFn(endpoint, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(key && { Authorization: "Bearer " + key }),
-      },
+      redirect: "error",
+      headers: { ...headers, "content-type": "application/json" },
       signal,
-      body: JSON.stringify({
-        ...(model && { model }),
-        ...body,
-      }),
+      body: JSON.stringify({ ...(model && { model }), ...body }),
     });
-    if (!response.ok) throw new Error("voice_decision_unavailable");
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new JevHttpError(response.status);
+    }
     return response.json();
   };
-  const joint = env.SKYDIVE_JEV_ROUTING === "joint";
   const classify: VoiceIntentClassifier = async (input, signal) =>
     joint
-      ? parseJointScore(await post(jointRequest(input), signal), input)
-      : parseIntentScore(await post(intentRequest(input), signal));
+      ? parseJointScore(await post(jointRequest(input, cache), signal), input)
+      : parseIntentScore(await post(intentRequest(input, cache), signal));
   if (!joint)
     classify.transition = async (input, signal) =>
-      parseTransitionScore(await post(transitionRequest(input), signal));
+      parseTransitionScore(await post(transitionRequest(input, cache), signal));
+  if (!cache) return classify;
   classify.prepare = async (signal) => {
-    const empty: IntentInput = {
-      goal: "",
-      amendments: [],
-      status: "idle",
-      current_action: "",
-      last_result: "",
-      last_assistant: "",
-      last_user: "",
-      utterance: "",
-    };
     const requests = joint
       ? [
           jointRequest({ ...empty, status: "running" }),
