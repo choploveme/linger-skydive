@@ -3611,14 +3611,15 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#beginFastStep();
         const epoch = this.#liveSpeechEpoch;
         const hold = this.#speechHoldEpoch;
+        const current = () =>
+          this.#canActOnControl() &&
+          this.#liveSpeechEpoch === epoch &&
+          this.#speechHoldEpoch === hold;
         return {
           command: plan.command,
-          waitForPostAx: plan.waitForPostAx,
-          verified: (after) =>
-            this.#canActOnControl() &&
-            this.#liveSpeechEpoch === epoch &&
-            this.#speechHoldEpoch === hold &&
-            plan.verified(after),
+          waitForPostAx: (latest, signal) =>
+            plan.waitForPostAx(() => (current() ? latest() : undefined), signal),
+          verified: (after) => current() && plan.verified(after),
         };
       },
       beginTask: () => {

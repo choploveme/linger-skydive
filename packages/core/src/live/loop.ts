@@ -2362,7 +2362,15 @@ export class LiveLoop {
         !this.#softPaused &&
         !signal.aborted
       ) {
-        await control.waitForPostAx(postFrame, signal);
+        await control.waitForPostAx(
+          () =>
+            !this.#hasPendingLiveSpeech &&
+            !this.#goalAmendments.length &&
+            !this.#softPaused
+              ? this.#frames.latest()
+              : undefined,
+          signal,
+        );
         const latest = this.#frames.latest();
         if (latest && latest.seq > postFrame.seq) postFrame = latest;
       }

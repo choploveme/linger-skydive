@@ -499,6 +499,45 @@ enum AXTraversal {
     }
 }
 
+// Only an in-flight native link action can supply a navigation receipt.
+// The address never enters the table or the wire. Use an ephemeral comparison
+// key bound to this process, and decline ambiguous destinations.
+struct AXLinkArrival: Sendable {
+    let ref: ElementRef
+    let pid: pid_t
+    let expires: TimeInterval
+    private let destination: Int
+
+    private static func key(_ url: URL) -> Int? {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
+              parts.query == nil, parts.fragment == nil else { return nil }
+        var digest = Hasher()
+        digest.combine(scheme)
+        digest.combine(host.lowercased())
+        digest.combine(parts.port)
+        // A directory request can acquire one terminal slash. Preserve
+        // percent escapes, path case, port and every intermediate segment.
+        let path = parts.percentEncodedPath
+        let directory = path.count > 1 && path.hasSuffix("/") && !path.hasSuffix("//")
+        digest.combine(directory ? String(path.dropLast()) : path)
+        return digest.finalize()
+    }
+
+    init?(ref: ElementRef, pid: pid_t, from: URL, to: URL, now: TimeInterval) {
+        guard let current = Self.key(from), let expected = Self.key(to), current != expected else { return nil }
+        self.ref = ref
+        self.pid = pid
+        self.expires = now + 4
+        self.destination = expected
+    }
+
+    func matches(_ document: URL, pid: pid_t, now: TimeInterval) -> Bool {
+        self.pid == pid && now < expires && Self.key(document) == destination
+    }
+}
+
 public struct AXSnapshotResult: Sendable {
     public let tableId: String
     public let frameSeq: UInt64
@@ -506,6 +545,7 @@ public struct AXSnapshotResult: Sendable {
     public let targetPID: Int32
     public let truncated: Bool
     public let elements: [AXElementEntry]
+    public let arrivedFrom: ElementRef?
     public let chainId: String?
     public let isKeyframe: Bool?
     public let selectedText: String?
@@ -517,6 +557,7 @@ public struct AXSnapshotResult: Sendable {
         targetPID: Int32,
         truncated: Bool,
         elements: [AXElementEntry],
+        arrivedFrom: ElementRef? = nil,
         chainId: String? = nil,
         isKeyframe: Bool? = nil,
         selectedText: String? = nil
@@ -526,6 +567,7 @@ public struct AXSnapshotResult: Sendable {
         self.targetBundleID = targetBundleID
         self.targetPID = targetPID
         self.truncated = truncated
+        self.arrivedFrom = arrivedFrom
         self.elements = elements
         self.chainId = chainId
         self.isKeyframe = isKeyframe
@@ -589,6 +631,9 @@ public struct AXSnapshotResult: Sendable {
             "truncated": .bool(truncated),
             "elements": .array(encodedElements),
         ]
+        if let ref = arrivedFrom {
+            out["arrived_from"] = .object(["table_id": .string(ref.tableId), "index": .int(Int64(ref.index))])
+        }
         if let chainId {
             out["chain_id"] = .string(chainId)
         }
@@ -679,7 +724,7 @@ struct AXObservationQueue {
             guard snapshot.frameSeq > published.frameSeq ||
                   (snapshot.frameSeq == published.frameSeq && refresh) else { return false }
             if !force && published.targetPID == snapshot.targetPID && published.truncated == snapshot.truncated &&
-                published.elements == snapshot.elements {
+                published.arrivedFrom == snapshot.arrivedFrom && published.elements == snapshot.elements {
                 // Re-publish a newly scanned, current toolbar table even if
                 // its state did not change. Never re-stamp the old handles.
                 guard request == latest, !request.target.background, !snapshot.truncated,
@@ -809,6 +854,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     private let windowAccess: @Sendable () -> AXWindowAccess
     var currentWindowAccess: AXWindowAccess { windowAccess() }
     private let lock = NSLock()
+    private var pendingLink: AXLinkArrival?
     private var tableRevision: UInt64 = 0
     private var tableGeneration: UUID?
     private var tables: [String: ElementTable<AXUIElement>] = [:]
@@ -1446,6 +1492,22 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             )
         }
 
+        // Read at most one document address and only while a link is in flight.
+        // Never accept a descendant frame or a different window as evidence.
+        let receipt: ElementRef? = {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard let pending = lock.withLock({ () -> AXLinkArrival? in
+                if let link = pendingLink, link.expires <= now { pendingLink = nil }
+                return pendingLink
+            }), pending.pid == pid, !restricted else { return nil }
+            let areas = selected.filter { $0.role == "AXWebArea" }
+            guard areas.count == 1, let area = areas.first, !area.inDialog,
+                  let window = area.windowId, window > 0,
+                  selected.contains(where: { $0.role == "AXWindow" && $0.windowId == window }),
+                  selectionAllowed.contains(area.element), access.permits(area.element, pid: pid),
+                  let url = Self.webURL(area.element), pending.matches(url, pid: pid, now: now) else { return nil }
+            return pending.ref
+        }()
         let focusedSelectedText = captureSafeFocusedSelectedText(appElement: appElement, allowed: selectionAllowed,
                                                                 pid: pid, access: access)
         let tableId = "ax-\(UUID().uuidString.prefix(8).lowercased())"
@@ -1456,6 +1518,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             targetPID: pid,
             truncated: truncated,
             elements: entries,
+            arrivedFrom: receipt,
             chainId: chainId,
             isKeyframe: isKeyframe,
             selectedText: focusedSelectedText
@@ -2188,11 +2251,25 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         if checkWeb, let area = containingWebArea(of: element) {
             let read = { [weak self] in self?.webActionState(of: target, area: area) }
             if let initial = read() {
+                if target.stored.role == "AXLink", let from = Self.webURL(area), let to = Self.webURL(element),
+                   stillAllowed(target) {
+                    let link = AXLinkArrival(ref: ref, pid: target.pid, from: from, to: to,
+                                             now: ProcessInfo.processInfo.systemUptime)
+                    lock.withLock {
+                        if target.revision == tableRevision { pendingLink = link }
+                    }
+                }
                 web = WebActionProbe(initial: initial, read: read)
             }
         }
         guard stillAllowed(target) else { return nil }
         return (target.pid, element, web)
+    }
+
+    private static func webURL(_ element: AXUIElement) -> URL? {
+        var address: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &address) == .success else { return nil }
+        return (address as? URL) ?? (address as? String).flatMap(URL.init(string:))
     }
 
     private func webActionState(of target: ValidatedElement, area: AXUIElement) -> WebActionState? {
@@ -2202,9 +2279,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
               copyStringAttribute(area, kAXRoleAttribute as CFString) == "AXWebArea" else { return nil }
         // No AXValue, titles, selected text or page content. The address is
         // reduced to a process-local token before leaving this scope.
-        var address: CFTypeRef?
-        let available = AXUIElementCopyAttributeValue(area, kAXURLAttribute as CFString, &address) == .success
-        let url = available ? ((address as? URL) ?? (address as? String).flatMap(URL.init(string:))) : nil
+        let url = Self.webURL(area)
         let properties = attributes(of: target.stored.element,
             [kAXRoleAttribute, kAXSubroleAttribute, kAXSelectedAttribute, kAXExpandedAttribute, kAXEnabledAttribute])
         let role = properties[0] as? String
@@ -2936,6 +3011,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     }
 
     private func clearTablesLocked() {
+        pendingLink = nil
         tableRevision &+= 1
         tableGeneration = nil
         planningTableID = nil

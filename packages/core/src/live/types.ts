@@ -127,7 +127,10 @@ export interface LiveExecutor {
   ):
     | {
         command: LiveCommand;
-        waitForPostAx: (frame: LiveFrame, signal: AbortSignal) => Promise<void>;
+        waitForPostAx: (
+          latest: () => LiveFrame | undefined,
+          signal: AbortSignal,
+        ) => Promise<void>;
         verified: (frame: LiveFrame) => boolean;
       }
     | undefined;

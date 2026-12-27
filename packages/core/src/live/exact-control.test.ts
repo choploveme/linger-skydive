@@ -38,6 +38,7 @@ interface Scene {
   ax?: Partial<AxElementsData>;
   meta?: Partial<MediaFrameMetaData>;
   noAx?: boolean;
+  arrival?: "matching" | "other" | "different-action" | "after-inspect";
   post?: "unchanged" | "missing" | "replaced" | "nack";
   interrupt?:
     | "stop"
@@ -177,6 +178,15 @@ async function runScene(scene: Scene = {}) {
           actions: [],
           bounds: [250, 208, 200, 80],
         });
+      if (scene.arrival)
+        elements.push({
+          n: count + 7,
+          role: "AXWebArea",
+          window_id: win,
+          name: "Document",
+          bounds: [10, 10, 920, 720],
+          actions: [],
+        });
       client.sendEnvelope("media.frame.meta", {
         seq,
         frame_gen: 1,
@@ -208,6 +218,15 @@ async function runScene(scene: Scene = {}) {
             target_pid: 7,
             truncated: false,
             elements,
+            ...(scene.arrival &&
+            (scene.arrival === "after-inspect" ? seq === 3 : seq === 2)
+              ? {
+                  arrived_from: {
+                    table_id: scene.arrival === "other" ? "t0" : "t1",
+                    index: scene.arrival === "different-action" ? 93 : count,
+                  },
+                }
+              : {}),
             ...scene.ax,
           });
         if (scene.lateAx && seq === 2) setTimeout(publish, 20);
@@ -215,6 +234,12 @@ async function runScene(scene: Scene = {}) {
       }
     };
     client.on("message", (m: HostToCompanionMessage) => {
+      if (
+        m.type === "computer.inspect.request" &&
+        sent.length &&
+        scene.arrival === "after-inspect"
+      )
+        queueMicrotask(() => push(3));
       if (m.type !== "computer.commands") return;
       wireMs ??= performance.now() - start;
       sent.push(m.data);
@@ -613,6 +638,22 @@ describe("spoken exact control activation", () => {
     expect(result.fast).toBe(0);
     expect(result.sent[0]?.cmds[0]?.element?.index).toBe(2);
   });
+  it.each(["matching", "after-inspect", "other", "different-action"] as const)(
+    "checks a native arrival against the original link handle (%s)",
+    async (arrival) => {
+      const result = await runScene({
+        ...link,
+        arrival,
+        peer: undefined,
+        postTarget: { name: "Back" },
+      });
+      expect(result.sent).toHaveLength(1);
+      expect(result.fast + result.slow).toBe(0);
+      expect(result.turn.status === "completed").toBe(
+        arrival === "matching" || arrival === "after-inspect",
+      );
+    },
+  );
   const misses: Record<string, Scene> = {
     "overlapping sibling": { extra: group },
     "foreign parent": {

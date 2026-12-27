@@ -465,6 +465,32 @@ final class ObservationTests: XCTestCase {
         XCTAssertEqual(published, ["table-1", "table-12"])
     }
 
+    func testNavigationReceiptIsTransientAndContainsNoAddress() throws {
+        let ref = ElementRef(tableId: "t1", index: 2)
+        let from = try XCTUnwrap(URL(string: "https://example.org/"))
+        let to = try XCTUnwrap(URL(string: "https://example.org/guide"))
+        let proof = try XCTUnwrap(AXLinkArrival(ref: ref, pid: 7, from: from, to: to, now: 1))
+        XCTAssertTrue(proof.matches(to, pid: 7, now: 2))
+        let directory = try XCTUnwrap(URL(string: "https://example.org/guide/"))
+        XCTAssertTrue(proof.matches(directory, pid: 7, now: 2))
+        for path in ["guide//", "guide/other", "Guide", "guide?q=1", "guide#x"] {
+            let other = try XCTUnwrap(URL(string: "https://example.org/" + path))
+            XCTAssertFalse(proof.matches(other, pid: 7, now: 2))
+        }
+        XCTAssertFalse(proof.matches(from, pid: 7, now: 2))
+        XCTAssertFalse(proof.matches(to, pid: 9, now: 2))
+        XCTAssertFalse(proof.matches(to, pid: 7, now: 6))
+        for s in ["https://example.org/", "https://u@example.org/a", "file:///a",
+                  "https://example.org/guide?q=1", "https://example.org/guide#x"] {
+            let dest = try XCTUnwrap(URL(string: s))
+            XCTAssertNil(AXLinkArrival(ref: ref, pid: 7, from: from, to: dest, now: 1))
+        }
+        let snapshot = AXSnapshotResult(tableId: "t2", frameSeq: 2, targetBundleID: "app",
+                                        targetPID: 7, truncated: false, elements: [], arrivedFrom: proof.ref)
+        let receipt = try XCTUnwrap(snapshot.toJSONObject()["arrived_from"])
+        XCTAssertEqual(receipt, .object(["table_id": .string("t1"), "index": .int(2)]))
+    }
+
     func testLinkKeepsOnlyARealDistinctTitle() throws {
         let title = AXRawNode(role: "AXStaticText", name: "Library", bounds: [30, 20, 80, 20], sourceIndex: 2)
         func link(_ label: String) -> AXRawNode {

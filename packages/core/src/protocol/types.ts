@@ -716,6 +716,8 @@ export interface AxElementEntry {
 }
 
 export interface AxElementsData {
+  /** Same-window document arrival for one previously bound AXLink. No URL. */
+  readonly arrived_from?: { readonly table_id: string; readonly index: number };
   readonly table_id: string;
   readonly chain_id?: string;
   readonly is_keyframe?: boolean;

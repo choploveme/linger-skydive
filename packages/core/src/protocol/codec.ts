@@ -768,6 +768,10 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
     case "ax.elements": {
       assertFields(
         typeof d.table_id === "string" &&
+          (d.arrived_from === undefined ||
+            (isRecord(d.arrived_from) &&
+              typeof d.arrived_from.table_id === "string" &&
+              isNonNegativeSafeInt(d.arrived_from.index))) &&
           (d.chain_id === undefined || typeof d.chain_id === "string") &&
           (d.is_keyframe === undefined || isBoolean(d.is_keyframe)) &&
           isFiniteNumber(d.frame_seq) &&

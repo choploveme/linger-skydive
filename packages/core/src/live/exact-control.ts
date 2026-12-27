@@ -347,13 +347,14 @@ export function controlEvidence(
   const name = label(target);
   if (target.role !== "AXLink") {
     const selected = exactControl(name, after, meta, fresh);
-    return !!selected &&
-      selected.role === target.role &&
-      selectedControl(selected) &&
-      selected.ax_identifier === target.ax_identifier &&
-      selected.bounds.every((v, i) => v === target.bounds[i])
-      ? "confirmed"
-      : "invalid";
+    if (
+      !selected ||
+      selected.role !== target.role ||
+      selected.ax_identifier !== target.ax_identifier ||
+      !selected.bounds.every((v, i) => v === target.bounds[i])
+    )
+      return "invalid";
+    return selectedControl(selected) ? "confirmed" : "pending";
   }
   if (before.width !== after.width || before.height !== after.height)
     return "invalid";
@@ -364,6 +365,19 @@ export function controlEvidence(
     inside(el.bounds, meta.active_display_rect);
   // A navigation may replace the whole document. Require a new, visible
   // destination title, or a reciprocal state change in a navigation group.
+  if (fresh.arrived_from) {
+    const areas = fresh.elements.filter((el) => el.role === "AXWebArea");
+    if (
+      fresh.arrived_from.table_id !== original.table_id ||
+      fresh.arrived_from.index !== target.n ||
+      areas.length !== 1 ||
+      !visible(areas[0]!)
+    )
+      return "invalid";
+    return computeVisualDiffRatio(before.jpeg, after.jpeg) > 0
+      ? "confirmed"
+      : "pending";
+  }
   const destination = (el: AxElementEntry) =>
     (el.role === "AXHeading" || el.role === "AXWebArea") &&
     visible(el) &&

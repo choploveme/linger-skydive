@@ -1217,20 +1217,51 @@ export class CompanionExecutor implements LiveExecutor {
     };
     return {
       command,
-      waitForPostAx: async (after: LiveFrame, signal: AbortSignal) => {
-        const state = evidence(after);
-        // A JPEG may precede its AX snapshot. A link can also briefly
-        // expose the old document. Observe once more, never click twice.
-        if (state === "waiting" || state === "pending") {
-          const minSeq = after.companionSeq + (state === "pending" ? 1 : 0);
-          await this.#waitForPostAx(minSeq, signal);
+      waitForPostAx: async (
+        latest: () => LiveFrame | undefined,
+        signal: AbortSignal,
+      ) => {
+        // A burst of paint events must not exhaust the navigation budget
+        // before the destination arrives. Read early, inspect only on timeout.
+        const schedule =
+          control.role === "AXLink" ? [120, 300, 470, 600] : [100, 250, 350];
+        for (const [i, delay] of schedule.entries()) {
+          const deadline = performance.now() + delay;
+          let first = true;
+          while (!signal.aborted && performance.now() < deadline) {
+            const after = latest();
+            if (!after) return;
+            const state = evidence(after);
+            if (state === "confirmed" || state === "invalid") return;
+            const seq = after.companionSeq;
+            if (i > 0 && first) {
+              this.#transport.sendJson("computer.inspect.request", {
+                request_id: this.#randomId(),
+                tier: "standard",
+                ...(state === "waiting" ? { ax_frame_seq: seq } : {}),
+              });
+            }
+            first = false;
+            await this.#waitForPostAx(
+              Math.max(
+                seq + (state === "pending" ? 1 : 0),
+                (this.#latestAx?.frame_seq ?? -1) + 1,
+              ),
+              signal,
+              Math.max(1, deadline - performance.now()),
+            );
+          }
         }
       },
       verified: (after: LiveFrame) => evidence(after) === "confirmed",
     };
   }
 
-  async #waitForPostAx(minSeq: number, signal: AbortSignal): Promise<void> {
+  async #waitForPostAx(
+    minSeq: number,
+    signal: AbortSignal,
+    delay: number,
+  ): Promise<void> {
     const pending = () =>
       !signal.aborted &&
       (this.#latestAx?.frame_seq ?? -1) <
@@ -1248,7 +1279,7 @@ export class CompanionExecutor implements LiveExecutor {
         if (pending()) this.#axUpdateWaiters.add(check);
         else done();
       };
-      const timer = setTimeout(done, 350);
+      const timer = setTimeout(done, delay);
       timer.unref?.();
       this.#axUpdateWaiters.add(check);
       signal.addEventListener("abort", done, { once: true });
