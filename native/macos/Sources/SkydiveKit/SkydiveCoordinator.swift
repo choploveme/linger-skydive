@@ -269,6 +269,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var lastObservedFrameGen: UInt64 = 0
     private var axObservations = AXObservationQueue()
     private var supportsAXUnchanged = false
+    private var supportsAXRevision = false
+    private var axScanScheduled = false
+    private var axForceSequence: UInt64?
+    private var axScanID: Int64 = 0
+    private var axCheckTimer: DispatchSourceTimer?
     private var activeSettler: ActionReceiptWaiter?
     private var activeOpen: WorkspaceOpenTarget?
     private var activeCommandId: String?
@@ -412,6 +417,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         overlayController.ensureCreated()
         _ = inputTap.start()
         observeWorkspaceActivation()
+        let timer = DispatchSource.makeTimerSource(queue: axQueue)
+        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500), leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in self?.checkAXCoverage() }
+        timer.resume()
+        stateLock.withLock {
+            axCheckTimer?.cancel()
+            axCheckTimer = timer
+        }
         socketClient.connect()
     }
 
@@ -419,6 +432,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         takeover.cancel()
         stateLock.withLock {
             isStarted = false
+            axCheckTimer?.cancel()
+            axCheckTimer = nil
             resetSessionLocked()
         }
         settingsChannel?.stop()
@@ -753,6 +768,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             )
         }
 
+        axObserverMonitor.onInvalidation = { [weak self] pid, kind in
+            self?.invalidateAX(pid: pid, kind: kind)
+        }
         axObserverMonitor.onEvent = { [weak self] event in
             guard let self else { return }
             self.stateLock.withLock {
@@ -2077,6 +2095,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let initialVisible = data["visible"]?.boolValue ?? (anchor != nil)
         stateLock.withLock {
             sessionId = sid
+            supportsAXRevision = capabilities?.contains(.string("ax_revision_v1")) == true
             supportsAXUnchanged = capabilities?.contains(.string("ax.unchanged_v1")) == true
             hasSpeechHoldV2 = capabilities?.contains(.string("speech_hold_v2")) == true
             hasTsSpeechGate = capabilities?.contains(.string("speech_gate_ts_v1")) == true
@@ -2525,36 +2544,109 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         scanAX(request, force: force)
     }
 
-    private func scanAX(_ request: AXObservationQueue.Request, force: Bool) {
+    // The observer thread never walks AX. Collapse bursts into one outstanding
+    // wakeup. A later event during capture invalidates the in-flight result.
+    private func invalidateAX(pid: pid_t, kind: ObservedAXEventKind) {
+        let result = stateLock.withLock { () -> (AXObservationQueue.Request, Bool)? in
+            guard supportsAXRevision, isStarted, !voicePrivacy.blocked,
+                  let latest = axObservations.latest, latest.target.pid == pid,
+                  !latest.target.background else { return nil }
+            let first = axObservations.invalidate(pid: pid)
+            return (first ?? latest, first != nil)
+        }
+        guard let (request, notify) = result else { return }
+        if notify {
+            socketClient.sendAXElements([
+                "frame_seq": .int(Int64(request.frameSeq)), "target_pid": .int(Int64(pid)),
+                "target_bundle_id": .string(request.target.bundleID),
+                "ax_generation": .int(Int64(request.generation)),
+            ], kind: .invalidated)
+        }
+        scanAX(request, force: false, delayMs: kind == .valueChanged ? 40 : 0)
+    }
+
+    private func checkAXCoverage() {
+        let request = stateLock.withLock { () -> AXObservationQueue.Request? in
+            guard isStarted, supportsAXRevision, !voicePrivacy.blocked,
+                  (!Self.isTerminalTurnState(taskState) && taskState != .listening) || isMicStreaming,
+                  let request = axObservations.latest, !request.target.background else { return nil }
+            let interval = axObserverMonitor.coverageComplete(for: request.target.pid) ? 2000.0 : 500.0
+            guard SkydiveProtocolConstants.monotonicNowMs() - axObservations.lastScanMs >= interval else { return nil }
+            return request
+        }
+        if let request { scanAX(request, force: false) }
+    }
+
+    private func scanAX(_ request: AXObservationQueue.Request, force: Bool, delayMs: Int = 0) {
+        let schedule = stateLock.withLock {
+            if force && axObservations.shouldScan(request) { axForceSequence = request.frameSeq }
+            guard !axScanScheduled else { return false }
+            axScanScheduled = true
+            return true
+        }
+        guard schedule else { return }
+        axQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+            self?.runNextAXScan()
+        }
+    }
+
+    private func runNextAXScan() {
+        let started = SkydiveProtocolConstants.monotonicNowMs()
+        let next = stateLock.withLock { () -> (AXObservationQueue.Request, Bool, Int64)? in
+            axScanScheduled = false
+            defer { axForceSequence = nil }
+            guard let request = axObservations.beginScan(at: started) else { return nil }
+            axScanID &+= 1
+            return (request, axForceSequence == request.frameSeq, axScanID)
+        }
+        guard let (request, force, scanID) = next,
+              captureManager.acceptsCapture(request.captureMs) else { return }
         let target = request.target
-        axQueue.async { [weak self] in
-            guard let self, self.stateLock.withLock({ self.axObservations.shouldScan(request) }) else { return }
-            // Foreground scans follow the actual active process, never an app
-            // remembered from the input that triggered this observation.
-            var duplicate: AXSnapshotResult?
-            let snapshot = self.axBuilder.captureFrontmostSnapshot(
-                frameSeq: request.frameSeq,
-                preferredPID: target.background ? target.pid : nil,
-                windowGeneration: target.windowAccess.generation,
-                shouldPublish: { observation in
-                    self.stateLock.withLock {
-                        self.axObservations.accept(observation, for: request, force: force) { duplicate = $0 }
-                    }
+        var duplicate: AXSnapshotResult?
+        let snapshot = axBuilder.captureFrontmostSnapshot(
+            frameSeq: request.frameSeq,
+            preferredPID: target.background ? target.pid : nil,
+            windowGeneration: target.windowAccess.generation,
+            shouldPublish: { observation in
+                self.stateLock.withLock {
+                    self.axObservations.accept(observation, for: request, force: force,
+                                               recheck: self.supportsAXRevision) { duplicate = $0 }
                 }
-            )
-            guard snapshot != nil || duplicate != nil, !PrivacyPolicy.desktopUnavailable() else { return }
-            self.captureManager.publishAX(ifCurrent: target) {
-                if let duplicate {
-                    let data = self.stateLock.withLock {
-                        self.supportsAXUnchanged ? self.axObservations.unchangedMessage(for: request, table: duplicate) : nil
-                    }
-                    if let data { self.socketClient.sendAXElements(data, unchanged: true) }
-                    return
+            }
+        )
+        let finished = SkydiveProtocolConstants.monotonicNowMs()
+        guard snapshot != nil || duplicate != nil, !PrivacyPolicy.desktopUnavailable() else { return }
+        captureManager.publishAX(ifCurrent: target) {
+            guard let table = snapshot ?? duplicate else { return }
+            let proof = self.stateLock.withLock { () -> (Bool, JSONValue?, [String: JSONValue]?) in
+                guard self.axObservations.canPublish(table, for: request) else { return (false, nil, nil) }
+                let scan: JSONValue? = self.supportsAXRevision ? .object([
+                    "id": .int(scanID), "generation": .int(Int64(request.generation)),
+                    "revision": .int(Int64(self.axObservations.revision)),
+                    "started_ms": .double(started), "finished_ms": .double(finished),
+                ]) : nil
+                let scroll = self.supportsAXUnchanged && duplicate != nil
+                    ? self.axObservations.unchangedMessage(for: request, table: table) : nil
+                return (true, scan, scroll)
+            }
+            guard proof.0 else { return }
+            if duplicate != nil {
+                // Verification extends hint freshness only. Scroll evidence has
+                // its own narrower contract, never upgrade a click or text ref.
+                if let scan = proof.1 {
+                    self.socketClient.sendAXElements([
+                        "frame_seq": .int(Int64(request.frameSeq)), "table_id": .string(table.tableId),
+                        "target_pid": .int(Int64(target.pid)), "target_bundle_id": .string(target.bundleID),
+                        "scan": scan,
+                    ], kind: .verified)
                 }
-                guard let snapshot, self.stateLock.withLock({ self.axObservations.canPublish(snapshot, for: request) }) else { return }
-                if !self.socketClient.sendAXElements(snapshot.toJSONObject()) {
-                    self.axBuilder.forceNextKeyframe()
-                }
+                if let scroll = proof.2 { self.socketClient.sendAXElements(scroll, kind: .unchanged) }
+                return
+            }
+            var data = table.toJSONObject()
+            data["scan"] = proof.1
+            if !self.socketClient.sendAXElements(data) {
+                self.axBuilder.forceNextKeyframe()
             }
         }
     }

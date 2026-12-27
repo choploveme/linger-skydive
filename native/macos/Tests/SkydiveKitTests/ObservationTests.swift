@@ -585,6 +585,43 @@ final class ObservationTests: XCTestCase {
         XCTAssertFalse(observations.accept(snapshot(13, bundle: "other", pid: 22), for: other))
     }
 
+    func testEventDrivenScanRetainsAnchorAndRejectsInFlightResults() throws {
+        var queue = AXObservationQueue()
+        let first = try XCTUnwrap(queue.enqueue(frameSeq: 1, captureMs: 10, target: foreground))
+        XCTAssertTrue(queue.accept(snapshot(1), for: first))
+        XCTAssertNil(queue.invalidate(pid: 42))
+        XCTAssertNotNil(queue.invalidate(pid: 21))
+        let stale = try XCTUnwrap(queue.beginScan(at: 40))
+        XCTAssertNil(queue.invalidate(pid: 21)) // Coalesced, but still a new generation.
+        let updated = AXSnapshotResult(tableId: "new", frameSeq: 1, targetBundleID: "app", targetPID: 21,
+                                       truncated: false, elements: snapshot(1, label: "Changed").elements)
+        XCTAssertFalse(queue.accept(updated, for: stale))
+        let fresh = try XCTUnwrap(queue.beginScan(at: 50))
+        XCTAssertEqual(fresh.captureMs, 10)
+        XCTAssertTrue(queue.accept(updated, for: fresh))
+        XCTAssertEqual(queue.revision, 2)
+        XCTAssertFalse(queue.dirty)
+        XCTAssertFalse(queue.canPublish(snapshot(1), for: first))
+        queue.reset()
+        XCTAssertNil(queue.beginScan(at: 60))
+        XCTAssertNil(queue.invalidate(pid: 21))
+    }
+
+    func testCoverageCheckCanRefreshAnUnchangedImageWithoutRebindingOldHandles() throws {
+        var queue = AXObservationQueue()
+        let first = try XCTUnwrap(queue.enqueue(frameSeq: 1, captureMs: 10, target: foreground))
+        XCTAssertTrue(queue.accept(snapshot(1), for: first))
+        var same: AXSnapshotResult?
+        XCTAssertFalse(queue.accept(snapshot(1), for: first, recheck: true) { same = $0 })
+        XCTAssertEqual(same?.tableId, "table-1")
+        XCTAssertEqual(queue.revision, 1)
+        let updated = AXSnapshotResult(tableId: "new", frameSeq: 1, targetBundleID: "app", targetPID: 21,
+                                       truncated: false, elements: snapshot(1, label: "Changed").elements)
+        XCTAssertTrue(queue.accept(updated, for: first, recheck: true))
+        XCTAssertEqual(queue.revision, 2)
+        XCTAssertNil(queue.unchangedMessage(for: first, table: updated))
+    }
+
     func testOnlyAnExplicitRefreshCanReplaceALateTableForTheCurrentImage() throws {
         var observations = AXObservationQueue()
         let first = try XCTUnwrap(observations.enqueue(frameSeq: 4, captureMs: 50, target: foreground))

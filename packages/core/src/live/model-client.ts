@@ -7,6 +7,8 @@
  * onto `ModelAdapter.planStream(...)` for non-HTTP adapters (`codex-cli`,
  * `anthropic`, `fake`, or custom in-memory adapters).
  */
+import type { ObservationEvent } from "./types.js";
+import { VisionQueue, type VisionCandidate } from "./vision-queue.js";
 import { randomUUID } from "node:crypto";
 import {
   createModelAdapter,
@@ -123,6 +125,8 @@ export type ContextOverflowRecoveryHandler = (
   | Promise<readonly ChatMessage[] | undefined | void>;
 
 export interface PreencodeFrameOptions {
+  /** Authorized live observation. Requires an exact image receipt. */
+  readonly observation?: boolean;
   readonly signal?: AbortSignal;
   readonly mimeType?: string;
   /** True when post-action settle has completed and the loop is idle waiting on a turn. */
@@ -162,13 +166,14 @@ export interface PreencodeFrameResult {
 
 /**
  * HOL-blocking guard predicate for `POST /v1/vision/preencode`:
- * triggers ONLY when `(a)` idle post-settle OR `(b)` continuous speech >= 450 ms
- * with static screen (`diffRatio < 0.005`), AND server load is not busy (`serverIdle !== false`).
+ * Admit authorized stream samples, settled frames, or static speech windows.
+ * A negative load probe applies to all three.
  */
 export function shouldTriggerPreencode(
   opts: PreencodeFrameOptions = {},
 ): boolean {
   if (opts.serverIdle === false) return false;
+  if (opts.observation === true) return true;
   if (opts.idlePostSettle === true) return true;
   const speechMs = opts.continuousSpeechMs;
   const diffRatio = opts.diffRatio;
@@ -247,6 +252,7 @@ export interface LiveModelStreamHandle extends AsyncIterable<string> {
 }
 
 export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
+  readonly onObservation?: (event: ObservationEvent) => void;
   readonly params?: Partial<LiveParams>;
   readonly sessionId?: string;
   /** Default `X-Skydive-Priority` header sent on interactive model calls (`"foreground"` | `"background"`). */
@@ -1252,6 +1258,52 @@ export class LiveModelClient implements LiveModel {
   readonly #preserveThinkingOption: boolean | undefined;
   readonly #imageDetail: "auto" | "low" | "high" | undefined;
   readonly #defaultPriority: SkydivePriority;
+  readonly #onObservation?: (event: ObservationEvent) => void;
+  readonly #vision = new VisionQueue(async (frame, dataUrl, signal) => {
+    const serverIdle = await this.probeLoadsIdle(signal);
+    if (signal.aborted) return { ok: false, status: "error" };
+    if (serverIdle === false) {
+      this.#onObservation?.("visionBusy");
+      return { ok: false, status: "skipped_busy" };
+    }
+    const result = await this.preencodeFrame(frame.jpeg, {
+      signal,
+      dataUrl,
+      observation: true,
+      priority: "background",
+      serverIdle,
+      sessionId: frame.sessionId,
+      visionShm: frame.visionShm,
+    });
+    if (!signal.aborted)
+      this.#onObservation?.(
+        result.ok
+          ? "visionReady"
+          : result.status === "skipped_busy"
+            ? "visionBusy"
+            : "visionRejected",
+      );
+    return result;
+  });
+
+  offerVisionFrame(frame: VisionCandidate): void {
+    const cfg = this.resolvedConfig;
+    if (
+      cfg.transport !== "http" ||
+      !this.#canUseFrameDedup(cfg) ||
+      !cfg.baseUrl
+    )
+      return;
+    const origin = this.#resolveOriginKey(cfg.baseUrl);
+    if (!origin || this.#disabledPreencodeOrigins.has(origin)) return;
+    this.#onObservation?.("visionOffered");
+    this.#vision.offer(frame);
+  }
+
+  clearVisionFrames(): void {
+    this.#vision.clear();
+  }
+
   readonly #frameDedupClients = new Map<string, FrameDedupClient>();
 
   #endpoints: ResolvedLiveModelConfig[];
@@ -1288,6 +1340,7 @@ export class LiveModelClient implements LiveModel {
     this.#onContextOverflow = options.onContextOverflow;
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
+    this.#onObservation = options.onObservation;
     this.#detectTimeoutMs = Math.max(250, options.detectTimeoutMs ?? 4000);
     const rawReqTimeout =
       options.requestTimeoutMs ?? DEFAULT_LIVE_MODEL_REQUEST_TIMEOUT_MS;
@@ -1335,6 +1388,7 @@ export class LiveModelClient implements LiveModel {
   }
 
   resetToPrimary(): void {
+    if (this.#activeIndex !== 0) this.#resetAllFrameDedupClients();
     this.#activeIndex = 0;
   }
 
@@ -1344,7 +1398,7 @@ export class LiveModelClient implements LiveModel {
       readonly fallbackAdapters?: readonly ModelAdapter[];
     },
   ): ResolvedLiveModelConfig {
-    const prevPrimary = this.#endpoints[0];
+    const prevPrimary = this.resolvedConfig;
     const nextPrimary = resolveLiveModelConfig(input);
     const keepExistingFallbacks =
       input.fallbacks === undefined && input.fallbackAdapters === undefined;
@@ -1873,7 +1927,7 @@ export class LiveModelClient implements LiveModel {
 
   /**
    * Sends a single screenshot frame to `POST {baseUrl}/v1/vision/preencode`
-   * during idle post-settle or static-speech windows (HOL-blocking guard) so
+   * for a background observation or guarded idle/speech warmup so
    * the vision encoder populates its session store ahead of the next turn.
    */
   async preencodeFrame(
@@ -1893,6 +1947,7 @@ export class LiveModelClient implements LiveModel {
           : optsOrSignal;
 
     const hasHolFields =
+      opts.observation !== undefined ||
       opts.idlePostSettle !== undefined ||
       opts.continuousSpeechMs !== undefined ||
       opts.diffRatio !== undefined ||
@@ -2003,6 +2058,8 @@ export class LiveModelClient implements LiveModel {
         ? await postPreencode(buildVisionShmUrl(opts.visionShm!), true)
         : await postPreencode(inlineDataUrl!, false);
 
+      if (combinedSignal.aborted || cfg !== this.resolvedConfig)
+        return { ok: false, status: "error" };
       // Transparent fallback to inline Base64 data URL if SHM rejected/unavailable.
       if (
         usedShm &&
@@ -2060,6 +2117,15 @@ export class LiveModelClient implements LiveModel {
         typeof json?.image_id === "string" && isValidFrameBlobKey(json.image_id)
           ? json.image_id
           : undefined;
+      // A late or unrelated receipt must never authorize a blob reference.
+      if (
+        combinedSignal.aborted ||
+        cfg !== this.resolvedConfig ||
+        (opts.observation &&
+          (json?.status !== "ready" || !localKey || serverImageId !== localKey))
+      ) {
+        return { ok: false, status: "error", httpStatus: res.status };
+      }
       const trackedBytes =
         inlineDataUrl?.length ??
         Math.ceil(((opts.visionShm?.len ?? 0) * 4) / 3) + 23;
@@ -2129,6 +2195,7 @@ export class LiveModelClient implements LiveModel {
   }
 
   #resetAllFrameDedupClients(): void {
+    this.clearVisionFrames();
     for (const client of this.#frameDedupClients.values()) {
       client.reset();
     }
@@ -4015,6 +4082,24 @@ export class LiveModelClient implements LiveModel {
 
       let activeMessages: readonly ChatMessage[] = messages;
       let preparedMessages = this.#applyImageDetail(activeMessages);
+      const lastContent = preparedMessages.at(-1)?.content;
+      if (Array.isArray(lastContent)) {
+        // Only the newest attachment is eligible, never a historical image.
+        for (let i = lastContent.length - 1; i >= 0; i--) {
+          const part: ChatContentPart = lastContent[i]!;
+          if (part.type !== "image_url") continue;
+          if (
+            await this.#vision.join(
+              callState.sessionId,
+              part.image_url.url,
+              signal,
+            )
+          )
+            this.#onObservation?.("visionJoined");
+          signal.throwIfAborted();
+          break;
+        }
+      }
       const initialDedup = this.#compressImagesForDedup(
         cfg,
         preparedMessages,

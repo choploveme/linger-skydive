@@ -5,6 +5,8 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { ObservationStore } from "./observation-store.js";
+import type { VisionCandidate } from "./vision-queue.js";
 import { EventEmitter } from "node:events";
 import {
   FrameRing,
@@ -495,6 +497,7 @@ export class LiveSkydiveHost extends EventEmitter {
   readonly #metrics: LiveMetrics;
   readonly #executor: CompanionExecutor;
   readonly #customExecutor: LiveExecutor | undefined;
+  readonly #observations: ObservationStore;
   readonly #frameStore: LiveFrameStore;
   readonly #modelClient: LiveModelClient;
   readonly #injectedModel: LiveModel | undefined;
@@ -771,6 +774,7 @@ export class LiveSkydiveHost extends EventEmitter {
     };
 
     this.#modelClient = new LiveModelClient({
+      onObservation: (event) => this.#metrics.recordObservation(event),
       params: this.#params,
       settings: this.#settings,
       ...(options.frameDedup !== undefined
@@ -923,6 +927,12 @@ export class LiveSkydiveHost extends EventEmitter {
       options.enableLocalScreenCaptureFallback ??
       (options.transport === undefined && process.platform === "darwin");
 
+    this.#observations = new ObservationStore(this.#clock);
+    this.#frameRing.onClearSensitive(() => {
+      this.#loop.clearObservations();
+      this.#frameStore.reset();
+      this.#executor.invalidateAx();
+    });
     this.#frameStore = new LiveFrameStore({
       params: this.#params,
       metrics: this.#metrics,
@@ -1034,6 +1044,7 @@ export class LiveSkydiveHost extends EventEmitter {
       .join("\n\n");
 
     this.#loop = new LiveLoop({
+      observations: this.#observations,
       model: activeModel,
       executor: this.#wrapExecutorForFastStepGuard(
         this.#customExecutor ?? this.#executor,
@@ -3663,6 +3674,8 @@ export class LiveSkydiveHost extends EventEmitter {
         opts?: LiveModelCallOptions,
       ): Promise<void>;
       probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
+      offerVisionFrame?(frame: VisionCandidate): void;
+      clearVisionFrames?(): void;
       preencodeFrame?(jpegBytes: Uint8Array, opts?: unknown): Promise<unknown>;
     };
     return {
@@ -3836,6 +3849,13 @@ export class LiveSkydiveHost extends EventEmitter {
         ? {
             probeLoadsIdle: (signal?: AbortSignal) =>
               ext.probeLoadsIdle!(signal),
+          }
+        : {}),
+      ...(typeof ext.offerVisionFrame === "function"
+        ? {
+            offerVisionFrame: (frame: VisionCandidate) =>
+              ext.offerVisionFrame!(frame),
+            clearVisionFrames: () => ext.clearVisionFrames?.(),
           }
         : {}),
       ...(typeof ext.preencodeFrame === "function"
@@ -4055,6 +4075,7 @@ export class LiveSkydiveHost extends EventEmitter {
         typeof ext.hasHighConfidenceAxHit === "function"
           ? ext.hasHighConfidenceAxHit(cmd, frame)
           : false,
+      freezeActionBasis: (frame) => baseExecutor.freezeActionBasis?.(frame),
       planExactControl: (goal, frame) => {
         if (this.#customExecutor || !this.#canActOnControl()) return;
         const plan = this.#executor.planExactControl(goal, frame);
@@ -5272,6 +5293,8 @@ export class LiveSkydiveHost extends EventEmitter {
         break;
       }
 
+      case "ax.verified":
+      case "ax.invalidated":
       case "ax.unchanged":
       case "ax.elements": {
         if (
@@ -5290,6 +5313,21 @@ export class LiveSkydiveHost extends EventEmitter {
         ) {
           return;
         }
+        const revisions =
+          this.#negotiatedCapabilities.negotiated.includes("ax_revision_v1");
+        if (msg.type === "ax.verified") {
+          if (revisions && this.#observations.verify(msg.data))
+            this.#metrics.recordObservation("axVerified");
+          break;
+        }
+        if (msg.type === "ax.invalidated") {
+          if (revisions && this.#observations.invalidate(msg.data)) {
+            this.#metrics.recordObservation("axInvalidated");
+            this.#frameRing.invalidateAx();
+            this.#executor.invalidateAx();
+          }
+          break;
+        }
         if (msg.type === "ax.unchanged") {
           if (
             this.#negotiatedCapabilities.negotiated.includes("ax.unchanged_v1")
@@ -5298,6 +5336,10 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           break;
         }
+        if (msg.data.frame_seq < (this.#frameRing.latestAx?.frame_seq ?? 0))
+          break;
+        if (revisions && !this.#observations.recordAx(msg.data)) break;
+        this.#metrics.recordObservation("axScans");
         const sanitizedAx = this.#frameRing.setAxElements(msg.data);
         this.#executor.onAxElements(sanitizedAx);
         break;
@@ -5882,7 +5924,14 @@ export class LiveSkydiveHost extends EventEmitter {
       this.emit("peekFrame", completed);
       return;
     }
-    if (completed.seq === this.#lastIngestedCompanionSeq) return;
+    if (completed.seq <= this.#lastIngestedCompanionSeq) return;
+    const previousCapture = this.#frameStore.latest()?.captureMonotonicMs;
+    if (
+      previousCapture !== undefined &&
+      completed.meta.capture_monotonic_ms !== undefined &&
+      completed.meta.capture_monotonic_ms < previousCapture
+    )
+      return;
     this.#lastIngestedCompanionSeq = completed.seq;
     if (this.#capturePowerState === "active") {
       this.#needsPostWakeInspect = false;
@@ -5938,10 +5987,29 @@ export class LiveSkydiveHost extends EventEmitter {
       !this.#privacyHoldActive &&
       !this.#screenSuspended
     ) {
+      const admission = this.#observations.record(ingested.frame, meta);
+      if (admission === "stale" || admission === "blocked") return;
+      this.#metrics.recordObservation("framesObserved");
+      if (admission === "changed") {
+        this.#loop.clearVisionFrames();
+        this.#executor.invalidateAx();
+        this.#frameRing.invalidateAx();
+      }
       this.#voice.sendVideoFrame(ingested.frame.jpeg, {
         lumaDiffRatio: ingested.diffRatio,
       });
       if (
+        this.#loop.state === "running" ||
+        this.#loop.state === "watching" ||
+        this.#loop.state === "speculative"
+      ) {
+        this.#loop.offerVisionFrame(
+          ingested.frame,
+          meta.verification_cmd_id || meta.last_pointer_marker
+            ? "action"
+            : "active",
+        );
+      } else if (
         this.#speechActiveStartedAtMs !== undefined &&
         this.#voice.isVadActive
       ) {
@@ -5956,6 +6024,7 @@ export class LiveSkydiveHost extends EventEmitter {
           });
         }
       } else if (
+        !this.#loop.streamsVision &&
         this.#loop.state === "idle" &&
         !this.#voice.isVadActive &&
         !this.#voice.hasInFlightStt &&
@@ -5965,6 +6034,8 @@ export class LiveSkydiveHost extends EventEmitter {
           idlePostSettle: true,
         });
       }
+    } else {
+      this.#loop.clearObservations();
     }
     if (ingested.deduplicated) {
       this.#metrics.recordFrameDeduped();
@@ -5990,6 +6061,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#privacyHoldActive = true;
       this.#memory?.setPrivacyHold(true);
       if (enteringHold) {
+        this.#loop.clearObservations();
         this.#releaseSpeechHold();
         this.#voice.handleAudioClear("voice_reconfigure");
       }

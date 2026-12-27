@@ -1021,6 +1021,7 @@ export class CompanionExecutor implements LiveExecutor {
 
   #latestMeta: MediaFrameMetaData | undefined;
   #latestAx: AxElementsData | undefined;
+  #actionBasis: { frame: LiveFrame; ax: AxElementsData } | undefined;
   // One-use local binding. Any new observation invalidates the old reference,
   // even if its producer reused frame sequence, table id and element index.
   #controlBinding: LiveCommand["exactControl"];
@@ -2108,7 +2109,25 @@ export class CompanionExecutor implements LiveExecutor {
     }
   }
 
+  // A second scan can replace a table on the very same capture. Freeze
+  // the observation used for this step before any tokens are dispatched.
+  freezeActionBasis(frame: LiveFrame): void {
+    const ax = this.#latestAx;
+    this.#actionBasis =
+      ax?.scan && ax.frame_seq === frame.companionSeq
+        ? { frame, ax }
+        : undefined;
+  }
+
+  invalidateAx(): void {
+    this.#controlBinding = undefined;
+    this.#latestAx = undefined;
+    this.#scrollMeta = undefined;
+    // Keep historical AX evidence for pre-click target-swap checks.
+  }
+
   invalidateCapture(): void {
+    this.#actionBasis = undefined;
     this.#cancelPendingConfirm("confirm_stale_context");
     this.#flushAllMetaAndAxWaiters();
     this.#lastSecondaryPeekMeta = undefined;
@@ -2156,6 +2175,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   async endTask(): Promise<void> {
+    this.#actionBasis = undefined;
     this.#controlBinding = undefined;
     try {
       this.#cancelPendingConfirm("task_ended");
@@ -4509,8 +4529,12 @@ export class CompanionExecutor implements LiveExecutor {
     gx: number,
     gy: number,
   ): boolean {
-    if (!frame || !this.#latestAx) return false;
-    const capturedAx = this.#axByCompanionSeq.get(frame.companionSeq);
+    if (!frame) return false;
+    const frozen =
+      this.#actionBasis?.frame === frame ? this.#actionBasis.ax : undefined;
+    if (!this.#latestAx)
+      return !!frozen && !!hitTestAxSnapshot(frozen, gx, gy, undefined);
+    const capturedAx = frozen ?? this.#axByCompanionSeq.get(frame.companionSeq);
     if (!capturedAx || capturedAx === this.#latestAx) return false;
     if (
       capturedAx.target_bundle_id !== this.#latestAx.target_bundle_id ||

@@ -668,11 +668,34 @@ struct AXObservationQueue {
 
     private var generation: UInt64 = 0
     private var earliestCaptureMs: Double = 0
-    private var latest: Request?
+    private(set) var latest: Request?
+    private(set) var revision: UInt64 = 0
+    private(set) var dirty = false
+    private(set) var lastScanMs: Double = 0
+
+    // Retain the approved capture anchor. An event racing a tree walk
+    // invalidates that walk even when no new video frame has arrived.
+    mutating func invalidate(pid: pid_t) -> Request? {
+        guard let current = latest, !current.target.background, current.target.pid == pid else { return nil }
+        generation &+= 1
+        latest = Request(frameSeq: current.frameSeq, captureMs: current.captureMs,
+                         target: current.target, generation: generation)
+        let notify = !dirty
+        dirty = true
+        return notify ? latest : nil
+    }
+
+    mutating func beginScan(at now: Double) -> Request? {
+        guard let latest else { return nil }
+        lastScanMs = now
+        return latest
+    }
     private var published: AXSnapshotResult?
 
     mutating func reset(after timeMs: Double = 0) {
         generation &+= 1
+        dirty = false
+        lastScanMs = 0
         earliestCaptureMs = timeMs
         latest = nil
         published = nil
@@ -727,19 +750,28 @@ struct AXObservationQueue {
     }
 
     mutating func accept(_ snapshot: AXSnapshotResult, for request: Request, force: Bool = false,
+                         recheck: Bool = false,
                          onDuplicate: (AXSnapshotResult) -> Void = { _ in }) -> Bool {
         guard request.generation == generation,
               request.frameSeq == snapshot.frameSeq,
               request.target.bundleID == snapshot.targetBundleID,
               request.target.pid == snapshot.targetPID else { return false }
+        let changed = published.map {
+            $0.targetPID != snapshot.targetPID || $0.truncated != snapshot.truncated ||
+                $0.arrivedFrom != snapshot.arrivedFrom || $0.selectedText != snapshot.selectedText ||
+                $0.elements != snapshot.elements
+        } ?? true
         if let published {
             // The browser can update its controls after painting. A fresh scan
             // may replace the table only on the still-current observation.
-            let refresh = force && request == latest && snapshot.tableId != published.tableId
+            if recheck && !changed && !force && !dirty && request == latest && snapshot.frameSeq == published.frameSeq {
+                onDuplicate(published)
+                return false
+            }
+            let refresh = (force || dirty || (recheck && changed)) && request == latest && snapshot.tableId != published.tableId
             guard snapshot.frameSeq > published.frameSeq ||
                   (snapshot.frameSeq == published.frameSeq && refresh) else { return false }
-            if !force && published.targetPID == snapshot.targetPID && published.truncated == snapshot.truncated &&
-                published.arrivedFrom == snapshot.arrivedFrom && published.elements == snapshot.elements {
+            if !force && !dirty && !changed {
                 // Re-publish a newly scanned, current toolbar table even if
                 // its state did not change. Never re-stamp the old handles.
                 guard request == latest, !request.target.background, !snapshot.truncated,
@@ -749,6 +781,8 @@ struct AXObservationQueue {
                 }
             }
         }
+        if changed { revision &+= 1 }
+        dirty = false
         published = snapshot
         return true
     }

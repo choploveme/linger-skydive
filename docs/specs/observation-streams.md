@@ -1,0 +1,69 @@
+# Live observation streams
+
+A live request takes a snapshot of available input at a step boundary. New
+observations continue to arrive during generation and are eligible for the next
+step. The executor can use later observations to reject an outdated action.
+An in-flight chat request keeps its original input.
+
+## Screenshots
+
+The existing companion capture, exclusion checks, JPEG scaling and SHM path
+remain in place. The host records admitted observations before returning from
+pixel deduplication. A repeat can advance the companion sequence and native
+capture clock while retaining the same image sequence. `waitFresh` accepts
+that observation. `waitChangedAfter` additionally requires a different image
+sequence. Both support cancellation.
+
+The observation store retains up to 16 recent frame references under a 12 MiB
+budget, always retaining the newest frame. The host discards incompatible
+history on a change of target, geometry, display, generation or exclusion
+epoch. A normal single-frame step can advance to a newer compatible frame
+before constructing its prompt and action basis. Motion sequences, crops and
+already committed voice attachments keep their own provenance.
+
+## Accessibility on macOS
+
+Peers negotiate `ax_revision_v1`. The latest approved capture anchors the
+target and window permissions. Observer events can invalidate and refresh a
+foreground tree while the image stays unchanged. Value events coalesce over
+40 ms. While the task or microphone is active, a missed-notification check
+becomes due after 2 s with full subscription coverage or 500 ms otherwise.
+Scans run serially, with one pending wakeup. An event during a scan invalidates
+its result.
+
+| Message | Effect |
+| --- | --- |
+| `ax.invalidated` | Retire the prior generation and its control binding. |
+| `ax.elements` | Publish a sanitized table, scan ID, semantic revision, generation and native monotonic interval. |
+| `ax.verified` | Refresh hints for the same verified table and revision. The original handles keep their frame number. |
+| `ax.unchanged` | Preserve the existing scroll-only geometry proof. |
+
+Legacy peers retain frame-based AX delivery. Ordinary Fast steps wait zero
+milliseconds for AX. Hints contain only fixed state labels from a recent,
+complete table. A changed image can use hints if the same identified target
+was scanned across its capture time and the scan took at most 250 ms. Click
+and typing bindings retain the existing stricter checks. A step freezes the
+original table for target comparison even if another scan arrives for the
+same screenshot.
+
+## Vision pre-encoding
+
+The host offers frames during active tasks, speculative and watch runs,
+eligible speech windows and the existing post-task warmup. Private HTTP
+OpenAI-chat readers need explicit or detected frame deduplication support.
+The client keeps one running encode, one recent priority candidate and the
+latest ordinary candidate. Normal sampling starts at 350 ms and backs off
+to 2.8 s on busy or failed attempts. A successful encode resets the interval.
+There is no periodic upload of a stationary desktop.
+
+The existing reader owns embeddings. The host accepts a streaming pre-encode
+receipt only for `ready` and the exact image ID. A foreground request can
+join a running upload of the same bytes and session for up to 12 ms. It
+otherwise proceeds through normal image transport. The existing session
+blob cache, inline or SHM fallback and HTTP 409 recovery still apply.
+
+The full-duplex runtime snapshot exposes `observations` counters for captures,
+AX publications, verification, invalidation, hints, vision offers, busy
+responses, ready receipts, rejections and joins. A ready receipt confirms
+pre-encoding at that point in time. Only reader-side metrics can establish
+a subsequent GPU cache hit.

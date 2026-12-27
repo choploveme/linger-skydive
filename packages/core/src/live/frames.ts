@@ -311,6 +311,7 @@ export interface LiveFrameStoreOptions {
 interface FreshFrameWaiter {
   readonly afterTs: number;
   readonly wakeOnAnyArrival?: boolean;
+  readonly changedFromSeq?: number;
   readonly resolve: (result: LiveFreshFrameResult) => void;
   readonly timer: ReturnType<typeof setTimeout>;
 }
@@ -2107,22 +2108,59 @@ export class LiveFrameStore implements LiveFrameSource {
   waitFresh(
     afterTs: number,
     timeoutMs: number = this.#params.postActionFreshTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<LiveFreshFrameResult> {
+    return this.#waitObservation(afterTs, timeoutMs, signal);
+  }
+
+  /** A newer capture can contain identical bytes. Only wait for different
+   * content when specifically requested, never to prove an action succeeded. */
+  waitChangedAfter(
+    frame: LiveFrame,
+    afterTs: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<LiveFreshFrameResult> {
+    return this.#waitObservation(afterTs, timeoutMs, signal, frame.seq);
+  }
+
+  #waitObservation(
+    afterTs: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+    changedFromSeq?: number,
+  ): Promise<LiveFreshFrameResult> {
+    if (signal?.aborted) return Promise.resolve({ fresh: false });
     const current = this.#latestFrame;
-    if (current && isFrameFreshAfter(current, afterTs)) {
+    if (
+      current &&
+      current.seq !== changedFromSeq &&
+      isFrameFreshAfter(current, afterTs)
+    ) {
       return Promise.resolve({ frame: current, fresh: true });
     }
-
-    const boundedTimeout = Math.max(1, Math.round(timeoutMs));
     return new Promise<LiveFreshFrameResult>((resolve) => {
+      const cancel = () => {
+        this.#waiters.delete(waiter);
+        clearTimeout(waiter.timer);
+        waiter.resolve({ fresh: false });
+      };
       const waiter: FreshFrameWaiter = {
         afterTs,
-        resolve,
-        timer: setTimeout(() => {
-          this.#waiters.delete(waiter);
-          resolve({ frame: this.#latestFrame, fresh: false });
-        }, boundedTimeout),
+        changedFromSeq,
+        resolve: (result) => {
+          signal?.removeEventListener("abort", cancel);
+          resolve(result);
+        },
+        timer: setTimeout(
+          () => {
+            this.#waiters.delete(waiter);
+            waiter.resolve({ frame: this.#latestFrame, fresh: false });
+          },
+          Math.max(1, Math.round(timeoutMs)),
+        ),
       };
+      signal?.addEventListener("abort", cancel, { once: true });
       this.#waiters.add(waiter);
     });
   }
@@ -2784,7 +2822,8 @@ export class LiveFrameStore implements LiveFrameSource {
     for (const waiter of [...this.#waiters]) {
       if (
         waiter.wakeOnAnyArrival === true ||
-        isFrameFreshAfter(frame, waiter.afterTs)
+        (frame.seq !== waiter.changedFromSeq &&
+          isFrameFreshAfter(frame, waiter.afterTs))
       ) {
         clearTimeout(waiter.timer);
         this.#waiters.delete(waiter);

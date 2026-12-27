@@ -55,7 +55,11 @@ export interface LiveFreshFrameResult {
 
 export interface LiveFrameSource {
   latest(): LiveFrame | undefined;
-  waitFresh(afterTs: number, timeoutMs: number): Promise<LiveFreshFrameResult>;
+  waitFresh(
+    afterTs: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<LiveFreshFrameResult>;
   capture(): Promise<LiveFrame | undefined>;
   /**
    * Optional signal-aware, low-timeout live frame probe for `t_exec` NOCA
@@ -136,6 +140,7 @@ export interface LiveActionResult {
 }
 
 export interface LiveExecutor {
+  freezeActionBasis?(frame: LiveFrame): void;
   planExactControl?(
     goal: string,
     frame: LiveFrame,
@@ -324,7 +329,20 @@ export type LiveCounterName =
   | "evictions"
   | "prefills";
 
+export type ObservationEvent =
+  | "framesObserved"
+  | "axScans"
+  | "axVerified"
+  | "axInvalidated"
+  | "axHints"
+  | "visionOffered"
+  | "visionBusy"
+  | "visionReady"
+  | "visionRejected"
+  | "visionJoined";
+
 export interface LiveMetricsSink {
+  recordObservation?(event: ObservationEvent): void;
   increment(counter: LiveCounterName, by?: number): void;
   recordUsage?(usage: Usage): void;
   recordTtft?(ms: number): void;

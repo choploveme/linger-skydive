@@ -54,6 +54,7 @@ public enum SkydiveProtocolConstants {
         "timed_key_hold",
         "speech_hold_v2",
         "ax.unchanged_v1",
+        "ax_revision_v1",
         "speech_gate_ts_v1",
         "voice.partial_stop_v1",
         "safety_guardian_v1",

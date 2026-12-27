@@ -1116,10 +1116,14 @@ export class FrameRing {
     return this.#strippedSecureIndices.has(index);
   }
 
-  clearSensitive(): void {
-    this.#frames.length = 0;
+  invalidateAx(): void {
     this.#latestAx = undefined;
     this.#strippedSecureIndices.clear();
+  }
+
+  clearSensitive(): void {
+    this.#frames.length = 0;
+    this.invalidateAx();
     this.#maxSeenSeq = 0;
     this.#maxEvictedSeq = 0;
     for (const listener of this.#clearSensitiveListeners) {

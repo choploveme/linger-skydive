@@ -8,6 +8,8 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
+import type { ObservationStore } from "./observation-store.js";
+import type { VisionCandidate } from "./vision-queue.js";
 import { randomUUID } from "node:crypto";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import {
@@ -138,6 +140,7 @@ export interface LiveLoopOptions {
   readonly model: LiveModel;
   readonly executor: LiveExecutor;
   readonly frames: LiveFrameSource;
+  readonly observations?: ObservationStore;
   readonly os?: LiveTargetOs;
   readonly customInstructions?: string;
   readonly systemPrompt?: string;
@@ -216,6 +219,8 @@ interface ExtendedLiveModel extends LiveModel {
     options?: LiveModelCallOptions,
   ): Promise<void>;
   probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
+  offerVisionFrame?(frame: VisionCandidate): void;
+  clearVisionFrames?(): void;
   preencodeFrame?(
     jpegBytes: Uint8Array,
     opts?: {
@@ -477,6 +482,7 @@ export class LiveLoop {
   #model: LiveModel;
   readonly #executor: LiveExecutor;
   readonly #frames: LiveFrameSource;
+  readonly #observations: ObservationStore | undefined;
   readonly #params: LiveParams;
   readonly #ledger: LiveLedger;
   readonly #history: LiveHistory;
@@ -564,6 +570,7 @@ export class LiveLoop {
     this.#model = options.model;
     this.#executor = options.executor;
     this.#frames = options.frames;
+    this.#observations = options.observations;
     this.#params = resolveLiveParams(options.params);
     this.#clock = options.clock ?? Date.now;
     this.#monotonicClock =
@@ -677,6 +684,7 @@ export class LiveLoop {
   setSessionId(sessionId: string): void {
     const trimmed = sessionId.trim();
     if (trimmed) {
+      if (trimmed !== this.#sessionId) this.clearObservations();
       this.#sessionId = trimmed;
     }
   }
@@ -836,6 +844,7 @@ export class LiveLoop {
   }
 
   setModel(model: LiveModel): void {
+    this.clearVisionFrames();
     this.#model = model;
     this.#slowGear.setModel(this.#createSessionBoundModel(model));
     this.#maxModelLenChecked = false;
@@ -1023,7 +1032,11 @@ export class LiveLoop {
             continuousSpeechMs: update.continuousSpeechMs,
             diffRatio: update.ratio ?? 0,
           });
-        } else if (this.#state === "idle" && this.#lastActionFinishedAt > 0) {
+        } else if (
+          !this.streamsVision &&
+          this.#state === "idle" &&
+          this.#lastActionFinishedAt > 0
+        ) {
           void this.maybePreencodeIdleFrame(frame, { idlePostSettle: true });
         }
       }
@@ -1288,9 +1301,44 @@ export class LiveLoop {
     void this.stop("wake_refresh");
   }
 
+  clearVisionFrames(): void {
+    this.#cancelPreencode();
+    (this.#model as ExtendedLiveModel).clearVisionFrames?.();
+  }
+
+  clearObservations(): void {
+    this.#observations?.clear();
+    this.clearVisionFrames();
+    this.#lastCommittedFrame = undefined;
+    this.#liveFrames = [];
+  }
+
+  get streamsVision(): boolean {
+    return (
+      !!this.#observations &&
+      typeof (this.#model as ExtendedLiveModel).offerVisionFrame === "function"
+    );
+  }
+
+  offerVisionFrame(frame: LiveFrame, reason: VisionCandidate["reason"]): void {
+    if (
+      this.#closed ||
+      frame.secureInput ||
+      !this.#observations?.contains(frame) ||
+      this.#state === "stopping"
+    )
+      return;
+    (this.#model as ExtendedLiveModel).offerVisionFrame?.({
+      sessionId: this.#sessionId,
+      jpeg: frame.jpeg,
+      reason,
+      visionShm: this.#frames.getVisionShm?.(frame),
+    });
+  }
+
   async stop(reason = "user_stop"): Promise<void> {
     this.#cancelPrefill();
-    this.#cancelPreencode();
+    this.clearObservations();
     this.#cancelAotCompaction();
     this.#dropQueuedPartial("cancelled", reason);
     this.softPause(false);
@@ -1315,7 +1363,7 @@ export class LiveLoop {
 
   clearMemory(): void {
     this.#cancelPrefill();
-    this.#cancelPreencode();
+    this.clearObservations();
     this.#cancelAotCompaction();
     this.#ledger.reset();
     this.#history.clear();
@@ -1336,7 +1384,7 @@ export class LiveLoop {
     if (this.#closed) return;
     this.#closed = true;
     this.#cancelPrefill();
-    this.#cancelPreencode();
+    this.clearObservations();
     this.#cancelAotCompaction();
     this.#dropQueuedPartial("cancelled", "closed");
     this.softPause(false);
@@ -2332,6 +2380,17 @@ export class LiveLoop {
       const drainedNotes = this.#drainLiveNotes();
       const effectiveGoal = resolveEffectiveGoal();
 
+      // Freeze one observation for both prompt dimensions and command evidence.
+      // Preserve ROI, motion sequences and already-committed voice attachments.
+      if (
+        this.#observations &&
+        currentFrame &&
+        pendingFrames.length === 1 &&
+        pendingFrames[0] === currentFrame
+      ) {
+        currentFrame = this.#observations.select(currentFrame);
+        pendingFrames = [currentFrame];
+      }
       const msSinceLastAction = this.msSinceLastAction;
       const baseFrameDims =
         pendingFrames.length > 0
@@ -2744,7 +2803,10 @@ export class LiveLoop {
         const companionAlreadyDeliveredFreshFrame =
           succeededGuiResults.length > 0 &&
           latestBeforeWait !== undefined &&
-          latestBeforeWait.seq > preStepLatestSeq &&
+          (latestBeforeWait.seq > preStepLatestSeq ||
+            (currentFrame &&
+              latestBeforeWait.seq === currentFrame.seq &&
+              latestBeforeWait.companionSeq > currentFrame.companionSeq)) &&
           (lastGui.settledFrameSeq !== undefined && lastGui.settledFrameSeq > 0
             ? latestBeforeWait.companionSeq >= lastGui.settledFrameSeq
             : isOpenCommand
@@ -2779,6 +2841,7 @@ export class LiveLoop {
           const freshRes = await this.#frames.waitFresh(
             freshAfterTs,
             Math.min(80, this.#params.postActionFreshTimeoutMs),
+            signal,
           );
           if (freshRes.frame && freshRes.fresh) {
             postFrame = freshRes.frame;
@@ -2806,6 +2869,7 @@ export class LiveLoop {
           const freshRes = await this.#frames.waitFresh(
             freshAfterTs,
             this.#params.postActionFreshTimeoutMs,
+            signal,
           );
           if (freshRes.frame) {
             postFrame = freshRes.frame;
@@ -3476,21 +3540,35 @@ export class LiveLoop {
       frameToLedgerImage(frame, this.#frames.getVisionShm?.(frame)),
     );
 
+    if (input.executionFrame)
+      this.#executor.freezeActionBasis?.(input.executionFrame);
+    const axHint =
+      input.executionFrame &&
+      !input.localCommand &&
+      safeFrames.at(-1) === input.executionFrame
+        ? this.#observations?.hint(
+            input.executionFrame,
+            this.#lastActionFinishedAt,
+          )
+        : undefined;
+    if (axHint) this.#metrics?.recordObservation?.("axHints");
+    const userText = axHint ? input.userText + "\n" + axHint : input.userText;
+
     let requestMessages: ChatMessage[];
     if (input.ephemeral) {
       const extraTokens =
-        estimateLiveTextTokens(input.userText) +
+        estimateLiveTextTokens(userText) +
         images.length * this.#params.imageTokenEstimate;
       if (this.#ledger.evictIfNeeded(extraTokens)) {
         this.#metrics?.increment("evictions");
       }
       requestMessages = this.#ledger.messagesWithEphemeralUser(
-        input.userText,
+        userText,
         images,
         handle.kind,
       );
     } else {
-      this.#ledger.appendUser(input.userText, images, input.appendOptions);
+      this.#ledger.appendUser(userText, images, input.appendOptions);
       if (safeFrames.length > 0) {
         this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
       }
@@ -5548,6 +5626,10 @@ export class LiveLoop {
       return false;
     }
 
+    if (this.streamsVision) {
+      this.offerVisionFrame(frame, isStaticSpeech ? "speech" : "settled");
+      return true;
+    }
     this.#cancelPreencode();
     const ac = new AbortController();
     this.#preencodeAbort = ac;

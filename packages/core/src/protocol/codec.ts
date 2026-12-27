@@ -765,6 +765,18 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
+    case "ax.invalidated":
+      assertFields(
+        isNonNegativeSafeInt(d.frame_seq) &&
+          isNonNegativeSafeInt(d.ax_generation) &&
+          isNonNegativeSafeInt(d.target_pid) &&
+          d.target_pid > 1 &&
+          isNonEmptyString(d.target_bundle_id),
+        env.type,
+        "requires a capture anchor, generation and owner",
+      );
+      return env as unknown as CompanionToHostMessage;
+
     case "ax.unchanged":
       assertFields(
         isNonEmptyString(d.table_id) &&
@@ -779,7 +791,35 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
+    case "ax.verified":
     case "ax.elements": {
+      const scan = d.scan as Record<string, unknown> | undefined;
+      assertFields(
+        scan === undefined ||
+          (!!scan &&
+            isNonNegativeSafeInt(scan.id) &&
+            isNonNegativeSafeInt(scan.revision) &&
+            isNonNegativeSafeInt(scan.generation) &&
+            isFiniteNumber(scan.started_ms) &&
+            scan.started_ms >= 0 &&
+            isFiniteNumber(scan.finished_ms) &&
+            scan.finished_ms >= scan.started_ms),
+        env.type,
+        "invalid AX scan interval or revision",
+      );
+      if (env.type === "ax.verified") {
+        assertFields(
+          scan !== undefined &&
+            isNonEmptyString(d.table_id) &&
+            isNonNegativeSafeInt(d.frame_seq) &&
+            isNonNegativeSafeInt(d.target_pid) &&
+            d.target_pid > 1 &&
+            isNonEmptyString(d.target_bundle_id),
+          env.type,
+          "requires an AX scan, table and owner",
+        );
+        return env as unknown as CompanionToHostMessage;
+      }
       assertFields(
         typeof d.table_id === "string" &&
           (d.arrived_from === undefined ||
