@@ -31,12 +31,12 @@ becomes due after 2 s with full subscription coverage or 500 ms otherwise.
 Scans run serially, with one pending wakeup. An event during a scan invalidates
 its result.
 
-| Message | Effect |
-| --- | --- |
-| `ax.invalidated` | Retire the prior generation and its control binding. |
-| `ax.elements` | Publish a sanitized table, scan ID, semantic revision, generation and native monotonic interval. |
-| `ax.verified` | Refresh hints for the same verified table and revision. The original handles keep their frame number. |
-| `ax.unchanged` | Preserve the existing scroll-only geometry proof. |
+| Message          | Effect                                                                                                |
+| ---------------- | ----------------------------------------------------------------------------------------------------- |
+| `ax.invalidated` | Retire the prior generation and its control binding.                                                  |
+| `ax.elements`    | Publish a sanitized table, scan ID, semantic revision, generation and native monotonic interval.      |
+| `ax.verified`    | Refresh hints for the same verified table and revision. The original handles keep their frame number. |
+| `ax.unchanged`   | Preserve the existing scroll-only geometry proof.                                                     |
 
 Legacy peers retain frame-based AX delivery. Ordinary Fast steps wait zero
 milliseconds for AX. Hints contain only fixed state labels from a recent,
@@ -58,6 +58,21 @@ arrival at least 450 ms after the previous start, or flushes the latest
 candidate after 180 ms of quiet. A transition to low motion (less than 0.5%
 grid change) restores fast sampling for one frame. Action verification and
 eligible speech take priority without interrupting a running encode.
+
+A preflight target check still enters the observation store and the normal
+action safety checks. Its request ID starts with `preflight-`. The host skips
+speculative uploads for these checks and duplicate ordinary captures, while
+explicit verification frames and landing markers still take priority. Before
+a queued encode starts, the client also checks the foreground transport's
+session-specific confirmed blob cache. Skipping an upload never creates a
+vision-ready receipt.
+
+After a successful GUI action without a native settled frame, a capable reader
+can start one pixel-free load check in parallel with capture. The next action
+frame can use the check once within 125 ms of its start, including the first
+ordinary update after keyboard input. A new call, invalidation, reader change
+or session mismatch prevents reusing that check. A negative response still
+blocks the upload. This adds no sleep to capture, verification or inference.
 
 Busy and failed attempts back off from 700 ms to 2.8 s. When foreground
 inference ends, the client can recheck the latest candidate for that session

@@ -1,5 +1,8 @@
 import { computeFrameBlobKey } from "../models/frame-dedup.js";
-import type { VisionShmDescriptor } from "../protocol/types.js";
+import type {
+  MediaFrameMetaData,
+  VisionShmDescriptor,
+} from "../protocol/types.js";
 import type { PreencodeFrameResult } from "./model-client.js";
 
 export interface VisionCandidate {
@@ -7,6 +10,20 @@ export interface VisionCandidate {
   readonly sessionId: string;
   readonly visionShm?: VisionShmDescriptor;
   readonly reason: "active" | "stable" | "action" | "speech" | "settled";
+}
+
+export const PREFLIGHT_CAPTURE_PREFIX = "preflight-";
+
+// A safety inspection must update the action basis, but encoding it competes
+// with the action it guards. Explicit verification still takes priority.
+export function captureVisionReason(
+  meta: MediaFrameMetaData,
+  { deduplicated, diffRatio }: { deduplicated: boolean; diffRatio: number },
+): VisionCandidate["reason"] | undefined {
+  if (meta.verification_cmd_id || meta.last_pointer_marker) return "action";
+  if (deduplicated || meta.request_id?.startsWith(PREFLIGHT_CAPTURE_PREFIX))
+    return undefined;
+  return diffRatio < 0.005 ? "stable" : "active";
 }
 
 // Capture normally publishes changed frames at up to 8 fps. Follow short
@@ -49,7 +66,12 @@ export class VisionQueue {
   constructor(
     private readonly encode: Encode,
     private readonly clock = Date.now,
+    private readonly confirmed?: (sessionId: string, key: string) => boolean,
   ) {}
+
+  get canPrimeAction(): boolean {
+    return !this.#running && !this.#keyframe && this.clock() >= this.#retryAt;
+  }
 
   offer(frame: VisionCandidate): void {
     const offered = this.clock();
@@ -172,8 +194,14 @@ export class VisionQueue {
     if (!frame || now - frame.offered > 3000) return;
     const dataUrl =
       "data:image/jpeg;base64," + Buffer.from(frame.jpeg).toString("base64");
-    const key = frame.sessionId + "/" + computeFrameBlobKey(dataUrl);
-    if ((this.#ready.get(key) ?? 0) > now) {
+    const blob = computeFrameBlobKey(dataUrl);
+    const key = frame.sessionId + "/" + blob;
+    // The foreground transport can confirm an image while it is queued.
+    // Skip redundant work without manufacturing a vision-ready receipt.
+    if (
+      (this.#ready.get(key) ?? 0) > now ||
+      this.confirmed?.(frame.sessionId, blob)
+    ) {
       this.#schedule();
       return;
     }

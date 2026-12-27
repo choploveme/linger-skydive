@@ -220,6 +220,7 @@ interface ExtendedLiveModel extends LiveModel {
   ): Promise<void>;
   probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
   offerVisionFrame?(frame: VisionCandidate): void;
+  prepareActionVision?(sessionId: string): void;
   clearVisionFrames?(): void;
   preencodeFrame?(
     jpegBytes: Uint8Array,
@@ -4072,6 +4073,19 @@ export class LiveLoop {
         );
         if (!res.preempted) {
           this.#recordActionFinished(res.finishedAt);
+        }
+
+        if (
+          res.ok &&
+          !res.preempted &&
+          !signal.aborted &&
+          this.streamsVision &&
+          isLiveGuiCommand(effectiveCmd) &&
+          !res.settledFrameSeq
+        ) {
+          (this.#model as ExtendedLiveModel).prepareActionVision?.(
+            this.#sessionId,
+          );
         }
 
         const rawInferred = res.landing

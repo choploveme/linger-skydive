@@ -149,6 +149,8 @@ export interface PreencodeFrameOptions {
   readonly visionShm?: VisionShmDescriptor;
 }
 
+const ACTION_PROBE_MAX_AGE_MS = 125;
+
 export interface PreencodeFrameResult {
   readonly ok: boolean;
   readonly status:
@@ -1261,48 +1263,116 @@ export class LiveModelClient implements LiveModel {
   readonly #imageDetail: "auto" | "low" | "high" | undefined;
   readonly #defaultPriority: SkydivePriority;
   readonly #onObservation?: (event: ObservationEvent) => void;
-  readonly #vision = new VisionQueue(async (frame, dataUrl, signal) => {
-    const serverIdle = await this.probeLoadsIdle(signal);
-    if (signal.aborted) return { ok: false, status: "error" };
-    if (serverIdle === false) {
-      this.#onObservation?.("visionBusy");
-      return { ok: false, status: "skipped_busy" };
-    }
-    const result = await this.preencodeFrame(frame.jpeg, {
-      signal,
-      dataUrl,
-      observation: true,
-      priority: "background",
-      serverIdle,
-      sessionId: frame.sessionId,
-      visionShm: frame.visionShm,
-    });
-    if (!signal.aborted)
-      this.#onObservation?.(
-        result.ok
-          ? "visionReady"
-          : result.status === "skipped_busy"
-            ? "visionBusy"
-            : "visionRejected",
-      );
-    return result;
-  });
+  #actionProbe?: {
+    sessionId: string;
+    started: number;
+    controller: AbortController;
+    result: Promise<boolean | undefined>;
+  };
+  readonly #vision = new VisionQueue(
+    async (frame, dataUrl, signal) => {
+      const probe =
+        frame.reason === "action"
+          ? this.#takeActionProbe(frame.sessionId)
+          : undefined;
+      if (probe)
+        signal.addEventListener("abort", () => probe.controller.abort(), {
+          once: true,
+        });
+      const serverIdle = await (probe?.result ?? this.probeLoadsIdle(signal));
+      if (signal.aborted) return { ok: false, status: "error" };
+      if (serverIdle === false) {
+        this.#onObservation?.("visionBusy");
+        return { ok: false, status: "skipped_busy" };
+      }
+      const result = await this.preencodeFrame(frame.jpeg, {
+        signal,
+        dataUrl,
+        observation: true,
+        priority: "background",
+        serverIdle,
+        sessionId: frame.sessionId,
+        visionShm: frame.visionShm,
+      });
+      if (!signal.aborted)
+        this.#onObservation?.(
+          result.ok
+            ? "visionReady"
+            : result.status === "skipped_busy"
+              ? "visionBusy"
+              : "visionRejected",
+        );
+      return result;
+    },
+    Date.now,
+    (sessionId, key) =>
+      this.#frameDedupClients.get(sessionId)?.hasKey(key) ?? false,
+  );
 
-  offerVisionFrame(frame: VisionCandidate): void {
+  #canOfferVision(): boolean {
     const cfg = this.resolvedConfig;
     if (
       cfg.transport !== "http" ||
       !this.#canUseFrameDedup(cfg) ||
       !cfg.baseUrl
     )
-      return;
+      return false;
     const origin = this.#resolveOriginKey(cfg.baseUrl);
-    if (!origin || this.#disabledPreencodeOrigins.has(origin)) return;
+    return !!origin && !this.#disabledPreencodeOrigins.has(origin);
+  }
+
+  // Overlap the load check (no pixels) with post-action capture. A result is
+  // single use, scoped to the reader/session and valid for one capture tick.
+  prepareActionVision(sessionId: string): void {
+    if (
+      this.#activeCalls ||
+      !this.#canOfferVision() ||
+      !this.#vision.canPrimeAction
+    )
+      return;
+    this.#discardActionProbe();
+    const controller = new AbortController();
+    this.#actionProbe = {
+      sessionId,
+      started: performance.now(),
+      controller,
+      result: this.probeLoadsIdle(controller.signal),
+    };
+  }
+
+  #discardActionProbe(): void {
+    this.#actionProbe?.controller.abort();
+    this.#actionProbe = undefined;
+  }
+
+  #takeActionProbe(sessionId: string) {
+    const probe = this.#actionProbe;
+    if (
+      !probe ||
+      probe.sessionId !== sessionId ||
+      performance.now() - probe.started > ACTION_PROBE_MAX_AGE_MS
+    ) {
+      this.#discardActionProbe();
+      return undefined;
+    }
+    this.#actionProbe = undefined;
+    return probe;
+  }
+
+  offerVisionFrame(frame: VisionCandidate): void {
+    if (!this.#canOfferVision()) return;
     this.#onObservation?.("visionOffered");
-    this.#vision.offer(frame);
+    // Keyboard actions do not normally carry a pointer landing marker.
+    const postAction =
+      this.#actionProbe?.sessionId === frame.sessionId &&
+      performance.now() - this.#actionProbe.started <=
+        ACTION_PROBE_MAX_AGE_MS &&
+      (frame.reason === "active" || frame.reason === "stable");
+    this.#vision.offer(postAction ? { ...frame, reason: "action" } : frame);
   }
 
   clearVisionFrames(): void {
+    this.#discardActionProbe();
     this.#vision.clear();
   }
 
@@ -1501,6 +1571,7 @@ export class LiveModelClient implements LiveModel {
     const iterate = async function* (
       client: LiveModelClient,
     ): AsyncIterable<string> {
+      client.#discardActionProbe();
       client.#activeCalls += 1;
       if (client.#activeCalls === 1) {
         client.#lastTtftMs = undefined;
@@ -1606,6 +1677,7 @@ export class LiveModelClient implements LiveModel {
       options,
       this.#defaultPriority,
     );
+    this.#discardActionProbe();
     this.#activeCalls += 1;
     if (this.#activeCalls === 1) {
       this.#lastTtftMs = undefined;

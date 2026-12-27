@@ -6,7 +6,11 @@
 
 import { randomUUID } from "node:crypto";
 import { ObservationStore } from "./observation-store.js";
-import type { VisionCandidate } from "./vision-queue.js";
+import {
+  PREFLIGHT_CAPTURE_PREFIX,
+  captureVisionReason,
+  type VisionCandidate,
+} from "./vision-queue.js";
 import { EventEmitter } from "node:events";
 import {
   FrameRing,
@@ -2142,7 +2146,10 @@ export class LiveSkydiveHost extends EventEmitter {
     this.wakeCapture(reason);
     if (this.#server.isClientConnected && !this.#privacyHoldActive) {
       this.#server.sendJson("computer.inspect.request", {
-        request_id: randomUUID(),
+        request_id:
+          reason === "preflight_target_check"
+            ? `${PREFLIGHT_CAPTURE_PREFIX}${randomUUID()}`
+            : randomUUID(),
         tier: "standard",
       });
     }
@@ -3675,6 +3682,7 @@ export class LiveSkydiveHost extends EventEmitter {
       ): Promise<void>;
       probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
       offerVisionFrame?(frame: VisionCandidate): void;
+      prepareActionVision?(sessionId: string): void;
       clearVisionFrames?(): void;
       preencodeFrame?(jpegBytes: Uint8Array, opts?: unknown): Promise<unknown>;
     };
@@ -3855,6 +3863,8 @@ export class LiveSkydiveHost extends EventEmitter {
         ? {
             offerVisionFrame: (frame: VisionCandidate) =>
               ext.offerVisionFrame!(frame),
+            prepareActionVision: (sessionId: string) =>
+              ext.prepareActionVision?.(sessionId),
             clearVisionFrames: () => ext.clearVisionFrames?.(),
           }
         : {}),
@@ -6006,14 +6016,8 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#loop.state === "watching" ||
         this.#loop.state === "speculative"
       ) {
-        this.#loop.offerVisionFrame(
-          ingested.frame,
-          meta.verification_cmd_id || meta.last_pointer_marker
-            ? "action"
-            : ingested.diffRatio < 0.005
-              ? "stable"
-              : "active",
-        );
+        const reason = captureVisionReason(meta, ingested);
+        if (reason) this.#loop.offerVisionFrame(ingested.frame, reason);
       } else if (
         this.#speechActiveStartedAtMs !== undefined &&
         this.#voice.isVadActive

@@ -7,7 +7,11 @@ import { LiveLoop } from "./loop.js";
 import { ObservationStore } from "./observation-store.js";
 import { LiveModelClient, type PreencodeFrameResult } from "./model-client.js";
 import type { LiveFrame } from "./types.js";
-import { VisionQueue, type VisionCandidate } from "./vision-queue.js";
+import {
+  captureVisionReason,
+  VisionQueue,
+  type VisionCandidate,
+} from "./vision-queue.js";
 
 function frame(id: number, seq = id): LiveFrame {
   return {
@@ -260,6 +264,133 @@ describe("admitted observations", () => {
 });
 
 describe("asynchronous vision sampling", () => {
+  it("leaves preflight and repeated images out of the queue without dropping verification", () => {
+    const check = { ...meta(1), request_id: "preflight-xyz" };
+    const fresh = { deduplicated: false, diffRatio: 0.15 };
+    expect(captureVisionReason(check, fresh)).toBeUndefined();
+    expect(
+      captureVisionReason(meta(2), { ...fresh, deduplicated: true }),
+    ).toBeUndefined();
+    expect(
+      captureVisionReason({ ...check, verification_cmd_id: "cmd" }, fresh),
+    ).toBe("action");
+    expect(
+      captureVisionReason(
+        { ...meta(3), last_pointer_marker: [4, 5] },
+        { ...fresh, deduplicated: true },
+      ),
+    ).toBe("action");
+    expect(
+      captureVisionReason({ ...meta(4), request_id: "post-open" }, fresh),
+    ).toBe("active");
+    expect(captureVisionReason(meta(5), { ...fresh, diffRatio: 0.002 })).toBe(
+      "stable",
+    );
+  });
+
+  function reader(idle = true) {
+    const requests: string[] = [];
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      model: "qwen",
+      baseUrl: "http://127.0.0.1:3425/v1",
+      sessionId: "s",
+      frameDedup: true,
+      fetchFn: async (input, init) => {
+        const path = input instanceof Request ? input.url : String(input);
+        if (path.endsWith("/loads")) {
+          requests.push("load");
+          return Response.json({ idle });
+        }
+        if (path.endsWith("/preencode")) {
+          requests.push("pre");
+          if (typeof init?.body !== "string") throw new Error("Expected JSON");
+          const url = JSON.parse(init.body).image_url;
+          return Response.json({
+            status: "ready",
+            image_id: computeFrameBlobKey(url),
+          });
+        }
+        if (path.endsWith("/chat/completions")) requests.push("chat");
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    return { client, requests };
+  }
+
+  it("uses a single early load check for the next keyboard frame, never uploads before capture", async () => {
+    vi.useFakeTimers();
+    const { client, requests } = reader();
+    client.prepareActionVision("s");
+    await vi.advanceTimersByTimeAsync(60);
+    expect(requests).toEqual(["load"]);
+    client.offerVisionFrame(candidate(1, "stable"));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(requests).toEqual(["load", "pre"]);
+    client.offerVisionFrame(candidate(2, "action"));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(requests).toEqual(["load", "pre", "load", "pre"]);
+    client.clearVisionFrames();
+  });
+
+  it.each(["expired", "cleared", "session"] as const)(
+    "rechecks a %s action probe before encoding",
+    async (mode) => {
+      vi.useFakeTimers();
+      const { client, requests } = reader();
+      client.prepareActionVision(mode === "session" ? "other" : "s");
+      await vi.advanceTimersByTimeAsync(mode === "expired" ? 150 : 10);
+      if (mode === "cleared") client.clearVisionFrames();
+      client.offerVisionFrame(candidate(1, "action"));
+      await vi.advanceTimersByTimeAsync(5);
+      expect(requests).toEqual(["load", "load", "pre"]);
+      client.clearVisionFrames();
+    },
+  );
+
+  it("honors negative probes and does not prime through backoff", async () => {
+    vi.useFakeTimers();
+    const { client, requests } = reader(false);
+    client.prepareActionVision("s");
+    client.offerVisionFrame(candidate(1, "action"));
+    await vi.advanceTimersByTimeAsync(15);
+    client.prepareActionVision("s");
+    client.offerVisionFrame(candidate(2, "action"));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests).toEqual(["load"]);
+    client.clearVisionFrames();
+  });
+
+  it("skips a queued foreground-confirmed blob only in its session", async () => {
+    vi.useFakeTimers();
+    const { client, requests } = reader();
+    client.offerVisionFrame(candidate(1));
+    for await (const _chunk of client.streamFast(
+      [
+        {
+          role: "user",
+          content: [
+            {
+              type: "image_url",
+              image_url: { url: "data:image/jpeg;base64,AQ==" },
+            },
+          ],
+        },
+      ],
+      new AbortController().signal,
+    )) {
+      /* drain */
+    }
+    await vi.advanceTimersByTimeAsync(10);
+    expect(requests).toEqual(["chat"]);
+    client.offerVisionFrame({ ...candidate(1, "action"), sessionId: "other" });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(requests).toEqual(["chat", "load", "pre"]);
+    client.clearVisionFrames();
+  });
   it.each(["active", "stable"] as const)(
     "follows short bursts, bounds sustained %s frames and flushes the quiet tail",
     async (reason) => {
@@ -557,6 +688,7 @@ describe("asynchronous vision sampling", () => {
         frameDedup,
         fetchFn,
       });
+      client.prepareActionVision("s");
       client.offerVisionFrame(candidate(1));
       await vi.advanceTimersByTimeAsync(1000);
     }
