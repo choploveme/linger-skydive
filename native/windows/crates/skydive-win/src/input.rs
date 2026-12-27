@@ -22,6 +22,8 @@ use windows::Win32::{
 pub fn key(name: &str) -> Result<VIRTUAL_KEY> {
     Ok(match name.to_ascii_lowercase().as_str() {
         "cmd" | "command" | "super" | "meta" | "control" | "ctrl" => VK_CONTROL,
+        "win" | "lwin" => VK_LWIN,
+        "rwin" => VK_RWIN,
         "shift" => VK_SHIFT,
         "option" | "alt" => VK_MENU,
         "esc" | "escape" => VK_ESCAPE,
@@ -77,7 +79,10 @@ pub fn allowed_in_window(item: &Value) -> bool {
                 return false;
             };
             match keys.as_slice() {
-                [k] => !matches!(*k, VK_MENU | VK_CONTROL | VK_SHIFT | VK_INSERT),
+                [k] => !matches!(
+                    *k,
+                    VK_MENU | VK_CONTROL | VK_SHIFT | VK_INSERT | VK_LWIN | VK_RWIN
+                ),
                 [VK_SHIFT, VK_TAB] | [VK_CONTROL, VK_A] => true,
                 _ => false,
             }
@@ -94,6 +99,13 @@ fn restricted_session_rejects_external_actions() {
         "cmd+c",
         "ctrl+shift+esc",
         "shift+insert",
+        "win",
+        "lwin",
+        "rwin",
+        "win+d",
+        "win+tab",
+        "ctrl+win+right",
+        "rwin+e",
     ] {
         assert!(!allowed_in_window(
             &serde_json::json!({"verb":"press","args":[chord]})
@@ -106,7 +118,10 @@ fn restricted_session_rejects_external_actions() {
 }
 
 fn modifier(key: VIRTUAL_KEY) -> bool {
-    matches!(key, VK_SHIFT | VK_MENU | VK_CONTROL)
+    matches!(
+        key,
+        VK_SHIFT | VK_MENU | VK_CONTROL | VK_LWIN | VK_RWIN
+    )
 }
 fn physical(key: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
@@ -221,6 +236,8 @@ impl Button {
                         | VK_END
                         | VK_PRIOR
                         | VK_NEXT
+                        | VK_LWIN
+                        | VK_RWIN
                 ) {
                     flags |= KEYEVENTF_EXTENDEDKEY;
                 }
@@ -475,12 +492,47 @@ fn center(element: &Value) -> Result<POINT> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerSpeedMode {
+    Deliberate,
+    #[default]
+    Balanced,
+    Fast,
+}
+
+impl PointerSpeedMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "deliberate" | "slow" | "careful" => Self::Deliberate,
+            "fast" | "instant" => Self::Fast,
+            _ => Self::Balanced,
+        }
+    }
+
+    fn glide_params(self) -> (u32, u64) {
+        match self {
+            Self::Fast => (1, 0),
+            Self::Balanced => (6, 5),
+            Self::Deliberate => (16, 9),
+        }
+    }
+
+    fn drag_step_wait_ms(self) -> u64 {
+        match self {
+            Self::Fast => 2,
+            Self::Balanced => 5,
+            Self::Deliberate => 10,
+        }
+    }
+}
+
 struct Guard<'a> {
     target: &'a Target,
     focus: &'a str,
     cancel: &'a Cancel,
     hooks: &'a Hooks,
     automation: &'a Automation,
+    pointer_speed: PointerSpeedMode,
 }
 
 impl Guard<'_> {
@@ -567,6 +619,31 @@ impl Guard<'_> {
         self.check(Some(actual))
     }
 
+    fn glide_to(&self, p: POINT) -> Result<()> {
+        let (steps, step_wait_ms) = self.pointer_speed.glide_params();
+        if steps <= 1 {
+            return self.move_to(p);
+        }
+        let start = cursor()?;
+        let dist = start.x.abs_diff(p.x).max(start.y.abs_diff(p.y));
+        if dist <= 24 {
+            return self.move_to(p);
+        }
+        for step in 1..=steps {
+            let t = step as f64 / steps as f64;
+            let blend = t * t * (3. - 2. * t);
+            let pt = POINT {
+                x: (start.x as f64 + (p.x - start.x) as f64 * blend).round() as i32,
+                y: (start.y as f64 + (p.y - start.y) as f64 * blend).round() as i32,
+            };
+            self.move_to(pt)?;
+            if step < steps && step_wait_ms > 0 {
+                self.wait(step_wait_ms)?;
+            }
+        }
+        Ok(())
+    }
+
     fn click(
         &self,
         held: &Held,
@@ -578,7 +655,7 @@ impl Guard<'_> {
         if !(1..=3).contains(&count) {
             return Err("invalid_click_count");
         }
-        self.move_to(p)?;
+        self.glide_to(p)?;
         self.verify(Some(p), element)?;
         for _ in 0..count {
             self.on_target(p)?;
@@ -591,12 +668,13 @@ impl Guard<'_> {
 
     fn drag(&self, held: &Held, start: POINT, end: POINT) -> Result<()> {
         self.verify(Some(end), None)?;
-        self.move_to(start)?;
+        self.glide_to(start)?;
         self.wait(35)?;
         self.verify(Some(start), None)?;
         self.on_target(start)?;
         held.down(Button::Left, self, Some(start))?;
         self.wait(50)?;
+        let step_wait = self.pointer_speed.drag_step_wait_ms();
         for step in 1..=24 {
             let t = step as f64 / 24.;
             let blend = t * t * (3. - 2. * t);
@@ -606,7 +684,7 @@ impl Guard<'_> {
                 x: interpolate(start.x, end.x),
                 y: interpolate(start.y, end.y),
             })?;
-            self.wait(5)?;
+            self.wait(step_wait)?;
         }
         self.wait(30)?;
         self.on_target(end)?;
@@ -796,6 +874,7 @@ pub fn execute(
     automation: &Automation,
     held: &Held,
     unrestricted: bool,
+    pointer_speed: PointerSpeedMode,
 ) -> Result<()> {
     let verb = item["verb"].as_str().ok_or("invalid_command")?;
     let args = item["args"].as_array().ok_or("invalid_command")?;
@@ -830,6 +909,7 @@ pub fn execute(
         cancel,
         hooks,
         automation,
+        pointer_speed,
     };
     let original = held.prior()?;
     for vk in [
@@ -904,7 +984,7 @@ pub fn execute(
                 count,
             )
         }
-        "move" => guard.move_to(p()?),
+        "move" => guard.glide_to(p()?),
         "drag" => {
             if let Some(waypoints) = parse_waypoints(item)? {
                 guard.drag_waypoints(held, &waypoints)
@@ -914,7 +994,7 @@ pub fn execute(
         }
         "scroll" => {
             let p = p()?;
-            guard.move_to(p)?;
+            guard.glide_to(p)?;
             guard.verify(Some(p), element)?;
             for (i, flags, vertical) in [
                 (2, MOUSEEVENTF_HWHEEL, false),
@@ -1233,11 +1313,26 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_use_pc_modifiers_without_windows_key() {
+    fn shortcuts_use_pc_modifiers_and_support_windows_keys() {
         for name in ["command", "cmd", "super", "meta", "Ctrl"] {
             assert_eq!(key(name), Ok(VK_CONTROL));
         }
-        for name in ["Win", "lwin", "rwin", "0x5b", "F25", "win+l"] {
+        assert_eq!(key("Win"), Ok(VK_LWIN));
+        assert_eq!(key("lwin"), Ok(VK_LWIN));
+        assert_eq!(key("rwin"), Ok(VK_RWIN));
+        assert!(modifier(VK_LWIN));
+        assert!(modifier(VK_RWIN));
+        assert_eq!(Button::Key(VK_LWIN).rank(), 2);
+        assert_eq!(Button::Key(VK_RWIN).rank(), 2);
+        let lwin_down = unsafe { Button::Key(VK_LWIN).event(true).Anonymous.ki };
+        let rwin_up = unsafe { Button::Key(VK_RWIN).event(false).Anonymous.ki };
+        assert_eq!(lwin_down.wVk, VK_LWIN);
+        assert!(lwin_down.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+        assert!(!lwin_down.dwFlags.contains(KEYEVENTF_KEYUP));
+        assert_eq!(rwin_up.wVk, VK_RWIN);
+        assert!(rwin_up.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+        assert!(rwin_up.dwFlags.contains(KEYEVENTF_KEYUP));
+        for name in ["0x5b", "F25", "win+l"] {
             assert!(key(name).is_err());
         }
         assert_eq!(key("f24"), Ok(VK_F24));

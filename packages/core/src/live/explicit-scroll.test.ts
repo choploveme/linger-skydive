@@ -252,7 +252,8 @@ describe("explicit wheel gesture", () => {
     try {
       const res = await h.loop.submitTask("往下滑", "voice");
       expect(h.calls.fast).toBeGreaterThan(0);
-      expect(res.ttftMs).toBe(123);
+      // main measures the first visible chunk (250 ms), not lastTtftMs (123).
+      expect(res.ttftMs).toBe(250);
       expect(h.sent).toHaveLength(1);
       expect(h.sent[0]?.input_capture_pid).toBeUndefined();
     } finally {
@@ -292,6 +293,7 @@ describe("explicit wheel gesture", () => {
     "off-screen cursor": { meta: { cursor: { x: 15, y: 20 } } },
     "human takeover": { meta: { resume_ready: false } },
     "secure input": { meta: { secure_input: true } },
+    "static display peek": { meta: { peek_static: true } },
     ROI: { meta: { roi_rect: bounds } },
     "ROI at native resolution": { meta: { roi_native_1x: true } },
     "screen capture revoked": { screen: false },
@@ -438,6 +440,21 @@ describe("explicit wheel gesture", () => {
       h.executor.onAxUnchanged(proof);
       expect(h.executor.prepareScroll("往下滑", f)).toBeUndefined();
     } finally {
+      await h.close();
+    }
+  });
+
+  it("invalidates the original scroll target on a suppressed display switch", async () => {
+    const h = harness({ after: { display_id: 2 } });
+    try {
+      h.executor.beginTask();
+      expect(h.executor.prepareScroll("往下滑", h.first)).toBeDefined();
+      const other = h.present(2, false);
+      h.executor.onAxUnchanged(proof);
+      expect(h.executor.prepareScroll("往下滑", h.first)).toBeUndefined();
+      expect(h.executor.prepareScroll("往下滑", other)).toBeUndefined();
+    } finally {
+      await h.executor.endTask();
       await h.close();
     }
   });
