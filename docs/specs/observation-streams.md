@@ -27,6 +27,18 @@ epoch. A normal single-frame step can advance to a newer compatible frame
 before constructing its prompt and action basis. Motion sequences, crops and
 already committed voice attachments keep their own provenance.
 
+The fast step and the arbiter each check the admitted frame after any bounded
+vision join. They take the newest compatible frame once, even if it lacks an
+embedding. The prompt, JPEG, action basis and AX hint all use that frozen
+selection. The HTTP transport never waits for a second image. A scope reset
+during a join invalidates the pending selection.
+
+A newer unmarked capture can supersede a one-shot landing marker. Keep the
+point in its original coordinate space through the next completion check,
+and only tell the model to inspect a crosshair when it matches the displayed
+frame. Coordinates alone do not establish that the action succeeded. The
+original image and its embedding key stay intact.
+
 ## Accessibility on macOS
 
 Peers negotiate `ax_revision_v1`. The latest approved capture anchors the

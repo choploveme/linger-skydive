@@ -1359,6 +1359,15 @@ export class LiveModelClient implements LiveModel {
     return probe;
   }
 
+  async joinVisionFrame(
+    sessionId: string,
+    jpeg: Uint8Array,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (await this.#vision.join(sessionId, jpeg, signal))
+      this.#onObservation?.("visionJoined");
+  }
+
   offerVisionFrame(frame: VisionCandidate): void {
     if (!this.#canOfferVision()) return;
     this.#onObservation?.("visionOffered");
@@ -4254,24 +4263,9 @@ export class LiveModelClient implements LiveModel {
 
       let activeMessages: readonly ChatMessage[] = messages;
       let preparedMessages = this.#applyImageDetail(activeMessages);
-      const lastContent = preparedMessages.at(-1)?.content;
-      if (Array.isArray(lastContent)) {
-        // Only the newest attachment is eligible, never a historical image.
-        for (let i = lastContent.length - 1; i >= 0; i--) {
-          const part: ChatContentPart = lastContent[i]!;
-          if (part.type !== "image_url") continue;
-          if (
-            await this.#vision.join(
-              callState.sessionId,
-              part.image_url.url,
-              signal,
-            )
-          )
-            this.#onObservation?.("visionJoined");
-          signal.throwIfAborted();
-          break;
-        }
-      }
+      // The loop already joined before freezing the image, prompt and action
+      // basis. Never wait here or swap the image underneath that snapshot.
+      signal.throwIfAborted();
       const initialDedup = this.#compressImagesForDedup(
         cfg,
         preparedMessages,

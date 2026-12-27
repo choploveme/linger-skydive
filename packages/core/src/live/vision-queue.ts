@@ -49,7 +49,7 @@ export class VisionQueue {
   #running?: {
     controller: AbortController;
     sessionId: string;
-    dataUrl: string;
+    jpeg: Uint8Array;
     done: Promise<void>;
     recheck: boolean;
   };
@@ -131,15 +131,15 @@ export class VisionQueue {
   // sampling, a different image, or a queued request behind the rate limit.
   async join(
     sessionId: string,
-    dataUrl: string,
+    jpeg: Uint8Array,
     signal: AbortSignal,
   ): Promise<boolean> {
     const job = this.#running;
     if (
       !job ||
       job.sessionId !== sessionId ||
-      job.dataUrl !== dataUrl ||
-      signal.aborted
+      signal.aborted ||
+      (job.jpeg !== jpeg && Buffer.compare(job.jpeg, jpeg) !== 0)
     )
       return false;
     await new Promise<void>((resolve) => {
@@ -239,7 +239,7 @@ export class VisionQueue {
       controller,
       done,
       sessionId: frame.sessionId,
-      dataUrl,
+      jpeg: frame.jpeg,
       recheck: false,
     };
   }

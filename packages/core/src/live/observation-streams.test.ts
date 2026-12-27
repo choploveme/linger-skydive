@@ -6,7 +6,7 @@ import { LiveFrameStore } from "./frames.js";
 import { LiveLoop } from "./loop.js";
 import { ObservationStore } from "./observation-store.js";
 import { LiveModelClient, type PreencodeFrameResult } from "./model-client.js";
-import type { LiveFrame } from "./types.js";
+import type { LiveFrame, LiveModel } from "./types.js";
 import {
   captureVisionReason,
   VisionQueue,
@@ -185,6 +185,138 @@ describe("admitted observations", () => {
       await loop.close();
     }
   });
+  it.each([
+    "during-join",
+    "before-review",
+    "before-wait",
+    "invalidated",
+  ] as const)(
+    "aligns observations and pointer evidence when frames change (%s)",
+    async (timing) => {
+      const store = new ObservationStore(() => 1100);
+      let now = 1001;
+      let current = frame(1);
+      const add = (f: LiveFrame) => {
+        current = f;
+        now = f.ts;
+        store.record(f, meta(f.companionSeq));
+      };
+      add(current);
+      const marked = {
+        ...frame(2),
+        pointerMarker: [30, 24] as [number, number],
+      };
+      const latest = frame(3);
+      const fast: string[] = [],
+        slow: string[] = [];
+      const joins: number[] = [],
+        bases: number[] = [];
+      const model: LiveModel & {
+        joinVisionFrame(session: string, jpeg: Uint8Array): Promise<void>;
+      } = {
+        async joinVisionFrame(_session, jpeg) {
+          joins.push(jpeg[0]!);
+          if (jpeg[0] === 2 && timing === "during-join") add(latest);
+          if (jpeg[0] === 2 && timing === "invalidated") store.clear();
+        },
+        async *streamFast(messages) {
+          fast.push(JSON.stringify(messages.at(-1)));
+          if (fast.length === 1) yield "click 310 410\n";
+          else {
+            if (timing === "before-review") add(latest);
+            yield 'done "clicked"\n';
+          }
+        },
+        async completeSlow(messages) {
+          slow.push(JSON.stringify(messages.at(-1)));
+          return {
+            content:
+              '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+            elapsedMs: 1,
+          };
+        },
+        prefill: async () => {},
+        detectMaxModelLen: async () => undefined,
+      };
+      const loop = new LiveLoop({
+        clock: () => now,
+        observations: store,
+        model,
+        getCoordinateSpace: () => "norm1000",
+        params: { postActionSettleMs: 0 },
+        frames: {
+          latest: () => current,
+          capture: async () => current,
+          waitFresh: async () => {
+            add(marked);
+            if (timing === "before-wait") add(latest);
+            return { frame: current, fresh: true };
+          },
+        },
+        executor: {
+          beginTask: () => {},
+          endTask: async () => {},
+          releaseAll: async () => {},
+          freezeActionBasis: (f) => {
+            bases.push(f.companionSeq);
+          },
+          execute: async (command) => ({
+            command,
+            ok: true,
+            landing: [31, 25],
+            startedAt: 1001,
+            finishedAt: 1001,
+          }),
+        },
+      });
+      try {
+        const result = await loop.submitTask("Click the tab");
+        if (timing === "invalidated") {
+          expect(result.status).toBe("paused");
+          expect(bases).toEqual([1]);
+          expect(fast).toHaveLength(1);
+          expect(slow).toHaveLength(0);
+          return;
+        }
+        expect(result.status).toBe("completed");
+        expect(fast).toHaveLength(2);
+        expect(slow).toHaveLength(1);
+        expect(joins).toEqual(timing === "before-wait" ? [1, 3, 3] : [1, 2, 3]);
+        expect(bases).toEqual(timing === "before-review" ? [1, 2] : [1, 3]);
+        if (timing !== "before-review") {
+          expect(fast[1]).toContain("frame seq=3");
+          expect(fast[1]).toContain("base64,Aw==");
+          expect(fast[1]).toContain("Last pointer target: 300 400");
+          expect(fast[1]).not.toContain("Check the red crosshair");
+          expect(slow[0]).not.toContain("base64,");
+        } else {
+          expect(fast[1]).toContain("300 400 (red crosshair)");
+          expect(slow[0]).toContain("base64,Aw==");
+        }
+        expect(slow[0]).toContain("Post-action frame seq=3");
+        expect(slow[0]).toContain("Last pointer target: 300 400");
+        expect(slow[0]).not.toContain("(red crosshair)");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it("only recovers a marker for the current action and capture scope", () => {
+    const store = new ObservationStore(() => 1100);
+    const before = frame(1),
+      stamp = { ...frame(2), pointerMarker: [9, 10] as [number, number] },
+      after = frame(3);
+    for (const f of [before, stamp, after]) store.record(f, meta(f.seq));
+    expect(store.landingFrame(before, after, 1001)).toBe(stamp);
+    expect(store.landingFrame(before, after, 1003)).toBeUndefined();
+    expect(store.landingFrame(stamp, after, 1001)).toBeUndefined();
+    expect(store.landingFrame(before, before, 1001)).toBeUndefined();
+    const other = frame(4);
+    store.record(other, { ...meta(4), capture_pid: 55 });
+    expect(store.landingFrame(before, other, 1001)).toBeUndefined();
+  });
+
   it("advances identical observations and ignores late scans, actions and target changes", () => {
     let now = 1100;
     const store = new ObservationStore(() => now);
@@ -600,14 +732,12 @@ describe("asynchronous vision sampling", () => {
     queue.offer(candidate(1));
     await vi.advanceTimersByTimeAsync(1);
     const signal = new AbortController().signal;
-    await queue.join("other", "data:image/jpeg;base64,AQ==", signal);
-    await queue.join("s", "data:image/jpeg;base64,Ag==", signal);
+    await queue.join("other", Uint8Array.of(1), signal);
+    await queue.join("s", Uint8Array.of(2), signal);
     let released = false;
-    const wait = queue
-      .join("s", "data:image/jpeg;base64,AQ==", signal)
-      .then(() => {
-        released = true;
-      });
+    const wait = queue.join("s", Uint8Array.of(1), signal).then(() => {
+      released = true;
+    });
     await vi.advanceTimersByTimeAsync(11);
     expect(released).toBe(false);
     await vi.advanceTimersByTimeAsync(1);

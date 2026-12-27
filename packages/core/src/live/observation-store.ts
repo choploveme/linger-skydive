@@ -163,6 +163,27 @@ export class ObservationStore {
     return latest;
   }
 
+  /** The one-shot marker may already be followed by an unmarked motion frame.
+   * Keep the coordinates as evidence, never substitute the older JPEG. */
+  landingFrame(
+    after: LiveFrame,
+    through: LiveFrame,
+    startedAt: number,
+  ): LiveFrame | undefined {
+    if (!this.contains(after) || !this.contains(through)) return undefined;
+    for (let i = this.#frames.length - 1; i >= 0; i--) {
+      const f = this.#frames[i]!;
+      if (f.companionSeq <= after.companionSeq) break;
+      if (
+        f.companionSeq <= through.companionSeq &&
+        f.ts >= startedAt &&
+        f.pointerMarker
+      )
+        return f;
+    }
+    return undefined;
+  }
+
   // No AX names, values, ids, bounds, or selected text enter the prompt.
   // Use a self-contained state summary so eviction cannot orphan a delta.
   hint(frame: LiveFrame, afterActionMs: number): string | undefined {

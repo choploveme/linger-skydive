@@ -411,25 +411,39 @@ export function newTaskTurn(input: {
   ].join("\n");
 }
 
-export function fastContinuationTurn(input: {
-  readonly ts: number;
-  readonly goal: string;
-  readonly frame: FrameDims | undefined;
-  readonly step: number;
-  readonly maxSteps: number;
-  readonly burst: number;
-  readonly maxBurst: number;
-  readonly previous: readonly ExecutedLineInfo[];
-  readonly msSinceLastAction?: number;
+export interface PointerFeedback {
   readonly landing?: readonly [number, number];
-  readonly motionFrames?: readonly FrameDims[];
-  readonly stale?: boolean;
-  readonly liveNotes?: readonly string[];
-  readonly activePlan?: string;
-  readonly warnings?: readonly string[];
-  readonly coordinateSpace?: ResolvedCoordinateSpace;
-  readonly surfaceMode?: SkydiveMode;
-}): string {
+  readonly markerVisible?: boolean;
+}
+
+function landingNote(input: PointerFeedback): string | undefined {
+  if (!input.landing) return undefined;
+  const point = input.landing.join(" ");
+  return input.markerVisible === false
+    ? `Last pointer target: ${point} (previous action coordinates, no matching crosshair on the newest frame). This does not confirm a hit.`
+    : `Last pointer action landed at ${point} (red crosshair).`;
+}
+
+export function fastContinuationTurn(
+  input: PointerFeedback & {
+    readonly ts: number;
+    readonly goal: string;
+    readonly frame: FrameDims | undefined;
+    readonly step: number;
+    readonly maxSteps: number;
+    readonly burst: number;
+    readonly maxBurst: number;
+    readonly previous: readonly ExecutedLineInfo[];
+    readonly msSinceLastAction?: number;
+    readonly motionFrames?: readonly FrameDims[];
+    readonly stale?: boolean;
+    readonly liveNotes?: readonly string[];
+    readonly activePlan?: string;
+    readonly warnings?: readonly string[];
+    readonly coordinateSpace?: ResolvedCoordinateSpace;
+    readonly surfaceMode?: SkydiveMode;
+  },
+): string {
   const effectiveFrame = withMsSinceLastAction(
     input.frame,
     input.msSinceLastAction,
@@ -448,11 +462,8 @@ export function fastContinuationTurn(input: {
   if (input.previous.length > 0) {
     lines.push("Previous action:", ...input.previous.map(formatExecuted));
   }
-  if (input.landing) {
-    lines.push(
-      `Last pointer action landed at ${String(input.landing[0])} ${String(input.landing[1])} (red crosshair).`,
-    );
-  }
+  const note = landingNote(input);
+  if (note) lines.push(note);
   const motion = input.motionFrames
     ? motionNote(input.motionFrames)
     : undefined;
@@ -462,7 +473,9 @@ export function fastContinuationTurn(input: {
   lines.push(...liveNotesBlock(input.liveNotes ?? []));
   if (input.activePlan) lines.push(`Active plan: ${input.activePlan}`);
   lines.push(
-    'Check the red crosshair on the newest frame first: if the target shifted or the red crosshair did not hit the target control, click/drag its current position. Emit done "brief summary" ONLY once the newest frame visually confirms the goal succeeded.',
+    input.markerVisible === false
+      ? 'Compare the previous pointer target with the control on the newest frame. Emit done "brief summary" ONLY once the newest frame visually confirms the goal succeeded.'
+      : 'Check the red crosshair on the newest frame first: if the target shifted or the red crosshair did not hit the target control, click/drag its current position. Emit done "brief summary" ONLY once the newest frame visually confirms the goal succeeded.',
     REFLEX_OUTPUT_CONTRACT,
   );
   return lines.join("\n");
@@ -556,18 +569,20 @@ export const SLOW_TOOLS_DESCRIPTION =
 const ARBITER_JSON_CONTRACT =
   'Reply with ONLY {"goal_met": bool, "keep_running": bool, "next_plan": string, "user_reply": string}.';
 
-export function slowReflectTurn(input: {
-  readonly ts: number;
-  readonly goal: string;
-  readonly step: number;
-  readonly maxSteps: number;
-  readonly executed: readonly ExecutedLineInfo[];
-  readonly postFrame: FrameDims | undefined;
-  readonly warnings: readonly string[];
-  readonly historyRange?: { readonly from: number; readonly to: number };
-  readonly coordinateSpace?: ResolvedCoordinateSpace;
-  readonly surfaceMode?: SkydiveMode;
-}): string {
+export function slowReflectTurn(
+  input: PointerFeedback & {
+    readonly ts: number;
+    readonly goal: string;
+    readonly step: number;
+    readonly maxSteps: number;
+    readonly executed: readonly ExecutedLineInfo[];
+    readonly postFrame: FrameDims | undefined;
+    readonly warnings: readonly string[];
+    readonly historyRange?: { readonly from: number; readonly to: number };
+    readonly coordinateSpace?: ResolvedCoordinateSpace;
+    readonly surfaceMode?: SkydiveMode;
+  },
+): string {
   const isNorm = input.coordinateSpace === "norm1000";
   const lines = [
     ...header(MODE_SLOW, input.ts, input.surfaceMode),
@@ -597,6 +612,8 @@ export function slowReflectTurn(input: {
         : `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px${postMsSuffix} (latest image above).${postLogicalNote}`
       : "Post-action frame: none.",
   );
+  const note = landingNote(input);
+  if (note) lines.push(note);
   for (const w of input.warnings) lines.push(`Warning: ${w}`);
   if (input.historyRange) {
     lines.push(

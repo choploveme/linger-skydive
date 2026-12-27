@@ -1798,7 +1798,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     // Must normalize [576, 324] against frame1 (1152x648) -> 500 500,
     // NOT against frame2 (1084x704) -> 531 460.
     expect(capturedUserTexts[1]).toContain(
-      "Last pointer action landed at 500 500 (red crosshair).",
+      "Last pointer target: 500 500 (previous action coordinates, no matching crosshair",
     );
   });
 

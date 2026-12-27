@@ -4,7 +4,10 @@
  */
 import os from "node:os";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
-import type { TokenBudgetGuard, TokenBudgetStatus } from "../models/provider-matrix.js";
+import type {
+  TokenBudgetGuard,
+  TokenBudgetStatus,
+} from "../models/provider-matrix.js";
 import type { SkydiveMode, VisionShmDescriptor } from "../protocol/types.js";
 import { SafetyGate } from "../safety/safety-gate.js";
 import { ContextOverflowError } from "./model-client.js";
@@ -38,6 +41,7 @@ import {
   slowToolResultTurn,
   watchCleanupTurn,
   type ExecutedLineInfo,
+  type PointerFeedback,
   type FrameDims,
 } from "./prompts.js";
 import type {
@@ -129,7 +133,7 @@ export interface SlowGearOptions {
   readonly tokenBudgetGuard?: TokenBudgetGuard;
 }
 
-export interface SlowGearReflectInput {
+export interface SlowGearReflectInput extends PointerFeedback {
   readonly goal: string;
   readonly step: number;
   readonly maxSteps: number;
@@ -802,6 +806,9 @@ export class SlowGear {
       maxSteps: input.maxSteps,
       executed: input.executed,
       postFrame: frameDims,
+      ...(attachableFrame && input.landing
+        ? { landing: input.landing, markerVisible: input.markerVisible }
+        : {}),
       warnings: input.warnings,
       coordinateSpace: this.#getCoordinateSpace(),
       surfaceMode: this.#getMode(),
