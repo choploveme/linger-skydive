@@ -1570,6 +1570,14 @@ export class LiveModelClient implements LiveModel {
         }
       } finally {
         client.#activeCalls = Math.max(0, client.#activeCalls - 1);
+        if (
+          !signal.aborted &&
+          !options?.auxiliary &&
+          callState.priority === "foreground" &&
+          client.#activeCalls === 0
+        ) {
+          client.#vision.turnEnded(callState.sessionId);
+        }
         settleMetrics();
       }
     };

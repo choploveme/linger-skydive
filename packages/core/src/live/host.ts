@@ -4090,7 +4090,10 @@ export class LiveSkydiveHost extends EventEmitter {
         return {
           command: plan.command,
           waitForPostAx: (latest, signal) =>
-            plan.waitForPostAx(() => (current() ? latest() : undefined), signal),
+            plan.waitForPostAx(
+              () => (current() ? latest() : undefined),
+              signal,
+            ),
           verified: (after) => current() && plan.verified(after),
         };
       },
@@ -6007,7 +6010,9 @@ export class LiveSkydiveHost extends EventEmitter {
           ingested.frame,
           meta.verification_cmd_id || meta.last_pointer_marker
             ? "action"
-            : "active",
+            : ingested.diffRatio < 0.005
+              ? "stable"
+              : "active",
         );
       } else if (
         this.#speechActiveStartedAtMs !== undefined &&

@@ -52,9 +52,19 @@ The host offers frames during active tasks, speculative and watch runs,
 eligible speech windows and the existing post-task warmup. Private HTTP
 OpenAI-chat readers need explicit or detected frame deduplication support.
 The client keeps one running encode, one recent priority candidate and the
-latest ordinary candidate. Normal sampling starts at 350 ms and backs off
-to 2.8 s on busy or failed attempts. A successful encode resets the interval.
-There is no periodic upload of a stationary desktop.
+latest ordinary candidate. During a short burst it can start an ordinary
+encode every 100 ms. After 750 ms of continuous changes, it samples a fresh
+arrival at least 450 ms after the previous start, or flushes the latest
+candidate after 180 ms of quiet. A transition to low motion (less than 0.5%
+grid change) restores fast sampling for one frame. Action verification and
+eligible speech take priority without interrupting a running encode.
+
+Busy and failed attempts back off from 700 ms to 2.8 s. When foreground
+inference ends, the client can recheck the latest candidate for that session
+immediately after a busy load probe. The post-task warmup also offers the
+latest admitted frame. Both paths still check load and respect HTTP rate
+limits and error backoff. A successful encode resets the backoff. There is
+no periodic upload of a stationary desktop.
 
 The existing reader owns embeddings. The host accepts a streaming pre-encode
 receipt only for `ready` and the exact image ID. A foreground request can

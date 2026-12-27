@@ -260,6 +260,163 @@ describe("admitted observations", () => {
 });
 
 describe("asynchronous vision sampling", () => {
+  it.each(["active", "stable"] as const)(
+    "follows short bursts, bounds sustained %s frames and flushes the quiet tail",
+    async (reason) => {
+      vi.useFakeTimers();
+      const ids: number[] = [];
+      const queue = new VisionQueue(async (f) => {
+        ids.push(f.jpeg[0]!);
+        return ready;
+      });
+      for (let i = 1; i <= 5; i++) {
+        queue.offer(candidate(i, reason));
+        await vi.advanceTimersByTimeAsync(125);
+      }
+      expect(ids).toEqual([1, 2, 3, 4, 5]);
+      for (let i = 6; i <= 16; i++) {
+        queue.offer(candidate(i, reason));
+        await vi.advanceTimersByTimeAsync(125);
+      }
+      expect(ids.at(-1)).toBeGreaterThan(10);
+      expect(ids.length).toBeLessThan(11);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(ids.at(-1)).toBe(16);
+      const count = ids.length;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(ids).toHaveLength(count);
+    },
+  );
+  it.each(["action", "stable", "settled"] as const)(
+    "reschedules a motion timer when a %s frame arrives",
+    async (reason) => {
+      vi.useFakeTimers();
+      const ids: number[] = [];
+      const queue = new VisionQueue(async (f) => {
+        ids.push(f.jpeg[0]!);
+        return ready;
+      });
+      for (let i = 1; i <= 7; i++) {
+        queue.offer(candidate(i));
+        await vi.advanceTimersByTimeAsync(125);
+      }
+      expect(ids.at(-1)).toBe(6);
+      queue.offer(candidate(8, reason));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ids.at(-1)).toBe(8);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(ids).not.toContain(7);
+    },
+  );
+  it("wakes only the latest busy image once, then backs off again if still busy", async () => {
+    vi.useFakeTimers();
+    const ids: number[] = [];
+    const queue = new VisionQueue(async (f) => {
+      ids.push(f.jpeg[0]!);
+      return { ok: false, status: "skipped_busy" };
+    });
+    queue.offer(candidate(1));
+    await vi.advanceTimersByTimeAsync(125);
+    queue.offer(candidate(2, "action"));
+    queue.offer(candidate(3));
+    queue.turnEnded("other");
+    await vi.advanceTimersByTimeAsync(400);
+    expect(ids).toEqual([1]);
+    queue.turnEnded("s");
+    queue.offer(candidate(3, "settled"));
+    await vi.advanceTimersByTimeAsync(150);
+    expect(ids).toEqual([1, 3]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ids).toEqual([1, 3]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(ids).toEqual([1, 3, 3]);
+    queue.clear();
+  });
+  it("reprobes at foreground stream completion before the next task starts", async () => {
+    vi.useFakeTimers();
+    let probes = 0;
+    const uploads: string[] = [];
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      model: "qwen",
+      baseUrl: "http://127.0.0.1:3425/v1",
+      sessionId: "s",
+      frameDedup: true,
+      fetchFn: async (input, init) => {
+        const path = input instanceof Request ? input.url : String(input);
+        if (path.endsWith("/loads"))
+          return Response.json({ idle: ++probes > 1 });
+        if (path.endsWith("/preencode")) {
+          const url = JSON.parse(
+            typeof init?.body === "string" ? init.body : "",
+          ).image_url;
+          uploads.push(url);
+          return Response.json({
+            status: "ready",
+            image_id: computeFrameBlobKey(url),
+          });
+        }
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"done"}}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    for await (const _chunk of client.streamFast(
+      [{ role: "user", content: "read" }],
+      new AbortController().signal,
+    )) {
+      client.offerVisionFrame(candidate(1));
+      await vi.advanceTimersByTimeAsync(100);
+      client.offerVisionFrame(candidate(2));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(probes).toBe(1);
+    }
+    await vi.advanceTimersByTimeAsync(5);
+    expect(probes).toBe(2);
+    expect(uploads).toEqual(["data:image/jpeg;base64,Ag=="]);
+    client.clearVisionFrames();
+  });
+  it("handles a turn ending during a load probe without parallel encodes", async () => {
+    vi.useFakeTimers();
+    let finish!: (result: PreencodeFrameResult) => void;
+    const ids: number[] = [];
+    const queue = new VisionQueue(async (f) => {
+      ids.push(f.jpeg[0]!);
+      if (ids.length === 1)
+        return new Promise<PreencodeFrameResult>((resolve) => {
+          finish = resolve;
+        });
+      return ready;
+    });
+    queue.offer(candidate(1));
+    await vi.advanceTimersByTimeAsync(5);
+    queue.offer(candidate(2, "settled"));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(ids).toEqual([1]);
+    finish({ ok: false, status: "skipped_busy" });
+    await vi.advanceTimersByTimeAsync(5);
+    expect(ids).toEqual([1, 2]);
+    queue.offer(candidate(2, "settled"));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(ids).toEqual([1, 2]);
+  });
+  it.each([
+    { status: "error" },
+    { status: "skipped_busy", httpStatus: 429 },
+  ] as const)("does not bypass $status HTTP backoff", async (failure) => {
+    vi.useFakeTimers();
+    const encode = vi.fn(async () => ({ ok: false, ...failure }));
+    const queue = new VisionQueue(encode);
+    queue.offer(candidate(1));
+    await vi.advanceTimersByTimeAsync(100);
+    queue.offer(candidate(2, "settled"));
+    await vi.advanceTimersByTimeAsync(599);
+    expect(encode).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(encode).toHaveBeenCalledTimes(2);
+    queue.clear();
+  });
   it("finishes the running image, keeps one keyframe and the latest ordinary candidate", async () => {
     vi.useFakeTimers();
     const ids: number[] = [];
