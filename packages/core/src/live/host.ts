@@ -576,6 +576,7 @@ export class LiveSkydiveHost extends EventEmitter {
   #capturePowerEpoch = 0;
   #companionCaptureState: CaptureStateData | undefined;
   #lastCompanionCaptureGeneration = -1;
+  #minimumWakeFrameGen = 0;
   #windowShareCaptureActive = false;
   #idleHibernateTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #captureStateWaiters = new Set<
@@ -4981,6 +4982,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#companionAecFullDuplex = false;
       this.#capturePowerEpoch += 1;
       this.#lastCompanionCaptureGeneration = -1;
+      this.#minimumWakeFrameGen = 0;
       this.#flushCaptureStateWaiters(undefined);
       this.#companionCaptureState = undefined;
       this.#capturePowerState = "active";
@@ -5179,6 +5181,7 @@ export class LiveSkydiveHost extends EventEmitter {
     switch (msg.type) {
       case "media.frame.meta": {
         if (this.#screenSuspended || this.#captureFramesClosed) return;
+        if (msg.data.frame_gen < this.#minimumWakeFrameGen) return;
         if (
           (this.#exclusionEpoch ||
             this.#excludedWindowIds.length ||
@@ -5387,6 +5390,24 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         this.#lastCompanionCaptureGeneration = msg.data.generation;
         this.#companionCaptureState = msg.data;
+        if (msg.data.state === "active" && msg.data.reason === "wake_refresh") {
+          // The native stream may still exist, but its pre-sleep observations
+          // cannot authorize an action, even if the next JPEG is identical.
+          // Native bumps frame_gen before sending this control message. An
+          // older video unit can still be in flight on the socket.
+          this.#minimumWakeFrameGen = Math.max(
+            this.#minimumWakeFrameGen,
+            (this.#executor.latestFrameMeta?.frame_gen ?? 0) + 1,
+          );
+          this.#needsPostWakeInspect = true;
+          this.#directActionAbort?.abort();
+          this.#loop.invalidateCapture();
+          this.#executor.invalidateCapture();
+          this.#frameRing.clearSensitive();
+          this.#frameStore.reset();
+          this.#composition.reset();
+          this.#lastPointerLanding = undefined;
+        }
         if (msg.data.state === "hibernated" || msg.data.state === "draining") {
           this.#needsPostWakeInspect = true;
         }

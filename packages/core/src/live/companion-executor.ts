@@ -1937,28 +1937,33 @@ export class CompanionExecutor implements LiveExecutor {
     }
   }
 
+  invalidateCapture(): void {
+    this.#cancelPendingConfirm("confirm_stale_context");
+    this.#flushAllMetaAndAxWaiters();
+    this.#lastSecondaryPeekMeta = undefined;
+    this.#latestMeta = undefined;
+    this.#scrollMeta = undefined;
+    this.#latestAx = undefined;
+    this.#axByCompanionSeq.clear();
+  }
+
   onDisconnected(): void {
     this.#stopLeaseHeartbeatTimer();
     this.#cancelPendingConfirm("companion_disconnected");
     this.#flushAllReceipts("companion_disconnected");
-    this.#flushAllMetaAndAxWaiters();
+    this.invalidateCapture();
     this.#unsettledByCmdId.clear();
     this.#releaseTaskLease("ipc_disconnected");
     this.#displayLocked = false;
     this.#lockedDisplayId = undefined;
     this.#switchingDisplayToId = undefined;
     this.#suppressedDisplayMismatchSeq = undefined;
-    this.#lastSecondaryPeekMeta = undefined;
     this.#batchSeq = 0;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
     this.#calculatorEvaluatedByTypeAtMs = undefined;
     this.#heldModifiers.clear();
-    this.#latestMeta = undefined;
-    this.#scrollMeta = undefined;
-    this.#latestAx = undefined;
     this.#everReceivedAx = false;
-    this.#axByCompanionSeq.clear();
   }
 
   beginTask(): void {
