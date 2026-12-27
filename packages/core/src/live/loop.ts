@@ -2439,9 +2439,20 @@ export class LiveLoop {
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
       const executionFrame = currentFrame;
+      const scroll =
+        step === 1 &&
+        this.#os === "macos" &&
+        this.#getMode() === "drive" &&
+        this.#params.reflectMode === "smart" &&
+        !this.#softPaused &&
+        !drainedNotes.length &&
+        executionFrame
+          ? this.#executor.prepareScroll?.(effectiveGoal, executionFrame)
+          : undefined;
       const shouldSkip4KRoiZoom = skipNext4KRoiZoom;
       skipNext4KRoiZoom = false;
       const stepRes = await this.#runFastStep({
+        ...(scroll ? { localCommand: scroll.command } : {}),
         handle,
         step,
         taskStartedAt,
@@ -2521,6 +2532,18 @@ export class LiveLoop {
           !stepRes.sawDone &&
           !stepRes.sawEscalate);
 
+      if (
+        scroll &&
+        (stepHadError ||
+          stepRes.results[0]?.preempted ||
+          succeededGuiResults.length !== 1)
+      ) {
+        return {
+          steps: step,
+          status: "paused",
+          reason: stepRes.results[0]?.error ?? "scroll_interrupted",
+        };
+      }
       if (hasGuiAction) taskHadAnyGuiAction = true;
       if (stepRes.results.some((r) => r.command.kind === "overlay")) {
         taskHadAnyOverlayAction = true;
@@ -2650,7 +2673,7 @@ export class LiveLoop {
       }
 
       const stepHadPreempted =
-        this.#model.lastStepPreempted === true ||
+        (!scroll && this.#model.lastStepPreempted === true) ||
         stepRes.results.some((r) => r.preempted === true);
       const onlyWaits =
         !stepHadPreempted &&
@@ -2807,6 +2830,29 @@ export class LiveLoop {
       } else {
         prevLanding = undefined;
         prevLandingDims = undefined;
+      }
+
+      // This entire goal authorizes one wheel gesture. A receipt alone does
+      // not prove movement, and an ambiguous effect never licenses a replay.
+      if (scroll) {
+        if (signal.aborted)
+          return {
+            steps: step,
+            status: handle.interruptStatus ?? "cancelled",
+            reason: handle.interruptReason,
+          };
+        const moved = !prevStale && postFrame && scroll.verified(postFrame);
+        this.#logger?.info("skydive.live.explicit_scroll", {
+          verified: !!moved,
+        });
+        if (!this.#goalAmendments.length && !this.#hasUrgentLiveSpeech) {
+          return moved
+            ? { steps: step, status: "completed" }
+            : { steps: step, status: "paused", reason: "scroll_unconfirmed" };
+        }
+        nextTurnWarnings.push(
+          "One scroll was already dispatched. Do not repeat it. Address the new user update.",
+        );
       }
 
       // Drain live motion frames accumulated during the step / wait.
@@ -3332,6 +3378,7 @@ export class LiveLoop {
     readonly attachFrames: readonly LiveFrame[];
     readonly appendOptions?: LedgerAppendOptions;
     readonly executionFrame: LiveFrame | undefined;
+    readonly localCommand?: LiveCommand;
     readonly ephemeral: boolean;
     readonly speculative: boolean;
     readonly targetGoal?: string;
@@ -3850,9 +3897,19 @@ export class LiveLoop {
     let firstVisibleDeltaTtftMs: number | undefined;
     const stepCallStartedAt = this.#clock();
 
-    this.#metrics?.increment("dualGearTurns");
+    const streamAttempts = input.localCommand ? 0 : 2;
+    if (input.localCommand) {
+      rawChunks.push(input.localCommand.raw);
+      enqueue([input.localCommand]);
+    } else {
+      this.#metrics?.increment("dualGearTurns");
+    }
 
-    for (let overflowAttempt = 0; overflowAttempt < 2; overflowAttempt += 1) {
+    for (
+      let overflowAttempt = 0;
+      overflowAttempt < streamAttempts;
+      overflowAttempt += 1
+    ) {
       const stepStreamAc = new AbortController();
       const onParentSignalAbort = (): void => {
         stepStreamAc.abort(signal.reason);
@@ -4039,10 +4096,14 @@ export class LiveLoop {
     const effectiveTtftMs =
       resolvedCallMetrics?.ttftMs ??
       firstVisibleDeltaTtftMs ??
-      (stepStreamHandle === undefined ? this.#model.lastTtftMs : undefined);
+      (!input.localCommand && stepStreamHandle === undefined
+        ? this.#model.lastTtftMs
+        : undefined);
     const effectiveUsage =
       resolvedCallMetrics?.usage ??
-      (stepStreamHandle === undefined ? this.#model.lastUsage : undefined);
+      (!input.localCommand && stepStreamHandle === undefined
+        ? this.#model.lastUsage
+        : undefined);
     const normalizedCallMetrics: LiveModelCallMetrics | undefined =
       resolvedCallMetrics
         ? {
@@ -4087,7 +4148,7 @@ export class LiveLoop {
     if (ttftMs !== undefined) {
       this.#metrics?.recordTtft?.(ttftMs);
     }
-    this.#ledger.recordUsage(usage);
+    if (!input.localCommand) this.#ledger.recordUsage(usage);
     let budgetExceeded = stage2BudgetExceeded;
     if (usage) {
       this.#metrics?.recordUsage?.(usage);

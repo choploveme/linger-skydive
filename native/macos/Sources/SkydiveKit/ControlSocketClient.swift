@@ -338,9 +338,9 @@ public final class ControlSocketClient: @unchecked Sendable {
     }
 
     @discardableResult
-    func sendAXElements(_ data: [String: JSONValue]) -> Bool {
+    func sendAXElements(_ data: [String: JSONValue], unchanged: Bool = false) -> Bool {
         guard let seq = data["frame_seq"]?.intValue.flatMap(UInt32.init(exactly:)) else { return false }
-        let envelope = WireEnvelope(type: "ax.elements", id: UUID().uuidString, seq: nextSeq(),
+        let envelope = WireEnvelope(type: unchanged ? "ax.unchanged" : "ax.elements", id: UUID().uuidString, seq: nextSeq(),
                                     ts: Date().timeIntervalSince1970 * 1_000, data: data)
         guard let payload = try? WireEnvelope.encode(envelope) else { return false }
         let queued = lock.withLock {

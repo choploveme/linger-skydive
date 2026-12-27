@@ -3307,14 +3307,7 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
-  async *#guardedStreamFast(
-    baseModel: LiveModel,
-    messages: ChatMessage[],
-    signal: AbortSignal,
-    options?: LiveModelCallOptions,
-    onBaseHandle?: (handle: LiveModelStreamHandle) => void,
-    onFirstChunk?: () => void,
-  ): AsyncIterable<string> {
+  #beginFastStep(): void {
     this.#fastStepSpeechEpoch = this.#liveSpeechEpoch;
     this.#fastStepActionCount = 0;
     this.#fastStepMoveCount = 0;
@@ -3338,7 +3331,17 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#fastStepLastActionOk = true;
     this.#fastStepPrevClickAx = undefined;
     this.#fastStepPrevClickMetaSeq = -1;
+  }
 
+  async *#guardedStreamFast(
+    baseModel: LiveModel,
+    messages: ChatMessage[],
+    signal: AbortSignal,
+    options?: LiveModelCallOptions,
+    onBaseHandle?: (handle: LiveModelStreamHandle) => void,
+    onFirstChunk?: () => void,
+  ): AsyncIterable<string> {
+    this.#beginFastStep();
     const stepAbort = new AbortController();
     this.#fastStepStreamAbort = stepAbort;
     const onOuterAbort = (): void => {
@@ -4037,6 +4040,25 @@ export class LiveSkydiveHost extends EventEmitter {
       },
       endTask: () => baseExecutor.endTask(),
       releaseAll: () => baseExecutor.releaseAll(),
+      prepareScroll: (goal, frame) => {
+        if (baseExecutor !== this.#executor) return;
+        const epoch = this.#liveSpeechEpoch;
+        const plan = this.#executor.prepareScroll(goal, frame, () => {
+          const { known, status } = this.#resolveEffectivePermissions();
+          return (
+            known &&
+            status.accessibility === "granted" &&
+            status.screen_recording === "granted" &&
+            !status.relaunch_required &&
+            !this.#speechHeld &&
+            this.#liveSpeechEpoch === epoch &&
+            !this.#privacyHoldActive &&
+            !this.#screenSuspended
+          );
+        });
+        if (plan) this.#beginFastStep();
+        return plan;
+      },
       execute: async (cmd, frame, signal): Promise<LiveActionResult> => {
         if (cmd.kind === "gui" || cmd.kind === "overlay") {
           const isOverlay = cmd.kind === "overlay";
@@ -5206,6 +5228,7 @@ export class LiveSkydiveHost extends EventEmitter {
         break;
       }
 
+      case "ax.unchanged":
       case "ax.elements": {
         if (
           this.#privacyHoldActive ||
@@ -5222,6 +5245,14 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#composition.secureInput
         ) {
           return;
+        }
+        if (msg.type === "ax.unchanged") {
+          if (
+            this.#negotiatedCapabilities.negotiated.includes("ax.unchanged_v1")
+          ) {
+            this.#executor.onAxUnchanged(msg.data);
+          }
+          break;
         }
         const sanitizedAx = this.#frameRing.setAxElements(msg.data);
         this.#executor.onAxElements(sanitizedAx);

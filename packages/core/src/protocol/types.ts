@@ -755,6 +755,9 @@ export interface AxElementEntry {
   readonly window_id?: number;
   /** Native-only proof for the current snapshot, never derived from model text. */
   readonly is_focused_editable?: boolean;
+  /** Native AXScrollBar position, normalized to [0,1] for this pane only. */
+  readonly scroll_x?: number;
+  readonly scroll_y?: number;
   readonly is_selectable_row?: boolean;
   readonly is_default?: boolean;
   readonly is_cancel?: boolean;
@@ -772,6 +775,15 @@ export interface AxElementsData {
   readonly truncated: boolean;
   readonly selected_text?: string;
   readonly elements: readonly AxElementEntry[];
+}
+
+/** A fresh, identical native scan. This does not mint a new AX table. */
+export interface AxUnchangedData {
+  readonly table_id: string;
+  readonly table_frame_seq: number;
+  readonly frame_seq: number;
+  readonly target_pid: number;
+  readonly target_bundle_id: string;
 }
 
 export interface CommandPostState {
@@ -910,6 +922,7 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"mic.state", MicStateData>
   | SkydiveEnvelope<"media.frame.meta", MediaFrameMetaData>
   | SkydiveEnvelope<"ax.elements", AxElementsData>
+  | SkydiveEnvelope<"ax.unchanged", AxUnchangedData>
   | SkydiveEnvelope<"computer.command.results", ComputerCommandResultsData>
   | SkydiveEnvelope<"computer.input.nack", ComputerInputNackData>
   | SkydiveEnvelope<"confirm.response", ConfirmResponseData>

@@ -53,6 +53,7 @@ public enum SkydiveProtocolConstants {
         "hold_epoch",
         "timed_key_hold",
         "speech_hold_v2",
+        "ax.unchanged_v1",
         "speech_gate_ts_v1",
         "voice.partial_stop_v1",
         "safety_guardian_v1",
@@ -1019,6 +1020,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
     public let shortcut: String?
     public let isSelectableRow: Bool?
     public let isFocusedEditable: Bool?
+    public let scrollX: Double?
+    public let scrollY: Double?
 
     enum CodingKeys: String, CodingKey {
         case n, role, name, value, enabled, bounds, actions
@@ -1030,6 +1033,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         case shortcut
         case isSelectableRow = "is_selectable_row"
         case isFocusedEditable = "is_focused_editable"
+        case scrollX = "scroll_x"
+        case scrollY = "scroll_y"
     }
 
     public init(
@@ -1047,7 +1052,9 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         inDialog: Bool? = nil,
         shortcut: String? = nil,
         isSelectableRow: Bool? = nil,
-        isFocusedEditable: Bool? = nil
+        isFocusedEditable: Bool? = nil,
+        scrollX: Double? = nil,
+        scrollY: Double? = nil
     ) {
         self.n = n
         self.role = role
@@ -1064,6 +1071,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         self.shortcut = shortcut
         self.isSelectableRow = isSelectableRow
         self.isFocusedEditable = isFocusedEditable
+        self.scrollX = scrollX
+        self.scrollY = scrollY
     }
 }
 
