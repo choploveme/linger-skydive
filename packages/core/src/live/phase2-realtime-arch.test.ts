@@ -1670,12 +1670,13 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     // 1. activeSettle respects !this.streamsVision during audio-streaming wait (waitAudioStreamingObserveMs=1800ms)
     const runActiveSettleCase = async (
       withVisionStream: boolean,
-    ): Promise<{ activeSettlePreencodes: number; settledOffers: number }> => {
+    ): Promise<{ activeSettlePreencodes: number; offers: string[] }> => {
       const clock = new FakeClock();
       const frames = new SimpleFrameSource(makeSolidJpeg(1));
       const executor = new SimpleExecutor(clock);
       let activeSettlePreencodes = 0;
-      let settledOffers = 0;
+      const observations = new ObservationStore(clock.fn);
+      const offers: string[] = [];
       let turn = 0;
       let resolveWaitStarted!: () => void;
       const waitStarted = new Promise<void>((r) => {
@@ -1725,10 +1726,8 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
         },
       };
       if (withVisionStream) {
-        baseModel.offerVisionFrame = (cand: { readonly reason?: string }) => {
-          if (cand.reason === "settled") {
-            settledOffers += 1;
-          }
+        baseModel.offerVisionFrame = (cand: { readonly reason: string }) => {
+          offers.push(cand.reason);
         };
       }
 
@@ -1736,9 +1735,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
         model: baseModel as unknown as LiveModel,
         executor,
         frames,
-        ...(withVisionStream
-          ? { observations: new ObservationStore(clock.fn) }
-          : {}),
+        ...(withVisionStream ? { observations } : {}),
         clock: clock.fn,
         sleep: (ms, sig) =>
           new Promise<void>((resolve) => {
@@ -1763,15 +1760,32 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
       const taskPromise = loop.submitTask("wait during audio stream");
       await waitStarted;
       clock.advance(50);
-      loop.pushLive({ frame: makeSolidJpeg(99), ratio: 0.05 });
+      const frame = makeSolidJpeg(99);
+      if (withVisionStream) {
+        // The host admits and offers the frame before the trigger router
+        // pushes it into the running wait. Unadmitted frames are ignored.
+        observations.record(frame, {
+          seq: frame.companionSeq,
+          frame_gen: frame.frameGen,
+          display_id: 1,
+          width: frame.width,
+          height: frame.height,
+          scale: 1,
+          active_display_rect: [0, 0, frame.width, frame.height],
+          displays: [],
+          cursor: { x: 0, y: 0 },
+        });
+        loop.offerVisionFrame(frame, "active");
+      }
+      loop.pushLive({ frame, ratio: 0.05 });
       await taskPromise;
       await loop.close();
-      return { activeSettlePreencodes, settledOffers };
+      return { activeSettlePreencodes, offers };
     };
 
     const withStream = await runActiveSettleCase(true);
     expect(withStream.activeSettlePreencodes).toBe(0);
-    expect(withStream.settledOffers).toBe(0);
+    expect(withStream.offers).toEqual(["active"]);
 
     const withoutStream = await runActiveSettleCase(false);
     expect(withoutStream.activeSettlePreencodes).toBeGreaterThanOrEqual(1);
