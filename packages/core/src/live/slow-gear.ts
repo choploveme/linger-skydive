@@ -134,6 +134,7 @@ export interface SlowGearOptions {
 }
 
 export interface SlowGearReflectInput extends PointerFeedback {
+  readonly actionHint?: string;
   readonly goal: string;
   readonly step: number;
   readonly maxSteps: number;
@@ -807,6 +808,9 @@ export class SlowGear {
       maxSteps: input.maxSteps,
       executed: input.executed,
       postFrame: frameDims,
+      ...(attachableFrame && input.actionHint
+        ? { actionHint: input.actionHint }
+        : {}),
       ...(attachableFrame && input.landing
         ? { landing: input.landing, markerVisible: input.markerVisible }
         : {}),

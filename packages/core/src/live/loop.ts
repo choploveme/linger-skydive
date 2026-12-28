@@ -9,6 +9,7 @@
  * prefill.
  */
 import type { ObservationStore } from "./observation-store.js";
+import { capturedAfterAction, hostMonotonicClock } from "./observation-time.js";
 import type { VisionCandidate } from "./vision-queue.js";
 import { randomUUID } from "node:crypto";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
@@ -637,10 +638,7 @@ export class LiveLoop {
     this.#params = resolveLiveParams(options.params);
     this.#clock = options.clock ?? Date.now;
     this.#monotonicClock =
-      options.monotonicClock ??
-      (options.clock !== undefined && options.clock !== Date.now
-        ? options.clock
-        : () => performance.now());
+      options.monotonicClock ?? hostMonotonicClock(this.#clock);
     this.#sleep = options.sleep ?? defaultSleep;
     this.#metrics = options.metrics;
     this.#logger = options.logger;
@@ -1586,6 +1584,7 @@ export class LiveLoop {
       sessionId: this.#sessionId,
       jpeg: frame.jpeg,
       reason,
+      onEncodeStart: () => this.#observations?.startVision(frame),
       visionShm: this.#frames.getVisionShm?.(frame),
     });
   }
@@ -2009,6 +2008,7 @@ export class LiveLoop {
     this.#liveNotes = [];
     this.#lastLiveSpeechCueAt = Number.NEGATIVE_INFINITY;
     this.#currentTaskStep = 0;
+    this.#observations?.resetTask();
     this.#activeOnsetAnchor = undefined;
     this.#onsetAnchorTracker.clearCurrentAnchor();
     this.#hasPendingLiveSpeech = false;
@@ -3194,15 +3194,9 @@ export class LiveLoop {
             (currentFrame &&
               latestBeforeWait.seq === currentFrame.seq &&
               latestBeforeWait.companionSeq > currentFrame.companionSeq)) &&
-          (lastGui.settledFrameSeq !== undefined && lastGui.settledFrameSeq > 0
-            ? latestBeforeWait.companionSeq >= lastGui.settledFrameSeq
-            : isOpenCommand
-              ? latestBeforeWait.ts >= lastGui.startedAt
-              : lastGui.completedMonotonicMs !== undefined &&
-                  latestBeforeWait.captureMonotonicMs !== undefined
-                ? latestBeforeWait.captureMonotonicMs >=
-                  lastGui.completedMonotonicMs
-                : latestBeforeWait.ts >= lastGui.finishedAt);
+          (capturedAfterAction(latestBeforeWait, lastGui) ??
+            latestBeforeWait.ts >=
+              (isOpenCommand ? lastGui.startedAt : lastGui.finishedAt));
         const hasAnyFrameSource =
           currentFrame !== undefined ||
           latestBeforeWait !== undefined ||
@@ -3878,6 +3872,13 @@ export class LiveLoop {
           slowPostFrame !== undefined
             ? this.#frames.getVisionShm?.(slowPostFrame)
             : undefined;
+        this.#observations?.recordModelInput(
+          slowPostFrame,
+          "slow",
+          this.#lastActionFinishedAt,
+        );
+        const actionHint =
+          slowPostFrame && this.#observations?.actionHint(slowPostFrame);
         slowRes = await this.#slowGear.reflect({
           goal: resolveEffectiveGoal(),
           step,
@@ -3889,6 +3890,7 @@ export class LiveLoop {
             : {}),
           attachPostFrame: attachPostToSlow,
           ...landingFor(slowPostFrame),
+          ...(actionHint ? { actionHint } : {}),
           warnings: slowWarnings,
           signal: reflectSignal,
           beforeCommit: waitForIntent,
@@ -4216,7 +4218,21 @@ export class LiveLoop {
           )
         : undefined;
     if (axHint) this.#metrics?.recordObservation?.("axHints");
-    const userText = axHint ? input.userText + "\n" + axHint : input.userText;
+    // No delta for a crop, a local command or an unobserved execution basis.
+    const observedFrame =
+      !input.localCommand &&
+      input.executionFrame &&
+      (safeFrames.at(-1) === input.executionFrame ||
+        (!input.attachFrames.length &&
+          this.#lastCommittedImageSeq() === input.executionFrame.seq))
+        ? input.executionFrame
+        : undefined;
+    let modelInputId: number | undefined;
+    const actionHint =
+      observedFrame && this.#observations?.actionHint(observedFrame);
+    const userText = [input.userText, axHint, actionHint]
+      .filter(Boolean)
+      .join("\n");
 
     let requestMessages: ChatMessage[];
     if (input.ephemeral) {
@@ -4736,11 +4752,16 @@ export class LiveLoop {
         )
           break;
 
+        const gui = isLiveGuiCommand(effectiveCmd);
+        const actionId = gui
+          ? this.#observations?.beginAction(input.executionFrame, modelInputId)
+          : undefined;
         const res = await this.#executor.execute(
           effectiveCmd,
           input.executionFrame,
           signal,
         );
+        if (gui) this.#observations?.finishAction(actionId, res);
         if (!res.preempted) {
           this.#recordActionFinished(res.finishedAt);
         }
@@ -4919,6 +4940,11 @@ export class LiveLoop {
           sentLedgerEstimate = this.#ledger.estimateTokens();
           sentLedgerEpoch = this.#ledger.prefixEpoch;
         }
+        modelInputId = this.#observations?.recordModelInput(
+          observedFrame,
+          "fast",
+          this.#lastActionFinishedAt,
+        );
         const iterable = (this.#model as ExtendedLiveModel).streamFast(
           requestMessages,
           stepStreamAc.signal,

@@ -475,6 +475,43 @@ describe("asynchronous vision sampling", () => {
     return { client, requests };
   }
 
+  it("associates a verified reader receipt with its source before the next model request", async () => {
+    vi.useFakeTimers();
+    const { client, requests } = reader();
+    const store = new ObservationStore(() => 1100);
+    const f = frame(1);
+    store.record(f, meta(1));
+    client.offerVisionFrame({
+      ...candidate(1),
+      jpeg: f.jpeg,
+      onEncodeStart: () => store.startVision(f),
+    });
+    await vi.advanceTimersByTimeAsync(5);
+    expect(requests).toEqual(["load", "pre"]);
+    store.recordModelInput(f, "fast");
+    expect(store.lastModelObservation()?.point.vision).toMatchObject({
+      imageId: computeFrameBlobKey("data:image/jpeg;base64,AQ=="),
+      readyAtMs: 1100,
+    });
+    client.clearVisionFrames();
+  });
+
+  it("keeps encode spacing on the host monotonic clock when wall time jumps", async () => {
+    vi.useFakeTimers();
+    const encoded: number[] = [];
+    const queue = new VisionQueue(async (f) => {
+      encoded.push(f.jpeg[0]!);
+      return ready;
+    });
+    queue.offer(candidate(1));
+    await vi.advanceTimersByTimeAsync(10);
+    vi.setSystemTime(Date.now() - 60_000);
+    queue.offer(candidate(2));
+    await vi.advanceTimersByTimeAsync(110);
+    expect(encoded).toEqual([1, 2]);
+    queue.clear();
+  });
+
   it("uses a single early load check for the next keyboard frame, never uploads before capture", async () => {
     vi.useFakeTimers();
     const { client, requests } = reader();

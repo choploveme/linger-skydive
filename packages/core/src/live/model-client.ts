@@ -1285,6 +1285,7 @@ export class LiveModelClient implements LiveModel {
         this.#onObservation?.("visionBusy");
         return { ok: false, status: "skipped_busy" };
       }
+      const markReady = frame.onEncodeStart?.();
       const result = await this.preencodeFrame(frame.jpeg, {
         signal,
         dataUrl,
@@ -1294,6 +1295,13 @@ export class LiveModelClient implements LiveModel {
         sessionId: frame.sessionId,
         visionShm: frame.visionShm,
       });
+      if (
+        !signal.aborted &&
+        result.ok &&
+        result.status === "ready" &&
+        result.imageId
+      )
+        markReady?.(result.imageId);
       if (!signal.aborted)
         this.#onObservation?.(
           result.ok
@@ -1304,7 +1312,7 @@ export class LiveModelClient implements LiveModel {
         );
       return result;
     },
-    Date.now,
+    undefined,
     (sessionId, key) =>
       this.#frameDedupClients.get(sessionId)?.hasKey(key) ?? false,
   );

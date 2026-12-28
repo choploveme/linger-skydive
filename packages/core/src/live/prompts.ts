@@ -619,6 +619,7 @@ export function slowReflectTurn(
     readonly maxSteps: number;
     readonly executed: readonly ExecutedLineInfo[];
     readonly postFrame: FrameDims | undefined;
+    readonly actionHint?: string;
     readonly warnings: readonly string[];
     readonly historyRange?: { readonly from: number; readonly to: number };
     readonly coordinateSpace?: ResolvedCoordinateSpace;
@@ -656,6 +657,7 @@ export function slowReflectTurn(
   );
   const note = landingNote(input);
   if (note) lines.push(note);
+  if (input.actionHint) lines.push(input.actionHint);
   for (const w of input.warnings) lines.push(`Warning: ${w}`);
   if (input.historyRange) {
     lines.push(

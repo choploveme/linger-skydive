@@ -1956,11 +1956,23 @@ export function computeMotionKinematics(
       : 3;
   const maxTransitions = Math.max(1, Math.min(4, Math.floor(rawMaxTrans)));
 
+  // Both the pair interval and the distance between transition midpoints
+  // must come from a single clock, even for a mixed legacy/native trajectory.
+  if (
+    frames.some(
+      (f) =>
+        f.frameGen !== lastFrame.frameGen ||
+        f.activeDisplayId !== lastFrame.activeDisplayId,
+    )
+  )
+    return undefined;
+  const native = frames.every((f) => Number.isFinite(f.captureMonotonicMs));
+  const time = (f: LiveFrame) => (native ? f.captureMonotonicMs! : f.ts);
   const allTransitions: Array<MotionTransitionSummary & { midTs: number }> = [];
   for (let i = 1; i < frames.length; i += 1) {
     const prev = frames[i - 1]!;
     const curr = frames[i]!;
-    const dtMs = curr.ts - prev.ts;
+    const dtMs = time(curr) - time(prev);
     if (!Number.isFinite(dtMs) || dtMs < 16) continue;
     const prevGrid = lumaGridCache.get(prev.jpeg);
     const currGrid = lumaGridCache.get(curr.jpeg);
@@ -1979,7 +1991,7 @@ export function computeMotionKinematics(
       fromSeq: prev.seq,
       toSeq: curr.seq,
       dtMs,
-      midTs: (prev.ts + curr.ts) * 0.5,
+      midTs: (time(prev) + time(curr)) * 0.5,
       blobs,
     });
   }
@@ -2488,6 +2500,13 @@ function isFrameFreshAfter(frame: LiveFrame, afterTs: number): boolean {
       return frame.captureMonotonicMs > afterTs;
     }
   }
+  // An epoch receive time is never evidence for a boot-relative cutoff.
+  if (
+    afterTs > 0 &&
+    afterTs < WALL_CLOCK_EPOCH_THRESHOLD_MS &&
+    frame.ts >= WALL_CLOCK_EPOCH_THRESHOLD_MS
+  )
+    return false;
   return frame.ts > afterTs;
 }
 
@@ -3433,10 +3452,9 @@ export class LiveFrameStore implements LiveFrameSource {
         meta.other_display_windows && meta.other_display_windows.length > 0
           ? meta.other_display_windows
           : undefined,
-      ...(meta.capture_monotonic_ms !== undefined
-        ? { captureMonotonicMs: meta.capture_monotonic_ms }
-        : {}),
-      ...(scaledPointerMarker ? { pointerMarker: scaledPointerMarker } : {}),
+      // Only pixels are shared. Never borrow observation metadata from a previous capture.
+      captureMonotonicMs: meta.capture_monotonic_ms,
+      pointerMarker: scaledPointerMarker,
       secureInput,
       ...(meta.frontmost_app !== undefined
         ? { frontmostApp: meta.frontmost_app }
