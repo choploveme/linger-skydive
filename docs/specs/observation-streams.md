@@ -43,13 +43,27 @@ and only tell the model to inspect a crosshair when it matches the displayed
 frame. Coordinates alone do not establish that the action succeeded. The
 original image and its embedding key stay intact.
 
+## Review and action timing
+
+When Slow returns, Fast refreshes the last motion sample from the same
+capture scope. A single sequence number survives eviction during a long
+review. An identical image advances the action basis without another upload.
+
+After GUI input, the companion's capture time and settled sequence must
+both meet the receipt when available. A late capture cannot satisfy the
+wait or validate an AX hint. The existing deadline still applies. On
+timeout, the loop pauses if it would otherwise promote a known pre-action
+image. Legacy peers use host timing and an explicit stale warning.
+
 ## Accessibility on macOS
 
 Peers negotiate `ax_revision_v1`. The latest approved capture anchors the
 target and window permissions. Observer events can invalidate and refresh a
 foreground tree while the image stays unchanged. Value events coalesce over
-40 ms. While the task or microphone is active, a missed-notification check
-becomes due after 2 s with full subscription coverage or 500 ms otherwise.
+40 ms. Event-driven rescans respect a 450 ms cooldown. A forced scan can
+preempt a delayed scan. While the task or microphone is active, a missed
+notification check becomes due after 2 s with full subscription coverage
+or 500 ms otherwise.
 Scans run serially, with one pending wakeup. An event during a scan invalidates
 its result.
 
@@ -62,7 +76,8 @@ its result.
 
 Legacy peers retain frame-based AX delivery. Ordinary Fast steps wait zero
 milliseconds for AX. Hints contain only fixed state labels from a recent,
-complete table. A changed image can use hints if the same identified target
+complete table. A verified revision reuses its fixed labels after the timing
+checks. A changed image can use hints if the same identified target
 was scanned across its capture time and the scan took at most 250 ms. Click
 and typing bindings retain the existing stricter checks. A step freezes the
 original table for target comparison even if another scan arrives for the

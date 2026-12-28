@@ -5,10 +5,19 @@ import type {
   MediaFrameMetaData,
 } from "../protocol/types.js";
 import type { LiveFrame } from "./types.js";
+import {
+  capturedAfterAction,
+  hostMonotonicClock,
+  type ActionBoundary,
+} from "./observation-time.js";
+
+const MAX_AGE_MS = 1500;
 
 /** Only references to admitted live frames, never a second JPEG/AX transport. */
 export class ObservationStore {
   #frames: LiveFrame[] = [];
+  #latestAt = 0;
+  #reviewSeq?: number;
   #bytes = 0;
   #scope = "";
   #pid: number | undefined;
@@ -18,15 +27,20 @@ export class ObservationStore {
   #ax:
     | {
         table: AxElementsData;
+        hint?: string;
         scan: AxVerifiedData["scan"];
         received: number;
         frame: LiveFrame;
       }
     | undefined;
 
-  constructor(private readonly clock: () => number = Date.now) {}
+  constructor(
+    private readonly clock: () => number = Date.now,
+    private readonly monotonic = hostMonotonicClock(clock),
+  ) {}
 
   clear(): void {
+    this.#reviewSeq = undefined;
     this.#frames = [];
     this.#scope = "";
     this.#bytes = this.#generation = this.#scanId = 0;
@@ -69,6 +83,7 @@ export class ObservationStore {
     this.#bundle = bundle;
     this.#scope = scope;
     this.#frames.push(frame);
+    this.#latestAt = this.monotonic();
     this.#bytes += frame.jpeg.byteLength;
     while (
       this.#frames.length > 1 &&
@@ -122,6 +137,7 @@ export class ObservationStore {
     this.#scanId = data.scan.id;
     this.#ax = {
       table: ax.table,
+      hint: ax.hint,
       scan: data.scan,
       frame,
       received: this.clock(),
@@ -137,7 +153,7 @@ export class ObservationStore {
       !scan ||
       scan.generation < this.#generation ||
       scan.id <= this.#scanId ||
-      (this.#ax && this.#ax.table.frame_seq > table.frame_seq) ||
+      (this.#ax && this.#ax.frame.companionSeq > table.frame_seq) ||
       (frame.captureMonotonicMs !== undefined &&
         scan.started_ms < frame.captureMonotonicMs)
     )
@@ -148,6 +164,29 @@ export class ObservationStore {
     return true;
   }
 
+  latest(): LiveFrame | undefined {
+    return this.#frames.at(-1);
+  }
+
+  // A long review can outlive the ring. Keep only the admitted sequence
+  // until the next review or a scope reset, never a reference to its image.
+  beginReview(frame: LiveFrame | undefined): void {
+    this.#reviewSeq =
+      frame && this.contains(frame) ? frame.companionSeq : undefined;
+  }
+
+  latestAfterReview(): LiveFrame | undefined {
+    const latest = this.latest();
+    if (
+      latest &&
+      this.#reviewSeq !== undefined &&
+      latest.companionSeq > this.#reviewSeq &&
+      this.monotonic() - this.#latestAt <= MAX_AGE_MS
+    )
+      return latest;
+    return undefined;
+  }
+
   /** Only advance a normal, full-sized observation inside the current scope. */
   select(frame: LiveFrame): LiveFrame {
     const latest = this.#frames.at(-1);
@@ -155,7 +194,7 @@ export class ObservationStore {
       !latest ||
       !this.#frames.includes(frame) ||
       latest === frame ||
-      this.clock() - latest.ts > 1500 ||
+      this.monotonic() - this.#latestAt > MAX_AGE_MS ||
       latest.width !== frame.width ||
       latest.height !== frame.height
     )
@@ -186,19 +225,33 @@ export class ObservationStore {
 
   // No AX names, values, ids, bounds, or selected text enter the prompt.
   // Use a self-contained state summary so eviction cannot orphan a delta.
-  hint(frame: LiveFrame, afterActionMs: number): string | undefined {
+  hint(
+    frame: LiveFrame,
+    afterActionMs: number,
+    boundary?: ActionBoundary,
+  ): string | undefined {
     const ax = this.#ax;
     if (
       !ax ||
       frame.secureInput ||
       !this.#frames.includes(frame) ||
-      frame.ts < afterActionMs ||
       frame.companionSeq < ax.frame.companionSeq ||
-      ax.received <= afterActionMs ||
-      this.clock() - ax.received > 1500 ||
+      this.clock() - ax.received > MAX_AGE_MS ||
+      ax.scan.finished_ms < ax.scan.started_ms ||
       ax.table.truncated
     )
       return;
+    // A late AX result can predate the action even on identical pixels.
+    // Use the existing verification anchor without walking the table again.
+    const native = boundary && capturedAfterAction(frame, boundary);
+    if (native === false) return;
+    if (native && boundary) {
+      if (
+        ax.scan.started_ms < (boundary.completedMonotonicMs ?? 0) ||
+        ax.frame.companionSeq < (boundary.settledFrameSeq ?? 0)
+      )
+        return;
+    } else if (frame.ts < afterActionMs || ax.received <= afterActionMs) return;
     // When video outruns AX, a frame captured during the same bounded scan
     // can use these non-actionable facts. Never transfer native handles.
     if (frame.seq !== ax.frame.seq) {
@@ -213,6 +266,9 @@ export class ObservationStore {
       )
         return;
     }
+    // ax.verified keeps the same table revision. Cache even an empty
+    // summary, but always recheck eligibility before returning it.
+    if (ax.hint !== undefined) return ax.hint || undefined;
     const elements = ax.table.elements;
     const facts: string[] = [];
     if (elements.some((e) => e.is_focused_editable))
@@ -233,8 +289,9 @@ export class ObservationStore {
       )
     )
       facts.push("vertical scroll area");
-    return facts.length
+    ax.hint = facts.length
       ? "[AX hints, verify visually] " + facts.join(", ")
-      : undefined;
+      : "";
+    return ax.hint || undefined;
   }
 }
