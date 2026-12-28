@@ -615,6 +615,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
           api_key: secretKey,
           model_id: "mock-vlm-vision-35b",
           context_window: 65536,
+          coordinate_space: "pixels",
         }),
         "utf8",
       );
@@ -1063,6 +1064,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       const vlm = resolveVlmEndpointConfig({
         baseUrl: mockServer.baseUrl,
         model: "mock-vlm-audio-cont",
+        coordinateSpace: "pixels",
       });
 
       const browserFactory: LiveEvalBrowserFactory = {
@@ -1328,6 +1330,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       const vlm = resolveVlmEndpointConfig({
         baseUrl: mockServer.baseUrl,
         model: "mock-vlm-b1-webaudio",
+        coordinateSpace: "pixels",
       });
 
       // Synthesize a real 320ms 24kHz mono PCM16 voiced sine wave for acoustic-live VAD + STT!
@@ -1456,5 +1459,37 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
     } finally {
       await mockServer.close();
     }
+  });
+
+  it("does not leak byok.coordinate_space onto CLI-overridden model or baseUrl", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "arena-byok-coord-"));
+    tempDirs.push(tmpDir);
+    const byokPath = path.join(tmpDir, "byok.json");
+    writeFileSync(
+      byokPath,
+      JSON.stringify({
+        base_url: "https://opencode.ai",
+        path: "/zen/v1",
+        endpoint: "/chat/completions",
+        model_id: "deepseek-v4.1-flash",
+        coordinate_space: "norm1000",
+      }),
+      "utf8",
+    );
+
+    const inherited = resolveVlmEndpointConfig({ byokConfigPath: byokPath });
+    expect(inherited.coordinateSpace).toBe("norm1000");
+
+    const overriddenModel = resolveVlmEndpointConfig({
+      byokConfigPath: byokPath,
+      model: "openai/gpt-4.1",
+    });
+    expect(overriddenModel.coordinateSpace).toBeUndefined();
+
+    const overriddenUrl = resolveVlmEndpointConfig({
+      byokConfigPath: byokPath,
+      baseUrl: "https://api.openai.com/v1",
+    });
+    expect(overriddenUrl.coordinateSpace).toBeUndefined();
   });
 });

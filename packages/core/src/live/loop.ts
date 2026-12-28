@@ -2616,8 +2616,7 @@ export class LiveLoop {
     let consecutiveStaleContextSteps = 0;
     let consecutiveSuppressedCycles = 0;
     let realtimePrematureDoneNudges = 0;
-    const reportedSteps = (): number =>
-      Math.max(step, turnIndex > 0 ? 1 : 0);
+    const reportedSteps = (): number => Math.max(step, turnIndex > 0 ? 1 : 0);
     this.#recordFrameForOnsetAnchor(initialFrame);
     let firstStepTtftMs: number | undefined;
     const standaloneInstantGoal = matchStandaloneInstantCommand(goal, this.#os);
@@ -2701,10 +2700,7 @@ export class LiveLoop {
     // Always preserves every `Live user updates:` amendment verbatim, and falls
     // back to the full goal if any mid-task ledger eviction may have folded Turn 1.
     const resolveContinuationGoal = (): string => {
-      if (
-        goal.length <= 220 ||
-        this.#ledger.evictions > evictionsAtTaskStart
-      ) {
+      if (goal.length <= 220 || this.#ledger.evictions > evictionsAtTaskStart) {
         return resolveEffectiveGoal();
       }
       const compactBase = `${(goal.split(/\r?\n/u).find((l) => l.trim().length > 0) ?? goal).trim().slice(0, 180)} (see full request in Turn 1)`;
@@ -3385,9 +3381,10 @@ export class LiveLoop {
                   lastGui.startedAt,
                 )
               : postFrame);
-          lastLanding = !stepRes.lastDragStart && marked?.pointerMarker
-            ? { point: marked.pointerMarker, frame: marked }
-            : { point: stepRes.lastPointerLanding, frame: executionFrame };
+          lastLanding =
+            !stepRes.lastDragStart && marked?.pointerMarker
+              ? { point: marked.pointerMarker, frame: marked }
+              : { point: stepRes.lastPointerLanding, frame: executionFrame };
         }
         prevDragStart = stepRes.lastDragStart;
 
@@ -3405,13 +3402,17 @@ export class LiveLoop {
           executionFrame.width > 0 &&
           executionFrame.height > 0
         ) {
-          const dragDiff = computeFrameLumaDiffRatio(executionFrame, postFrame, {
-            excludePoints: [
-              executionFrame.pointerMarker,
-              postFrame.pointerMarker ?? stepRes.lastPointerLanding,
-            ],
-            excludeRadiusCells: 2,
-          });
+          const dragDiff = computeFrameLumaDiffRatio(
+            executionFrame,
+            postFrame,
+            {
+              excludePoints: [
+                executionFrame.pointerMarker,
+                postFrame.pointerMarker ?? stepRes.lastPointerLanding,
+              ],
+              excludeRadiusCells: 2,
+            },
+          );
           if (dragDiff !== undefined && dragDiff < 0.004) {
             const grabPt =
               coordSpace === "norm1000"
@@ -4392,6 +4393,20 @@ export class LiveLoop {
       this.#ledger.appendUser(userText, images, input.appendOptions);
       if (safeFrames.length > 0) {
         this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
+      }
+      if (
+        this.#isRemote() &&
+        this.#currentTaskStep > 1 &&
+        this.#params.remoteActiveImageStripThreshold > 0
+      ) {
+        // Remote WAN endpoints lack local `linger-blob://` dedup: cap in-flight
+        // multi-step history screenshots with hysteresis (`4 -> 2`) so each turn
+        // avoids re-uploading megabytes of base64 JPEGs over public HTTPS while
+        // skipping background WAN prefills (`stripImagesForRemote`).
+        this.#ledger.stripImagesForRemote(
+          this.#params.remoteActiveImageStripThreshold,
+          this.#params.remoteActiveImageKeepTurns,
+        );
       }
       if (
         !this.#isRemote() &&
