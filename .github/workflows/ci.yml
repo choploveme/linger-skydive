@@ -4,15 +4,11 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "LICENSE"
   pull_request:
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "LICENSE"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 # Only newer commits of the same pull request supersede a run.
 concurrency:
@@ -20,10 +16,56 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Brand & Path Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Run brand hygiene gate
+        run: node scripts/check-brand.mjs
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git diff -z --name-only --no-renames "origin/${BASE_REF}...HEAD" \
+              | node scripts/ci-check-plan.mjs -z --format github >>"$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "push" ] \
+            && [ -n "$PUSH_BEFORE" ] \
+            && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] \
+            && git rev-parse --verify "${PUSH_BEFORE}^{commit}" >/dev/null 2>&1 \
+            && git merge-base --is-ancestor "$PUSH_BEFORE" HEAD 2>/dev/null; then
+            git diff -z --name-only --no-renames "$PUSH_BEFORE" HEAD \
+              | node scripts/ci-check-plan.mjs -z --format github >>"$GITHUB_OUTPUT"
+          else
+            node scripts/ci-check-plan.mjs --all --format github >>"$GITHUB_OUTPUT"
+          fi
+
   node:
     name: Node (ubuntu-latest)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
     runs-on: ubuntu-latest
     steps:
+      - name: Fail when brand or path gate failed
+        if: needs.changes.result != 'success'
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "::error::Brand & Path Gate did not succeed (${CHANGES_RESULT}); refusing to skip checks."
+          exit 1
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -43,9 +85,18 @@ jobs:
 
   macos-m5:
     name: macOS Swift & Node (m5-119)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
     runs-on: [self-hosted, macOS, ARM64, m5-119]
     steps:
+      - name: Fail when brand or path gate failed
+        if: needs.changes.result != 'success'
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "::error::Brand & Path Gate did not succeed (${CHANGES_RESULT}); refusing to skip checks."
+          exit 1
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -68,6 +119,8 @@ jobs:
 
   windows-rust:
     name: Windows Rust Helper (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -76,6 +129,14 @@ jobs:
           - ubuntu-latest
           - windows-latest
     steps:
+      - name: Fail when brand or path gate failed
+        if: needs.changes.result != 'success'
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "::error::Brand & Path Gate did not succeed (${CHANGES_RESULT}); refusing to skip checks."
+          exit 1
       - uses: actions/checkout@v4
       - name: Run cargo workspace tests
         run: cargo test --manifest-path native/windows/Cargo.toml --workspace
