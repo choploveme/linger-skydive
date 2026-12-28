@@ -23,6 +23,10 @@ import type {
   SkydiveSettingsSection,
 } from "../../protocol/types.js";
 import type {
+  HostDelegateBackgroundResolution,
+  HostDelegateBackgroundTaskEvent,
+} from "../../host-bridge/hybrid-protocol.js";
+import type {
   ConnectorActionCatalog,
   SkydiveDelegationHandler,
 } from "../../safety/delegation.js";
@@ -265,6 +269,24 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
   readonly preemptActuatorLease?: boolean;
   readonly excludedWindowIds?: readonly number[];
   readonly delegationHandler?: SkydiveDelegationHandler;
+  /** Disable built-in PlaywrightBackgroundWorkerPool when hosted by Linger (`--host-ipc`). */
+  readonly allowPlaywrightPool?: boolean;
+  /** Async pre-HID barrier hook for thin-host external foreground lease confirmation. */
+  readonly onBeforePhysicalInput?: (info: {
+    readonly cmdId: string;
+    readonly summary: string;
+    readonly mode: SkydiveMode;
+    readonly signal: AbortSignal;
+  }) =>
+    | Promise<{ readonly allowed: boolean; readonly reason?: string } | void>
+    | { readonly allowed: boolean; readonly reason?: string }
+    | void;
+  /** Bridge forwarding pre-observation trusted background delegations to the host IPC peer. */
+  readonly backgroundDelegationBridge?: (
+    event: HostDelegateBackgroundTaskEvent,
+  ) => Promise<HostDelegateBackgroundResolution>;
+  /** Optional readiness predicate indicating whether a capable host peer accepts background delegations. */
+  readonly isBackgroundDelegationReady?: () => boolean;
   readonly grantedWorkspaceRoots?: () => readonly string[];
   readonly connectorActionCatalog?: () => ConnectorActionCatalog;
   readonly hostEventBus?: SkydiveHostEventBus;

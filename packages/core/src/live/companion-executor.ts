@@ -415,6 +415,21 @@ export interface CompanionExecutorOptions {
    */
   readonly enableHostDirectOpen?: boolean;
   readonly onRequestWakeCapture?: (reason: string) => void;
+  /**
+   * Optional async pre-dispatch barrier invoked immediately before any
+   * physical desktop input (`drive` mode) is written to the companion. Used in
+   * thin-host mode to acquire/confirm the external foreground lease when
+   * background CUA/Browser-Use tasks are active.
+   */
+  readonly onBeforePhysicalInput?: (info: {
+    readonly cmdId: string;
+    readonly summary: string;
+    readonly mode: SkydiveMode;
+    readonly signal: AbortSignal;
+  }) =>
+    | Promise<{ readonly allowed: boolean; readonly reason?: string } | void>
+    | { readonly allowed: boolean; readonly reason?: string }
+    | void;
   readonly onBeforeDispatch?: (cmdId: string, summary: string) => void;
   readonly onAbortDispatch?: (cmdId: string) => void;
   readonly onSay?: (text: string) => void | Promise<void>;
@@ -1006,6 +1021,9 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #isScreenCaptureAvailable: (() => boolean) | undefined;
   readonly #enableHostDirectOpen: boolean;
   readonly #onRequestWakeCapture: ((reason: string) => void) | undefined;
+  readonly #onBeforePhysicalInput:
+    | CompanionExecutorOptions["onBeforePhysicalInput"]
+    | undefined;
   readonly #onBeforeDispatch:
     | ((cmdId: string, summary: string) => void)
     | undefined;
@@ -1114,6 +1132,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#isScreenCaptureAvailable = options.isScreenCaptureAvailable;
     this.#enableHostDirectOpen = options.enableHostDirectOpen ?? false;
     this.#onRequestWakeCapture = options.onRequestWakeCapture;
+    this.#onBeforePhysicalInput = options.onBeforePhysicalInput;
     this.#onBeforeDispatch = options.onBeforeDispatch;
     this.#onAbortDispatch = options.onAbortDispatch;
     this.#onSay = options.onSay;
@@ -2938,6 +2957,30 @@ export class CompanionExecutor implements LiveExecutor {
       }
       if (binding) this.#controlBinding = undefined;
       const summary = cmdsToSend.map((c) => c.line).join("; ") || cmd.raw;
+
+      if (needsLease && mode === "drive" && this.#onBeforePhysicalInput) {
+        const barrier = await this.#onBeforePhysicalInput({
+          cmdId,
+          summary,
+          mode,
+          signal,
+        });
+        if (signal.aborted) {
+          return this.#finishResult(cmd, startedAt, false, "aborted");
+        }
+        if (this.#getMode() !== "drive") {
+          return this.#finishResult(cmd, startedAt, false, "mode_changed");
+        }
+        if (barrier && barrier.allowed === false) {
+          return this.#finishResult(
+            cmd,
+            startedAt,
+            false,
+            barrier.reason ?? "foreground_lease_denied",
+          );
+        }
+      }
+
       const frameSeq =
         approvedGrant?.frameSeq ??
         this.#latestMeta?.seq ??
@@ -3760,6 +3803,29 @@ export class CompanionExecutor implements LiveExecutor {
 
       const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
+
+      if (needsLease && mode === "drive" && this.#onBeforePhysicalInput) {
+        const barrier = await this.#onBeforePhysicalInput({
+          cmdId,
+          summary,
+          mode,
+          signal,
+        });
+        if (signal.aborted) {
+          return { sent: false, ok: false, error: "aborted" };
+        }
+        if (this.#getMode() !== "drive") {
+          return { sent: false, ok: false, error: "mode_changed" };
+        }
+        if (barrier && barrier.allowed === false) {
+          return {
+            sent: false,
+            ok: false,
+            error: barrier.reason ?? "foreground_lease_denied",
+          };
+        }
+      }
+
       const frameSeq =
         approvedGrant?.frameSeq ??
         this.#latestMeta?.seq ??

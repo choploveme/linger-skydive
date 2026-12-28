@@ -377,7 +377,9 @@ export class SkydiveMcpSession {
             content: [{ type: "text", text: JSON.stringify(res) }],
           };
         }
-        const turnRes = await this.#host.runTurn(goal);
+        const turnRes = await this.#host.runTurn(goal, {
+          allowPreObservationDelegation: false,
+        });
         return {
           ...(turnRes.ok ? {} : { isError: true }),
           content: [

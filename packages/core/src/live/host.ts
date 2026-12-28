@@ -5,6 +5,20 @@
  */
 
 import { randomUUID } from "node:crypto";
+import {
+  detectExplicitBackgroundDelegationIntent,
+  formatHandoffPromptForForeground,
+  MAX_HANDOFF_DEPTH,
+  type BackgroundDelegationTier,
+  type GlobalBrakeReason,
+  type HandoffPacketV1,
+  type HostBackgroundNotePayload,
+  type HostBackgroundStateUpdate,
+  type HostDelegateBackgroundResolution,
+  type HostDelegateBackgroundTaskEvent,
+  type HostGlobalBrakeEvent,
+  type StopSessionOrigin,
+} from "../host-bridge/hybrid-protocol.js";
 import { ObservationStore } from "./observation-store.js";
 import {
   PREFLIGHT_CAPTURE_PREFIX,
@@ -600,6 +614,19 @@ export class LiveSkydiveHost extends EventEmitter {
   readonly #hostEvents: SkydiveHostEventBus;
   readonly #delegationAuthorizer = new DelegationAuthorizer();
   readonly #delegationHandler: SkydiveDelegationHandler | undefined;
+  #beforePhysicalInputHook: LiveSkydiveHostOptions["onBeforePhysicalInput"];
+  #backgroundDelegationBridge:
+    | LiveSkydiveHostOptions["backgroundDelegationBridge"]
+    | undefined;
+  #isBackgroundDelegationReady: (() => boolean) | undefined;
+  #backgroundState: HostBackgroundStateUpdate = { activeCount: 0 };
+  readonly #trackedHandoffIds = new Set<string>();
+  readonly #backgroundDigests: string[] = [];
+  readonly #pendingEscalationPackets = new Map<string, HandoffPacketV1>();
+  readonly #activeHandoffs = new Map<symbol, number>();
+  #stopEpoch = 0;
+  #temporaryModeOwner: symbol | undefined;
+  #temporaryModeRestoreTo: SkydiveMode | undefined;
   readonly #grantedWorkspaceRoots: (() => readonly string[]) | undefined;
   readonly #connectorActionCatalog: (() => ConnectorActionCatalog) | undefined;
   #offLeaseReleased: (() => void) | undefined;
@@ -867,6 +894,9 @@ export class LiveSkydiveHost extends EventEmitter {
       options.excludedWindowIds ?? [],
     );
     this.#delegationHandler = options.delegationHandler;
+    this.#beforePhysicalInputHook = options.onBeforePhysicalInput;
+    this.#backgroundDelegationBridge = options.backgroundDelegationBridge;
+    this.#isBackgroundDelegationReady = options.isBackgroundDelegationReady;
     this.#grantedWorkspaceRoots = options.grantedWorkspaceRoots;
     this.#connectorActionCatalog = options.connectorActionCatalog;
     this.#hostEvents =
@@ -1046,6 +1076,12 @@ export class LiveSkydiveHost extends EventEmitter {
         if (this.#companionConnected && this.#server.isClientConnected) {
           this.#requestImmediateCompanionFrame(reason);
         }
+      },
+      onBeforePhysicalInput: async (info) => {
+        if (this.#beforePhysicalInputHook) {
+          return await this.#beforePhysicalInputHook(info);
+        }
+        return undefined;
       },
       onBeforeDispatch: (cmdId, summary) => {
         if (!this.#privacyHoldActive) {
@@ -1264,6 +1300,9 @@ export class LiveSkydiveHost extends EventEmitter {
       foregroundExecutor: this.#customExecutor ?? this.#executor,
       foregroundFrames: this.#frameStore,
       leaseManager: this.#actuatorLeaseManager,
+      ...(options.allowPlaywrightPool !== undefined
+        ? { allowPlaywrightPool: options.allowPlaywrightPool }
+        : {}),
       os: toPromptTargetOs(this.#targetOs),
       logger: liveLogger,
       clock: this.#clock,
@@ -1495,6 +1534,7 @@ export class LiveSkydiveHost extends EventEmitter {
           return await this.runTurn(req.instruction, {
             mode: req.mode,
             fromSpeech: true,
+            allowPreObservationDelegation: false,
           });
         } finally {
           req.signal?.removeEventListener("abort", onAbort);
@@ -1525,7 +1565,10 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         this.#directActionAbort?.abort();
         this.#releaseSpeechHold("discard");
-        this.stopSession(reason);
+        this.stopSession(reason, {
+          globalBrakeReason: "voice_stop",
+          emitGlobalBrake: !automatic,
+        });
       },
       onBargeIn: () => {
         if (this.#micSuppressed()) return;
@@ -1827,7 +1870,7 @@ export class LiveSkydiveHost extends EventEmitter {
     if (this.#enabled === enabled) return;
     this.#enabled = enabled;
     if (!enabled) {
-      this.stopSession("user_stop");
+      this.stopSession("user_stop", { emitGlobalBrake: false });
       this.hide();
       return;
     }
@@ -1866,7 +1909,17 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#emitStatus();
   }
 
-  stopSession(reason: SkydiveStopReason = "user_stop"): void {
+  stopSession(
+    reason: SkydiveStopReason = "user_stop",
+    options?: {
+      readonly origin?: StopSessionOrigin;
+      readonly globalBrakeReason?: GlobalBrakeReason;
+      readonly emitGlobalBrake?: boolean;
+    },
+  ): void {
+    const activeHandoffIds = this.getActiveHandoffIds();
+    this.#stopEpoch += 1;
+    this.#activeHandoffs.clear();
     this.#cancelVoiceWork();
     this.#cancelIntent(reason === "shutdown");
     if (reason === "shutdown") this.#retiring = true;
@@ -1918,7 +1971,300 @@ export class LiveSkydiveHost extends EventEmitter {
     } else {
       this.#server.sendJson("session.stop", { reason });
     }
+    const shouldEmitGlobalBrake =
+      options?.emitGlobalBrake !== false &&
+      options?.origin !== "desktop_brake" &&
+      (reason === "escape_killswitch" ||
+        reason === "user_stop" ||
+        options?.globalBrakeReason !== undefined);
+    if (shouldEmitGlobalBrake) {
+      const brakeEvent: HostGlobalBrakeEvent = {
+        reason:
+          options?.globalBrakeReason ??
+          (reason === "escape_killswitch" ? "double_escape" : "user_stop"),
+        origin: "skydive",
+        timestampMs: this.#clock(),
+        activeHandoffIds,
+      };
+      this.emit("globalBrake", brakeEvent);
+    }
     this.#emitStatus();
+  }
+
+  setBeforePhysicalInputHook(
+    hook: LiveSkydiveHostOptions["onBeforePhysicalInput"],
+  ): void {
+    this.#beforePhysicalInputHook = hook;
+  }
+
+  setBackgroundDelegationBridge(
+    bridge: LiveSkydiveHostOptions["backgroundDelegationBridge"],
+    isReady?: () => boolean,
+  ): void {
+    this.#backgroundDelegationBridge = bridge;
+    this.#isBackgroundDelegationReady = isReady;
+  }
+
+  #currentHandoffDepth(): number {
+    let maxDepth = 0;
+    for (const depth of this.#activeHandoffs.values()) {
+      if (depth > maxDepth) maxDepth = depth;
+    }
+    return maxDepth;
+  }
+
+  getPendingEscalationPacket(handoffId: string): HandoffPacketV1 | undefined {
+    return this.#pendingEscalationPackets.get(handoffId);
+  }
+
+  getBackgroundState(): HostBackgroundStateUpdate {
+    return this.#backgroundState;
+  }
+
+  getActiveHandoffIds(): readonly string[] {
+    const ids = new Set<string>(this.#trackedHandoffIds);
+    for (const task of this.#backgroundState.tasks ?? []) {
+      if (
+        task.handoffId &&
+        (task.status === "running" || task.status === "awaiting_approval")
+      ) {
+        ids.add(task.handoffId);
+      }
+    }
+    return [...ids];
+  }
+
+  getBackgroundDigests(): readonly string[] {
+    return [...this.#backgroundDigests];
+  }
+
+  updateBackgroundState(state: HostBackgroundStateUpdate): void {
+    this.#backgroundState = state;
+    if (state.tasks) {
+      for (const task of state.tasks) {
+        if (!task.handoffId) continue;
+        if (task.status === "running" || task.status === "awaiting_approval") {
+          this.#trackedHandoffIds.add(task.handoffId);
+        } else {
+          this.#trackedHandoffIds.delete(task.handoffId);
+        }
+      }
+    }
+    if (state.activeCount === 0 && (state.awaitingApprovalCount ?? 0) === 0) {
+      this.#trackedHandoffIds.clear();
+    }
+    // Surface background progress/approval summary on native capsule detail
+    // when foreground Skydive is idle (MVP without requiring native rebuild).
+    if (
+      this.#server.isClientConnected &&
+      !this.isRunning &&
+      !this.#retiring &&
+      this.#buddyState === "idle"
+    ) {
+      const approvalCount = state.awaitingApprovalCount ?? 0;
+      const detail =
+        approvalCount > 0
+          ? `后台等待审批 (${String(approvalCount)})${state.summary ? `: ${state.summary}` : ""}`
+          : state.activeCount > 0
+            ? `后台运行中 (${String(state.activeCount)})${state.summary ? `: ${state.summary}` : ""}`
+            : undefined;
+      this.#server.sendJson("computer.label.updated", {
+        state: "idle",
+        label: "Ready",
+        ...(detail ? { detail } : {}),
+      });
+    }
+    this.#emitStatus();
+  }
+
+  injectBackgroundNote(note: HostBackgroundNotePayload): {
+    readonly injected: boolean;
+    readonly spoke: boolean;
+  } {
+    const now = this.#clock();
+    const prefix = note.handoffId
+      ? `[Background ${note.kind} handoffId=${note.handoffId}]`
+      : `[Background ${note.kind}]`;
+    const formatted = `${prefix} ${note.summary}`.slice(0, 400);
+
+    this.#backgroundDigests.push(formatted);
+    if (this.#backgroundDigests.length > 8) {
+      this.#backgroundDigests.splice(0, this.#backgroundDigests.length - 8);
+    }
+    if (note.packet) {
+      this.#pendingEscalationPackets.set(note.packet.handoffId, note.packet);
+      if (this.#pendingEscalationPackets.size > 16) {
+        const oldest = this.#pendingEscalationPackets.keys().next().value;
+        if (oldest !== undefined) {
+          this.#pendingEscalationPackets.delete(oldest);
+        }
+      }
+    }
+    // Persist across turns in both history vault AND user-role background note
+    // queue (never Message 0 system prompt, preserving KV-cache prefixEpoch and
+    // keeping untrusted background content strictly out of system instructions).
+    this.#loop.history.recordProbe("background_note", formatted, now);
+    this.#loop.enqueueBackgroundContextNote(formatted);
+
+    if (
+      note.handoffId &&
+      (note.kind === "completed" || note.kind === "failed")
+    ) {
+      this.#trackedHandoffIds.delete(note.handoffId);
+      this.#pendingEscalationPackets.delete(note.handoffId);
+    }
+
+    let spoke = false;
+    if (this.#server.isClientConnected && !this.#privacyHoldActive) {
+      const allowSpeak = Boolean(
+        note.speak &&
+        !this.isRunning &&
+        !this.#loop.hasActiveTask &&
+        this.#settings.spokenRepliesEnabled &&
+        this.#voice.voiceMode !== "off" &&
+        this.#voice.voiceMode !== "xai-live",
+      );
+      this.#dispatchSay(note.summary, allowSpeak, true);
+      spoke = allowSpeak;
+    }
+
+    this.#hostEvents.publish({
+      kind: "background.note",
+      summary: formatted,
+      metadata: {
+        kind: note.kind,
+        ...(note.handoffId ? { handoffId: note.handoffId } : {}),
+        spoke,
+      },
+    });
+    return { injected: true, spoke };
+  }
+
+  async delegateBackgroundTask(input: {
+    readonly goal: string;
+    readonly tier: BackgroundDelegationTier;
+    readonly targetAppOrUrl?: string;
+    readonly rawUserUtterance?: string;
+    readonly timeoutMs?: number;
+  }): Promise<HostDelegateBackgroundResolution> {
+    const requestId = `del_${randomUUID()}`;
+    if (this.#currentHandoffDepth() >= MAX_HANDOFF_DEPTH) {
+      return {
+        requestId,
+        ok: false,
+        accepted: false,
+        rejectionCode: "HANDOFF_DEPTH_EXCEEDED",
+        error:
+          "Cannot re-delegate a task with handoffDepth >= 1; complete in foreground.",
+      };
+    }
+    if (!this.#backgroundDelegationBridge) {
+      return {
+        requestId,
+        ok: false,
+        accepted: false,
+        rejectionCode: "HOST_BRIDGE_UNAVAILABLE",
+        error: "Host background delegation bridge is not connected.",
+      };
+    }
+    const handoffId = `ho_${randomUUID()}`;
+    const stopEpochAtStart = this.#stopEpoch;
+    const packet: HandoffPacketV1 = {
+      schemaVersion: 1,
+      handoffId,
+      originEngine: "skydive",
+      handoffDepth: 1,
+      goal: input.goal.trim(),
+      ...(input.targetAppOrUrl ? { targetAppOrUrl: input.targetAppOrUrl } : {}),
+      completedReceipts: [],
+      createdAtMs: this.#clock(),
+    };
+    const event: HostDelegateBackgroundTaskEvent = {
+      requestId,
+      tier: input.tier,
+      packet,
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+    };
+    this.#trackedHandoffIds.add(handoffId);
+    const resolution = await this.#backgroundDelegationBridge(event);
+    const overrideHandoffId =
+      typeof resolution.handoffId === "string" &&
+      resolution.handoffId.trim().length > 0
+        ? resolution.handoffId.trim().slice(0, 128)
+        : undefined;
+    const resolvedHandoffId = overrideHandoffId ?? handoffId;
+    if (
+      !resolution.ok ||
+      resolution.accepted === false ||
+      this.#stopEpoch !== stopEpochAtStart
+    ) {
+      this.#trackedHandoffIds.delete(handoffId);
+      if (resolvedHandoffId !== handoffId) {
+        this.#trackedHandoffIds.delete(resolvedHandoffId);
+      }
+    } else if (resolvedHandoffId !== handoffId) {
+      this.#trackedHandoffIds.delete(handoffId);
+      this.#trackedHandoffIds.add(resolvedHandoffId);
+    }
+    return {
+      ...resolution,
+      requestId,
+      handoffId: resolvedHandoffId,
+    };
+  }
+
+  acceptHandoff(packet: HandoffPacketV1): {
+    readonly accepted: boolean;
+    readonly handoffId: string;
+    readonly error?: string;
+  } {
+    if (this.#retiring) {
+      return {
+        accepted: false,
+        handoffId: packet.handoffId,
+        error: "shutdown",
+      };
+    }
+    if (!this.#enabled) {
+      return {
+        accepted: false,
+        handoffId: packet.handoffId,
+        error: "disabled",
+      };
+    }
+    if (packet.handoffDepth > MAX_HANDOFF_DEPTH) {
+      return {
+        accepted: false,
+        handoffId: packet.handoffId,
+        error: "HANDOFF_DEPTH_EXCEEDED",
+      };
+    }
+    const prompt = formatHandoffPromptForForeground(packet);
+    this.#trackedHandoffIds.delete(packet.handoffId);
+    this.#pendingEscalationPackets.delete(packet.handoffId);
+    const handoffToken = Symbol(`handoff:${packet.handoffId}`);
+    this.#activeHandoffs.set(handoffToken, Math.max(1, packet.handoffDepth));
+    this.#loop.history.recordProbe(
+      "handoff_accepted",
+      `Accepted foreground handoff ${packet.handoffId} (depth=${String(packet.handoffDepth)}, receipts=${String(packet.completedReceipts.length)})`,
+      this.#clock(),
+    );
+    this.#wakeCaptureForActivity("handoff_accepted");
+    // Launch asynchronously so host-ipc `session.accept_handoff` returns in <10ms
+    // without tripping Desktop's default RPC timeout.
+    void this.#runLiveTask(prompt, "text", {
+      mode: "drive",
+      handoffPacket: packet,
+      handoffToken,
+      allowPreObservationDelegation: false,
+    }).catch((err) => {
+      this.#activeHandoffs.delete(handoffToken);
+      this.#logger.warn("skydive.handoff.run_failed", {
+        handoffId: packet.handoffId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+    return { accepted: true, handoffId: packet.handoffId };
   }
 
   // ---------------------------------------------------------------------------
@@ -3448,8 +3794,12 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   clearMemory(resetSettings = false): void {
-    this.stopSession("user_stop");
+    this.stopSession("user_stop", { emitGlobalBrake: false });
     this.#startupDigestBlock = "";
+    this.#backgroundDigests.length = 0;
+    this.#trackedHandoffIds.clear();
+    this.#pendingEscalationPackets.clear();
+    this.#activeHandoffs.clear();
     this.#loop.clearMemory();
     this.#syncLoopCustomInstructions();
     this.#sessionHistory = [];
@@ -3501,6 +3851,7 @@ export class LiveSkydiveHost extends EventEmitter {
       readonly targetBundleId?: string;
       readonly requiresVision?: boolean;
       readonly maxTurns?: number;
+      readonly allowPreObservationDelegation?: boolean;
     } = {},
   ): Promise<LiveHostTurnResult> {
     if (this.#retiring) {
@@ -4457,7 +4808,7 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#speechHoldEpoch += 1;
           this.#sendComputerHold(true, this.#pendingSpeechSeq);
           this.#resetPartialStopTracker();
-          this.stopSession("user_stop");
+          this.stopSession("user_stop", { globalBrakeReason: "voice_stop" });
           return true;
         }
       }
@@ -5190,371 +5541,496 @@ export class LiveSkydiveHost extends EventEmitter {
       readonly allowSpokenReply?: boolean;
       readonly taskId?: number;
       readonly requiresVision?: boolean;
+      readonly handoffPacket?: HandoffPacketV1;
+      readonly handoffToken?: symbol;
+      readonly allowPreObservationDelegation?: boolean;
     } = {},
   ): Promise<LiveHostTurnResult> {
-    this.#cancelIntent();
-    this.#cancelVoiceWork();
-    const taskStartedAt = this.#clock();
-    this.#triggerRouter.setEscPaused(false);
-    this.#triggerRouter.resetWatchBackoff();
-    if (source === "text" && text.trim().length > 0) {
-      this.#voice.noteContext(text.trim());
-    }
+    const stopEpochAtStart = this.#stopEpoch;
+    const ownedHandoffToken =
+      options.handoffToken ??
+      (options.handoffPacket
+        ? Symbol(`handoff:${options.handoffPacket.handoffId}`)
+        : undefined);
     if (
-      this.#speechHeld ||
-      this.#pendingSpeechSeq !== undefined ||
-      this.#nativeComputerHeld
+      ownedHandoffToken &&
+      options.handoffPacket &&
+      !this.#activeHandoffs.has(ownedHandoffToken)
     ) {
-      this.#releaseSpeechHold();
+      this.#activeHandoffs.set(
+        ownedHandoffToken,
+        Math.max(1, options.handoffPacket.handoffDepth),
+      );
     }
-    const targetMode = options.mode ?? this.#settings.mode;
-    const permBlock = this.#evaluatePermissionBlock({
-      text,
-      mode: targetMode,
-      source,
-      requiresVision: options.requiresVision,
-      checkMic: source === "voice",
-    });
-    if (permBlock) {
-      const turnId = `perm-blocked-${randomUUID()}`;
-      const primaryError = permBlock.relaunchRequired
-        ? "screen_recording_relaunch_required"
-        : permBlock.missing.includes("screen_recording")
-          ? "screen_recording_denied"
-          : permBlock.missing.includes("accessibility")
-            ? "accessibility_denied"
-            : "microphone_denied";
-      this.#lastError = primaryError;
-      this.#notifyPermissionBlocked(permBlock, { showReplyBubble: true });
-      const elapsedMs = Math.max(0, this.#clock() - taskStartedAt);
-      this.#logger.warn("skydive.live.permission_blocked", {
-        turnId,
+    const releaseHandoffToken = (): void => {
+      if (ownedHandoffToken) {
+        this.#activeHandoffs.delete(ownedHandoffToken);
+      }
+    };
+
+    try {
+      this.#cancelIntent();
+      this.#cancelVoiceWork();
+      const taskStartedAt = this.#clock();
+      this.#triggerRouter.setEscPaused(false);
+      this.#triggerRouter.resetWatchBackoff();
+      if (
+        source === "text" &&
+        !options.handoffPacket &&
+        text.trim().length > 0
+      ) {
+        this.#voice.noteContext(text.trim());
+      }
+      if (
+        this.#speechHeld ||
+        this.#pendingSpeechSeq !== undefined ||
+        this.#nativeComputerHeld
+      ) {
+        this.#releaseSpeechHold();
+      }
+      // Pre-observation trusted delegation route [D1-02]: detect explicit user
+      // background requests BEFORE capturing/sending screen observations to VLM.
+      // Never runs on LLM-generated tool instructions (`allowPreObservationDelegation: false`),
+      // handoff turns, or when no capable v2 host peer has opted in.
+      const delegationReady =
+        options.allowPreObservationDelegation !== false &&
+        !options.handoffPacket &&
+        this.#backgroundDelegationBridge !== undefined &&
+        (this.#isBackgroundDelegationReady?.() ?? true);
+      if (delegationReady) {
+        const explicitIntent = detectExplicitBackgroundDelegationIntent(text);
+        if (explicitIntent) {
+          const res = await this.delegateBackgroundTask({
+            goal: explicitIntent.goal,
+            tier: explicitIntent.tier,
+            targetAppOrUrl: explicitIntent.targetAppOrUrl,
+            rawUserUtterance: text,
+          });
+          if (this.#stopEpoch !== stopEpochAtStart || this.#retiring) {
+            return {
+              turnId: randomUUID(),
+              ok: false,
+              cancelledReason: "user_stop",
+              records: [],
+              parseErrors: [],
+            };
+          }
+          const elapsedMs = Math.max(0, this.#clock() - taskStartedAt);
+          const turnId = `bg-delegated-${randomUUID()}`;
+          const replyText =
+            res.ok && res.accepted !== false
+              ? "已交由 Linger 后台执行，你可以继续当前操作。"
+              : res.rejectionCode === "HOST_OFFLINE_OR_UNAUTHENTICATED"
+                ? "后台执行不可用：请先登录并连接 Linger。"
+                : `后台委托失败：${res.error ?? res.rejectionCode ?? "unknown_error"}`;
+          if (this.#server.isClientConnected && !this.#privacyHoldActive) {
+            this.#dispatchSay(
+              replyText,
+              source === "voice" &&
+                this.#settings.spokenRepliesEnabled &&
+                this.#voice.voiceMode !== "off" &&
+                this.#voice.voiceMode !== "xai-live",
+              true,
+            );
+          }
+          return {
+            turnId,
+            ok: Boolean(res.ok && res.accepted !== false),
+            status: res.ok && res.accepted !== false ? "completed" : "failed",
+            doneSummary: replyText,
+            ...(res.rejectionCode ? { errorCode: res.rejectionCode } : {}),
+            ...(res.error ? { error: res.error } : {}),
+            records: [],
+            parseErrors: [],
+            telemetry: {
+              turnsUsed: 0,
+              totalMs: elapsedMs,
+              inputTokens: 0,
+              outputTokens: 0,
+              parseErrorCount: 0,
+              emptyActionCount: 0,
+              validationRetryCount: 0,
+            },
+          };
+        }
+      }
+      const targetMode = options.mode ?? this.#settings.mode;
+      const permBlock = this.#evaluatePermissionBlock({
+        text,
         mode: targetMode,
         source,
-        missing: permBlock.missing,
-        relaunchRequired: permBlock.relaunchRequired,
-        elapsedMs,
+        requiresVision: options.requiresVision,
+        checkMic: source === "voice",
       });
-      this.#hostEvents.publish({
-        kind: "turn.failed",
-        summary: `Turn blocked by missing permission (${primaryError})`,
-        metadata: {
+      if (permBlock) {
+        const turnId = `perm-blocked-${randomUUID()}`;
+        const primaryError = permBlock.relaunchRequired
+          ? "screen_recording_relaunch_required"
+          : permBlock.missing.includes("screen_recording")
+            ? "screen_recording_denied"
+            : permBlock.missing.includes("accessibility")
+              ? "accessibility_denied"
+              : "microphone_denied";
+        this.#lastError = primaryError;
+        this.#notifyPermissionBlocked(permBlock, { showReplyBubble: true });
+        const elapsedMs = Math.max(0, this.#clock() - taskStartedAt);
+        this.#logger.warn("skydive.live.permission_blocked", {
+          turnId,
+          mode: targetMode,
+          source,
+          missing: permBlock.missing,
+          relaunchRequired: permBlock.relaunchRequired,
+          elapsedMs,
+        });
+        this.#hostEvents.publish({
+          kind: "turn.failed",
+          summary: `Turn blocked by missing permission (${primaryError})`,
+          metadata: {
+            turnId,
+            ok: false,
+            mode: targetMode,
+            actionsExecuted: 0,
+            errorCode: "permission_denied",
+          },
+        });
+        this.#logger.info("skydive.turn_finished", {
+          ok: false,
+          cancelled: false,
+          turns: 0,
+          total_ms: elapsedMs,
+          error: primaryError,
+          full_duplex: this.getFullDuplexRuntimeSnapshot(),
+        });
+        this.#emitStatus();
+        return {
           turnId,
           ok: false,
-          mode: targetMode,
-          actionsExecuted: 0,
+          status: "paused",
           errorCode: "permission_denied",
+          error: primaryError,
+          records: [],
+          parseErrors: [],
+          telemetry: {
+            turnsUsed: 0,
+            totalMs: elapsedMs,
+            inputTokens: 0,
+            outputTokens: 0,
+            parseErrorCount: 0,
+            emptyActionCount: 0,
+            validationRetryCount: 0,
+          },
+        };
+      }
+
+      const voiceStart =
+        source === "voice" && this.#voiceIntent
+          ? new AbortController()
+          : undefined;
+      this.#voiceStart = voiceStart;
+      this.wakeCapture("turn_started");
+      if (!this.#screenSuspended) {
+        const prevFrame = this.#frameStore.latest();
+        const alignAc = new AbortController();
+        const alignTimer = setTimeout(() => alignAc.abort(), 800);
+        alignTimer.unref?.();
+        try {
+          const switched =
+            await this.#executor.alignToFrontmostAppDisplayIfNeeded(
+              prevFrame,
+              alignAc.signal,
+            );
+          if (switched && !alignAc.signal.aborted) {
+            const afterFrameTs =
+              prevFrame?.captureMonotonicMs ?? prevFrame?.ts ?? this.#clock();
+            await this.#frameStore.waitFresh(afterFrameTs, 450);
+          }
+        } catch {
+          // Non-fatal pre-turn display alignment.
+        } finally {
+          clearTimeout(alignTimer);
+        }
+      }
+
+      // Recheck after asynchronous display alignment, before dispatch.
+      if (this.#voiceStart === voiceStart) this.#voiceStart = undefined;
+      if (this.#stopEpoch !== stopEpochAtStart || this.#retiring) {
+        return {
+          turnId: randomUUID(),
+          ok: false,
+          cancelledReason: "user_stop",
+          records: [],
+          parseErrors: [],
+        };
+      }
+      if (
+        voiceStart &&
+        (voiceStart.signal.aborted ||
+          this.#intentSuppressed() ||
+          (this.#settings.mode !== targetMode && !options.mode))
+      ) {
+        return {
+          turnId: randomUUID(),
+          ok: false,
+          cancelledReason: "voice_cancelled",
+          records: [],
+          parseErrors: [],
+        };
+      }
+      const modeOwnerToken = Symbol("temporaryMode");
+      const inheritedTemporaryMode =
+        options.mode !== undefined &&
+        this.#temporaryModeOwner !== undefined &&
+        options.mode === this.#settings.mode;
+      const temporaryMode =
+        options.mode !== undefined &&
+        (options.mode !== this.#settings.mode || inheritedTemporaryMode)
+          ? options.mode
+          : undefined;
+      if (temporaryMode) {
+        if (this.#temporaryModeOwner === undefined) {
+          this.#temporaryModeRestoreTo = this.#settings.mode;
+        }
+        this.#temporaryModeOwner = modeOwnerToken;
+        this.#settings = { ...this.#settings, mode: temporaryMode };
+      }
+
+      this.#activeTurnAllowSpokenReply =
+        options.allowSpokenReply ??
+        (source === "voice" &&
+          this.#voice.voiceMode !== "off" &&
+          this.#voice.voiceMode !== "xai-live");
+
+      const effectiveMode = this.#settings.mode;
+      this.#hostEvents.publish({
+        kind: "turn.started",
+        summary: `Started ${effectiveMode} turn`,
+        metadata: {
+          mode: effectiveMode,
+          provenance: "live_loop",
         },
       });
-      this.#logger.info("skydive.turn_finished", {
-        ok: false,
-        cancelled: false,
-        turns: 0,
-        total_ms: elapsedMs,
-        error: primaryError,
-        full_duplex: this.getFullDuplexRuntimeSnapshot(),
-      });
-      this.#emitStatus();
-      return {
-        turnId,
-        ok: false,
-        status: "paused",
-        errorCode: "permission_denied",
-        error: primaryError,
+
+      let memoryTurn: ReturnType<SessionMemory["beginTurn"]> | undefined;
+      if (!this.#privacyHoldActive && this.#memory) {
+        try {
+          memoryTurn = this.#memory.beginTurn(
+            text,
+            options.taskId,
+            options.fromEditor === true,
+            false,
+          );
+        } catch {
+          memoryTurn = undefined;
+        }
+      }
+
+      const collector: ActiveTurnCollector = {
         records: [],
         parseErrors: [],
+        replies: [],
+        promptTokens: 0,
+        cachedTokens: 0,
+        completionTokens: 0,
+        usageReported: false,
+      };
+      this.#pendingCollector = collector;
+
+      let completedEvent;
+      try {
+        const maybeCompleted =
+          source === "voice"
+            ? await this.#triggerRouter.onFinalTranscript(text)
+            : await this.#triggerRouter.onTypedText(text);
+        completedEvent =
+          maybeCompleted ?? (await this.#loop.submitTask(text, source));
+      } finally {
+        if (this.#pendingCollector === collector) {
+          this.#pendingCollector = undefined;
+        }
+        if (temporaryMode && this.#temporaryModeOwner === modeOwnerToken) {
+          const restoreTo = this.#temporaryModeRestoreTo;
+          this.#temporaryModeOwner = undefined;
+          this.#temporaryModeRestoreTo = undefined;
+          if (
+            restoreTo !== undefined &&
+            this.#settings.mode === temporaryMode
+          ) {
+            this.#settings = { ...this.#settings, mode: restoreTo };
+          }
+        }
+      }
+
+      const turnId = completedEvent.taskId;
+      this.#activeCollectors.delete(turnId);
+
+      let lastBlockedIndex = -1;
+      let lastSucceededActionIndex = -1;
+      for (let i = 0; i < collector.records.length; i += 1) {
+        const r = collector.records[i]!;
+        if (!r.executed && r.verdict.outcome === "block") {
+          lastBlockedIndex = i;
+        } else if (r.executed && r.verdict.rule !== "non_acting") {
+          lastSucceededActionIndex = i;
+        }
+      }
+      const hasUnrecoveredCommandFailure =
+        lastBlockedIndex >= 0 &&
+        (completedEvent.status !== "completed" ||
+          lastSucceededActionIndex < lastBlockedIndex);
+      const ok =
+        (completedEvent.status === "completed" ||
+          completedEvent.status === "noop") &&
+        !hasUnrecoveredCommandFailure;
+      const cancelledReason =
+        completedEvent.status === "cancelled" ||
+        completedEvent.status === "superseded"
+          ? (completedEvent.reason ?? completedEvent.status)
+          : undefined;
+      const errorCode =
+        !ok && hasUnrecoveredCommandFailure ? "command_failed" : undefined;
+      const error = !ok
+        ? (completedEvent.reason ??
+          (hasUnrecoveredCommandFailure
+            ? "command_failed"
+            : completedEvent.status))
+        : undefined;
+
+      if (
+        !ok &&
+        error &&
+        !cancelledReason &&
+        completedEvent.status !== "paused"
+      ) {
+        this.#lastError = error;
+        if (this.#server.isClientConnected && !this.#retiring) {
+          const label = error.length > 64 ? `${error.slice(0, 61)}...` : error;
+          this.#server.sendJson("computer.label.updated", {
+            state: "error",
+            label,
+          });
+        }
+      } else if (ok || completedEvent.status === "paused") {
+        this.#lastError = undefined;
+      }
+
+      if (
+        ok &&
+        !cancelledReason &&
+        collector.replies.length === 0 &&
+        collector.doneSummary &&
+        collector.doneSummary.trim().length > 0 &&
+        collector.doneSummary !== "Done"
+      ) {
+        if (!this.#privacyHoldActive) {
+          this.#memory?.noteReply(collector.doneSummary);
+        }
+        if (this.#activeTurnAllowSpokenReply) {
+          this.#dispatchSay(
+            collector.doneSummary,
+            this.#settings.spokenRepliesEnabled && !this.#privacyHoldActive,
+          );
+        }
+      }
+
+      if (memoryTurn && this.#memory) {
+        const outcome =
+          cancelledReason === "nack:user_takeover"
+            ? "paused_by_user"
+            : cancelledReason === "shutdown"
+              ? "appQuit"
+              : cancelledReason
+                ? "stopped"
+                : ok
+                  ? "completed"
+                  : "incomplete";
+        this.#memory.endTurn(memoryTurn, outcome, collector.doneSummary);
+      } else if (!this.#privacyHoldActive && !this.#storage) {
+        this.#recordInMemorySessionHistory(
+          turnId,
+          text,
+          collector,
+          ok,
+          cancelledReason,
+        );
+      }
+
+      this.#hostEvents.publish({
+        kind: ok ? "turn.completed" : "turn.failed",
+        summary: ok ? "Turn completed" : "Turn failed",
+        metadata: {
+          turnId,
+          ok,
+          mode: effectiveMode,
+          actionsExecuted: collector.records.filter((r) => r.executed).length,
+          ...(cancelledReason ? { cancelledReason } : {}),
+        },
+      });
+
+      const result: LiveHostTurnResult = {
+        turnId,
+        ok,
+        status: completedEvent.status,
+        ...(collector.doneSummary !== undefined
+          ? { doneSummary: collector.doneSummary }
+          : {}),
+        ...(cancelledReason !== undefined ? { cancelledReason } : {}),
+        ...(errorCode !== undefined ? { errorCode } : {}),
+        ...(error !== undefined ? { error } : {}),
+        records: collector.records,
+        parseErrors: collector.parseErrors,
         telemetry: {
-          turnsUsed: 0,
-          totalMs: elapsedMs,
-          inputTokens: 0,
-          outputTokens: 0,
-          parseErrorCount: 0,
+          turnsUsed: Math.max(1, completedEvent.steps),
+          ...(completedEvent.ttftMs !== undefined
+            ? { firstOutputMs: completedEvent.ttftMs }
+            : {}),
+          ...(completedEvent.firstActionMs !== undefined
+            ? { ttfaMs: completedEvent.firstActionMs }
+            : {}),
+          totalMs: completedEvent.totalMs,
+          inputTokens: collector.promptTokens,
+          inputTokensReported: collector.usageReported,
+          ...(collector.usageReported
+            ? { cachedInputTokens: collector.cachedTokens }
+            : {}),
+          outputTokens: collector.completionTokens,
+          parseErrorCount: collector.parseErrors.length,
           emptyActionCount: 0,
           validationRetryCount: 0,
         },
       };
-    }
 
-    const voiceStart =
-      source === "voice" && this.#voiceIntent
-        ? new AbortController()
-        : undefined;
-    this.#voiceStart = voiceStart;
-    this.wakeCapture("turn_started");
-    if (!this.#screenSuspended) {
-      const prevFrame = this.#frameStore.latest();
-      const alignAc = new AbortController();
-      const alignTimer = setTimeout(() => alignAc.abort(), 800);
-      alignTimer.unref?.();
-      try {
-        const switched =
-          await this.#executor.alignToFrontmostAppDisplayIfNeeded(
-            prevFrame,
-            alignAc.signal,
-          );
-        if (switched && !alignAc.signal.aborted) {
-          const afterFrameTs =
-            prevFrame?.captureMonotonicMs ?? prevFrame?.ts ?? this.#clock();
-          await this.#frameStore.waitFresh(afterFrameTs, 450);
-        }
-      } catch {
-        // Non-fatal pre-turn display alignment.
-      } finally {
-        clearTimeout(alignTimer);
-      }
-    }
-
-    // Recheck after asynchronous display alignment, before dispatch.
-    if (this.#voiceStart === voiceStart) this.#voiceStart = undefined;
-    if (
-      voiceStart &&
-      (voiceStart.signal.aborted ||
-        this.#intentSuppressed() ||
-        (this.#settings.mode !== targetMode && !options.mode))
-    ) {
-      return {
-        turnId: randomUUID(),
-        ok: false,
-        cancelledReason: "voice_cancelled",
-        records: [],
-        parseErrors: [],
-      };
-    }
-    const prevMode = this.#settings.mode;
-    const temporaryMode =
-      options.mode !== undefined && options.mode !== prevMode
-        ? options.mode
-        : undefined;
-    if (temporaryMode) {
-      this.#settings = { ...this.#settings, mode: temporaryMode };
-    }
-
-    this.#activeTurnAllowSpokenReply =
-      options.allowSpokenReply ??
-      (source === "voice" &&
-        this.#voice.voiceMode !== "off" &&
-        this.#voice.voiceMode !== "xai-live");
-
-    const effectiveMode = this.#settings.mode;
-    this.#hostEvents.publish({
-      kind: "turn.started",
-      summary: `Started ${effectiveMode} turn`,
-      metadata: {
-        mode: effectiveMode,
-        provenance: "live_loop",
-      },
-    });
-
-    let memoryTurn: ReturnType<SessionMemory["beginTurn"]> | undefined;
-    if (!this.#privacyHoldActive && this.#memory) {
-      try {
-        memoryTurn = this.#memory.beginTurn(
-          text,
-          options.taskId,
-          options.fromEditor === true,
-          false,
-        );
-      } catch {
-        memoryTurn = undefined;
-      }
-    }
-
-    const collector: ActiveTurnCollector = {
-      records: [],
-      parseErrors: [],
-      replies: [],
-      promptTokens: 0,
-      cachedTokens: 0,
-      completionTokens: 0,
-      usageReported: false,
-    };
-    this.#pendingCollector = collector;
-
-    let completedEvent;
-    try {
-      const maybeCompleted =
-        source === "voice"
-          ? await this.#triggerRouter.onFinalTranscript(text)
-          : await this.#triggerRouter.onTypedText(text);
-      completedEvent =
-        maybeCompleted ?? (await this.#loop.submitTask(text, source));
-    } finally {
-      if (this.#pendingCollector === collector) {
-        this.#pendingCollector = undefined;
-      }
-      if (temporaryMode) {
-        this.#settings = { ...this.#settings, mode: prevMode };
-      }
-    }
-
-    const turnId = completedEvent.taskId;
-    this.#activeCollectors.delete(turnId);
-
-    let lastBlockedIndex = -1;
-    let lastSucceededActionIndex = -1;
-    for (let i = 0; i < collector.records.length; i += 1) {
-      const r = collector.records[i]!;
-      if (!r.executed && r.verdict.outcome === "block") {
-        lastBlockedIndex = i;
-      } else if (r.executed && r.verdict.rule !== "non_acting") {
-        lastSucceededActionIndex = i;
-      }
-    }
-    const hasUnrecoveredCommandFailure =
-      lastBlockedIndex >= 0 &&
-      (completedEvent.status !== "completed" ||
-        lastSucceededActionIndex < lastBlockedIndex);
-    const ok =
-      (completedEvent.status === "completed" ||
-        completedEvent.status === "noop") &&
-      !hasUnrecoveredCommandFailure;
-    const cancelledReason =
-      completedEvent.status === "cancelled" ||
-      completedEvent.status === "superseded"
-        ? (completedEvent.reason ?? completedEvent.status)
-        : undefined;
-    const errorCode =
-      !ok && hasUnrecoveredCommandFailure ? "command_failed" : undefined;
-    const error = !ok
-      ? (completedEvent.reason ??
-        (hasUnrecoveredCommandFailure
-          ? "command_failed"
-          : completedEvent.status))
-      : undefined;
-
-    if (
-      !ok &&
-      error &&
-      !cancelledReason &&
-      completedEvent.status !== "paused"
-    ) {
-      this.#lastError = error;
-      if (this.#server.isClientConnected && !this.#retiring) {
-        const label = error.length > 64 ? `${error.slice(0, 61)}...` : error;
-        this.#server.sendJson("computer.label.updated", {
-          state: "error",
-          label,
-        });
-      }
-    } else if (ok || completedEvent.status === "paused") {
-      this.#lastError = undefined;
-    }
-
-    if (
-      ok &&
-      !cancelledReason &&
-      collector.replies.length === 0 &&
-      collector.doneSummary &&
-      collector.doneSummary.trim().length > 0 &&
-      collector.doneSummary !== "Done"
-    ) {
-      if (!this.#privacyHoldActive) {
-        this.#memory?.noteReply(collector.doneSummary);
-      }
-      if (this.#activeTurnAllowSpokenReply) {
-        this.#dispatchSay(
-          collector.doneSummary,
-          this.#settings.spokenRepliesEnabled && !this.#privacyHoldActive,
-        );
-      }
-    }
-
-    if (memoryTurn && this.#memory) {
-      const outcome =
-        cancelledReason === "nack:user_takeover"
-          ? "paused_by_user"
-          : cancelledReason === "shutdown"
-            ? "appQuit"
-            : cancelledReason
-              ? "stopped"
-              : ok
-                ? "completed"
-                : "incomplete";
-      this.#memory.endTurn(memoryTurn, outcome, collector.doneSummary);
-    } else if (!this.#privacyHoldActive && !this.#storage) {
-      this.#recordInMemorySessionHistory(
-        turnId,
-        text,
-        collector,
+      this.#logger.info("skydive.turn_finished", {
         ok,
-        cancelledReason,
+        cancelled: cancelledReason !== undefined,
+        turns: completedEvent.steps,
+        first_delta_ms: completedEvent.ttftMs,
+        first_action_ms: completedEvent.firstActionMs,
+        total_ms: completedEvent.totalMs,
+        cache_hit_ratio: completedEvent.cacheHitRatio,
+        full_duplex: this.getFullDuplexRuntimeSnapshot(),
+      });
+
+      this.#armIdleHibernateIfEligible(
+        this.#launcher.visible ? "idle_visible" : "idle_timeout_after_turn",
       );
-    }
-
-    this.#hostEvents.publish({
-      kind: ok ? "turn.completed" : "turn.failed",
-      summary: ok ? "Turn completed" : "Turn failed",
-      metadata: {
-        turnId,
-        ok,
-        mode: effectiveMode,
-        actionsExecuted: collector.records.filter((r) => r.executed).length,
-        ...(cancelledReason ? { cancelledReason } : {}),
-      },
-    });
-
-    const result: LiveHostTurnResult = {
-      turnId,
-      ok,
-      status: completedEvent.status,
-      ...(collector.doneSummary !== undefined
-        ? { doneSummary: collector.doneSummary }
-        : {}),
-      ...(cancelledReason !== undefined ? { cancelledReason } : {}),
-      ...(errorCode !== undefined ? { errorCode } : {}),
-      ...(error !== undefined ? { error } : {}),
-      records: collector.records,
-      parseErrors: collector.parseErrors,
-      telemetry: {
-        turnsUsed: Math.max(1, completedEvent.steps),
-        ...(completedEvent.ttftMs !== undefined
-          ? { firstOutputMs: completedEvent.ttftMs }
-          : {}),
-        ...(completedEvent.firstActionMs !== undefined
-          ? { ttfaMs: completedEvent.firstActionMs }
-          : {}),
-        totalMs: completedEvent.totalMs,
-        inputTokens: collector.promptTokens,
-        inputTokensReported: collector.usageReported,
-        ...(collector.usageReported
-          ? { cachedInputTokens: collector.cachedTokens }
-          : {}),
-        outputTokens: collector.completionTokens,
-        parseErrorCount: collector.parseErrors.length,
-        emptyActionCount: 0,
-        validationRetryCount: 0,
-      },
-    };
-
-    this.#logger.info("skydive.turn_finished", {
-      ok,
-      cancelled: cancelledReason !== undefined,
-      turns: completedEvent.steps,
-      first_delta_ms: completedEvent.ttftMs,
-      first_action_ms: completedEvent.firstActionMs,
-      total_ms: completedEvent.totalMs,
-      cache_hit_ratio: completedEvent.cacheHitRatio,
-      full_duplex: this.getFullDuplexRuntimeSnapshot(),
-    });
-
-    this.#armIdleHibernateIfEligible(
-      this.#launcher.visible ? "idle_visible" : "idle_timeout_after_turn",
-    );
-    this.#emitStatus();
-    const queued = this.#queuedVoice;
-    if (queued && queued.taskId === turnId) {
-      if (
-        ok &&
-        result.status === "completed" &&
-        this.#progress?.status === "completed"
-      ) {
-        queued.ready = true;
-        this.#drainQueuedVoice();
-      } else {
-        this.#queuedVoice = undefined;
+      this.#emitStatus();
+      const queued = this.#queuedVoice;
+      if (queued && queued.taskId === turnId) {
+        if (
+          ok &&
+          result.status === "completed" &&
+          this.#progress?.status === "completed"
+        ) {
+          queued.ready = true;
+          this.#drainQueuedVoice();
+        } else {
+          this.#queuedVoice = undefined;
+        }
       }
+      return result;
+    } finally {
+      releaseHandoffToken();
     }
-    return result;
   }
 
   #wireLoopEvents(): void {
@@ -6157,7 +6633,9 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#triggerRouter.onStop();
           void this.#loop.stop("user_esc");
         } else if (msg.data.reason === "escape_killswitch") {
-          this.stopSession("escape_killswitch");
+          this.stopSession("escape_killswitch", {
+            globalBrakeReason: "double_escape",
+          });
         } else {
           void this.#loop.stop(`nack:${msg.data.reason}`);
         }
@@ -6658,7 +7136,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
       case "ui.action": {
         if (msg.data.action === "stop") {
-          this.stopSession("user_stop");
+          this.stopSession("user_stop", { globalBrakeReason: "user_stop" });
         } else if (msg.data.action === "toggle_mode") {
           const order = ["drive", "guide"] as const;
           const idx = order.indexOf(
@@ -7257,7 +7735,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#sendComputerHold(true, this.#pendingSpeechSeq);
       }
       this.#releaseSpeechHold("discard");
-      this.stopSession("user_stop");
+      this.stopSession("user_stop", { globalBrakeReason: "voice_stop" });
       return;
     }
 

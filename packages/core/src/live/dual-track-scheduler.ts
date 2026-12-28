@@ -158,6 +158,8 @@ export interface DualTrackSchedulerOptions {
   readonly leaseManager?: DesktopActuatorLeaseManager;
   readonly accountDb?: AccountDatabase;
   readonly maxBackgroundWorkers?: number;
+  /** When false (thin-host `--host-ipc` mode), built-in Playwright workers are disabled fail-closed. */
+  readonly allowPlaywrightPool?: boolean;
   readonly playwrightPool?: PlaywrightBackgroundWorkerPool;
   readonly playwrightPoolOptions?: PlaywrightBackgroundWorkerPoolOptions;
   readonly os?: LiveTargetOs;
@@ -243,6 +245,7 @@ export class DualTrackScheduler {
   readonly #accountDb: AccountDatabase | undefined;
   readonly #maxBackgroundWorkers: number;
   readonly #defaultOs: LiveTargetOs | undefined;
+  readonly #allowPlaywrightPool: boolean;
   readonly #logger: LiveLogger | undefined;
   readonly #clock: LiveClock;
   #playwrightPool: PlaywrightBackgroundWorkerPool | undefined;
@@ -274,18 +277,21 @@ export class DualTrackScheduler {
       Math.floor(options.maxBackgroundWorkers ?? 4),
     );
     this.#defaultOs = options.os;
+    this.#allowPlaywrightPool = options.allowPlaywrightPool !== false;
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
-    if (options.playwrightPool) {
-      this.#playwrightPool = options.playwrightPool;
-      this.#ownsPlaywrightPool = false;
-    } else if (options.playwrightPoolOptions) {
-      this.#playwrightPool = new PlaywrightBackgroundWorkerPool({
-        clock: this.#clock,
-        logger: this.#logger,
-        ...options.playwrightPoolOptions,
-      });
-      this.#ownsPlaywrightPool = true;
+    if (this.#allowPlaywrightPool) {
+      if (options.playwrightPool) {
+        this.#playwrightPool = options.playwrightPool;
+        this.#ownsPlaywrightPool = false;
+      } else if (options.playwrightPoolOptions) {
+        this.#playwrightPool = new PlaywrightBackgroundWorkerPool({
+          clock: this.#clock,
+          logger: this.#logger,
+          ...options.playwrightPoolOptions,
+        });
+        this.#ownsPlaywrightPool = true;
+      }
     }
   }
 
@@ -728,6 +734,11 @@ export class DualTrackScheduler {
     if (this.#closed) {
       throw new Error("DualTrackScheduler is closed");
     }
+    if (!this.#allowPlaywrightPool) {
+      throw new Error(
+        "Built-in PlaywrightBackgroundWorkerPool is disabled in thin-host mode; delegate background browser tasks to Linger host",
+      );
+    }
     if (!this.#playwrightPool) {
       this.#playwrightPool = new PlaywrightBackgroundWorkerPool({
         maxContexts: this.#maxBackgroundWorkers,
@@ -870,7 +881,9 @@ export class DualTrackScheduler {
   }
 
   async stopAll(reason = "scheduler_stop"): Promise<void> {
-    this.#stopController.abort(new Error(`Background task cancelled: ${reason}`));
+    this.#stopController.abort(
+      new Error(`Background task cancelled: ${reason}`),
+    );
     this.#stopController = new AbortController();
     while (this.#backgroundQueue.length > 0) {
       const queued = this.#backgroundQueue.shift();

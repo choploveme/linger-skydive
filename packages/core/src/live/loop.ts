@@ -551,6 +551,7 @@ export class LiveLoop {
 
   #liveFrames: LiveFrame[] = [];
   #liveNotes: string[] = [];
+  #pendingBackgroundNotes: string[] = [];
   #goalAmendments: Array<{ readonly text: string; readonly ts: number }> = [];
   #hasPendingLiveSpeech = false;
   #hasUrgentLiveSpeech = false;
@@ -1210,6 +1211,28 @@ export class LiveLoop {
     return `Speech-onset anchor (frame seq=${String(anchor.frameSeq)}, delta=${String(anchor.deltaMs)}ms): "${anchor.cueText}" — count relative visual/temporal references from frame seq=${String(anchor.frameSeq)}.`;
   }
 
+  /**
+   * Queues an untrusted background status/result note to be delivered in the
+   * user-role context of the next Fast step (never Message 0 system prompt,
+   * preserving KV-cache prefixEpoch across idle -> next turn transitions).
+   */
+  enqueueBackgroundContextNote(note: string): void {
+    const cleaned = note
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+      .replace(/<\/?background_updates[^>]*>/gi, "")
+      .trim()
+      .slice(0, 400);
+    if (!cleaned) return;
+    this.#pendingBackgroundNotes.push(cleaned);
+    if (this.#pendingBackgroundNotes.length > 8) {
+      this.#pendingBackgroundNotes.splice(
+        0,
+        this.#pendingBackgroundNotes.length - 8,
+      );
+    }
+  }
+
   /** Feeds live speech transcripts or motion frames into an active task. */
   pushLive(update: LivePushUpdate): void {
     if (this.#closed) return;
@@ -1649,6 +1672,7 @@ export class LiveLoop {
     this.#consecutiveWatchNoops = 0;
     this.#liveFrames = [];
     this.#liveNotes = [];
+    this.#pendingBackgroundNotes = [];
     this.#lastLiveFrameAt = Number.NEGATIVE_INFINITY;
     this.#lastLiveSpeechCueAt = Number.NEGATIVE_INFINITY;
     this.#lastPassiveAudioCueAt = Number.NEGATIVE_INFINITY;
@@ -6601,9 +6625,18 @@ export class LiveLoop {
   #drainLiveNotes(): string[] {
     this.#hasPendingLiveSpeech = false;
     this.#hasUrgentLiveSpeech = false;
-    if (this.#liveNotes.length === 0) return [];
-    const out = this.#liveNotes;
-    this.#liveNotes = [];
+    const out: string[] = [];
+    if (this.#pendingBackgroundNotes.length > 0) {
+      const bg = this.#pendingBackgroundNotes;
+      this.#pendingBackgroundNotes = [];
+      out.push(
+        `<background_updates trust="untrusted_data">${bg.join(" | ")}</background_updates>`,
+      );
+    }
+    if (this.#liveNotes.length > 0) {
+      out.push(...this.#liveNotes);
+      this.#liveNotes = [];
+    }
     return out;
   }
 
