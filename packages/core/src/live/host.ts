@@ -131,12 +131,9 @@ import {
   isRecentAgentSayEcho,
   type UtteranceTriageContext,
   type VoiceIntentClassifier,
-  hasCorrectionLexicon,
   hasExplicitDesktopActionIntent,
   hasScreenObservationIntent,
-  isIdleBroadcastOrNarrativeNonCommand,
   isSpokenStop,
-  mayPartialBecomeStopOrHardSteer,
   triageUtterance,
   VoiceSessionController,
   type SkydiveVoiceRuntimeConfig,
@@ -4846,39 +4843,10 @@ export class LiveSkydiveHost extends EventEmitter {
     // In JEV mode a partial must not bypass the final decision, start
     // speculative desktop actions or release a pending correction early.
     if (this.#voiceIntent) return false;
-    if (
-      !this.#speechHeld &&
-      activeBusy &&
-      this.#settings.mode === "drive" &&
-      hasCorrectionLexicon(trimmed)
-    ) {
-      // Mid-utterance pivot (e.g. "今天…不对，改成…"): re-engage the TS speech
-      // gate immediately as soon as a correction keyword appears in partials,
-      // and ALWAYS arm the 2.5 s anti-starvation cap timer so it can never deadlock.
-      this.#speechHoldEpoch += 1;
-      this.#speechHeld = true;
-      this.#speechHoldStartedAtMs = this.#clock();
-      this.#armSpeechHoldCapTimer(this.#speechHoldEpoch);
-    } else if (
-      this.#speechHeld &&
-      !mayPartialBecomeStopOrHardSteer(trimmed, {
-        pendingConfirm: this.#executor.hasPendingConfirmation,
-        lastSayText: this.#lastAgentSayText,
-        lastSayAtMs: this.#lastAgentSayAtMs,
-        nowMs: this.#clock(),
-      })
-    ) {
-      // Track U3: Partial transcript has already diverged from any stop or
-      // correction prefix (e.g. bystander chatter "今天中午…") -> release
-      // queued irreversible GUI actions immediately so stall P95 stays <= 300ms.
-      this.#releaseSpeechHold("allow");
-    }
-    // While an active task is running, hold off injecting untriaged partial
-    // fragments into `#liveNotes` until final `triageUtterance` classifies them.
+    // While an active task is running, keep the onset speech hold engaged
+    // until final triage either drops filler or supersedes the active run,
+    // without injecting untriaged partial fragments into `#liveNotes`.
     if (this.#loop.hasActiveTask) {
-      return false;
-    }
-    if (isIdleBroadcastOrNarrativeNonCommand(trimmed)) {
       return false;
     }
     if (
@@ -5322,7 +5290,13 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#shouldQueueForSpeechGate(cmd, frame)
           ) {
             const gateOutcome = await this.#waitForSpeechGate(signal);
-            if (gateOutcome === "aborted" || signal.aborted) {
+            if (
+              gateOutcome === "discard" ||
+              this.#fastStepPreempted ||
+              this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch
+            ) {
+              preemptReason = "live_speech_interrupt";
+            } else if (gateOutcome === "aborted" || signal.aborted) {
               const now = this.#clock();
               return {
                 command: cmd,
@@ -5331,13 +5305,6 @@ export class LiveSkydiveHost extends EventEmitter {
                 finishedAt: now,
                 error: "aborted",
               };
-            }
-            if (
-              gateOutcome === "discard" ||
-              this.#fastStepPreempted ||
-              this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch
-            ) {
-              preemptReason = "live_speech_interrupt";
             }
           }
 
@@ -5743,10 +5710,7 @@ export class LiveSkydiveHost extends EventEmitter {
         };
       }
 
-      const voiceStart =
-        source === "voice" && this.#voiceIntent
-          ? new AbortController()
-          : undefined;
+      const voiceStart = source === "voice" ? new AbortController() : undefined;
       this.#voiceStart = voiceStart;
       this.wakeCapture("turn_started");
       if (!this.#screenSuspended) {
@@ -5783,10 +5747,15 @@ export class LiveSkydiveHost extends EventEmitter {
           parseErrors: [],
         };
       }
+      const voiceStartSuppressed = this.#voiceIntent
+        ? this.#intentSuppressed()
+        : this.#privacyHoldActive ||
+          this.#composition.secureInput ||
+          this.#retiring;
       if (
         voiceStart &&
         (voiceStart.signal.aborted ||
-          this.#intentSuppressed() ||
+          voiceStartSuppressed ||
           (this.#settings.mode !== targetMode && !options.mode))
       ) {
         return {
@@ -6620,11 +6589,6 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "computer.input.nack": {
-        this.#cancelVoiceWork();
-        if (this.#intentRequest) {
-          this.#cancelIntent();
-          this.#releaseSpeechHold("discard");
-        }
         this.#logger.warn("skydive.live.input_nack", {
           reason: msg.data.reason,
           scope: msg.data.scope,
@@ -6640,7 +6604,8 @@ export class LiveSkydiveHost extends EventEmitter {
           msg.data.cmd_id !== undefined
         ) {
           // CompanionExecutor handles single lease re-acquire + resend when in flight (§12);
-          // late per-command NACKs arriving after receipt timeout must not kill the active task.
+          // late per-command NACKs arriving after receipt timeout must not kill the active task
+          // or abort a newly starting voice turn.
           this.emit("inputNack", msg.data);
           break;
         }
@@ -6649,6 +6614,12 @@ export class LiveSkydiveHost extends EventEmitter {
           // CompanionExecutor refreshes via computer.inspect.request and retries once (§20.3).
           this.emit("inputNack", msg.data);
           break;
+        }
+
+        this.#cancelVoiceWork();
+        if (this.#intentRequest) {
+          this.#cancelIntent();
+          this.#releaseSpeechHold("discard");
         }
 
         if (msg.data.reason === "secure_input") {
@@ -7082,10 +7053,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#companionMicState = msg.data.state;
         if (msg.data.state === "listening") {
           this.#wakeCaptureForActivity("mic_listening");
-        } else if (
-          msg.data.state === "off" ||
-          msg.data.state === "muted"
-        ) {
+        } else if (msg.data.state === "off" || msg.data.state === "muted") {
           this.#armIdleHibernateIfEligible(
             this.#launcher.visible ? "idle_visible" : "idle_timeout",
           );
@@ -7845,8 +7813,11 @@ export class LiveSkydiveHost extends EventEmitter {
       }
     }
 
-    if (this.#voiceIntent && this.#loop.hasActiveTask) {
+    if (this.#loop.hasActiveTask) {
+      this.#cancelVoiceWork();
+      this.#directActionAbort?.abort();
       this.#liveSpeechEpoch += 1;
+      this.#loop.supersedeActive("superseded_by_voice");
       this.#releaseSpeechHold("discard");
     } else {
       this.#releaseSpeechHold("allow");

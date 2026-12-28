@@ -1656,6 +1656,28 @@ export class LiveLoop {
     });
   }
 
+  /**
+   * Synchronously marks and aborts the active run as `"superseded"` so no
+   * further Reflex steps or GUI actions can start during pre-turn async work
+   * (e.g., display alignment before `submitTask()`).
+   */
+  supersedeActive(reason = "superseded_by_task"): void {
+    const active = this.#activeRun;
+    if (!active) return;
+    if (!active.interruptStatus) {
+      active.interruptStatus = "superseded";
+      active.interruptReason = reason;
+    }
+    this.#setState("stopping");
+    active.abortController.abort(new Error(reason));
+    this.#wakeWait("speech");
+    if (this.#softPauseWaiters.size > 0) {
+      const waiters = [...this.#softPauseWaiters];
+      this.#softPauseWaiters.clear();
+      for (const w of waiters) w();
+    }
+  }
+
   async stop(reason = "user_stop"): Promise<void> {
     this.#cancelPrefill();
     this.clearObservations();
