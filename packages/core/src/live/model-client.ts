@@ -1371,7 +1371,17 @@ export class LiveModelClient implements LiveModel {
   }
 
   offerVisionFrame(frame: VisionCandidate): void {
-    if (!this.#canOfferVision()) return;
+    if (!this.#canOfferVision()) {
+      if (this.#frameDedupOption !== undefined) return;
+      const cfg = this.resolvedConfig;
+      this.#maybeProbeLoopbackFrameDedup(cfg);
+      const origin = this.#resolveOriginKey(cfg.baseUrl);
+      const probe = origin && this.#probePromises.get(origin);
+      if (!probe) return;
+      // Reuse the same bounded slots while /health is pending. No load
+      // check or image transfer until this reader confirms support.
+      this.#vision.waitForReader(probe, () => this.#canOfferVision());
+    }
     this.#onObservation?.("visionOffered");
     // Keyboard actions do not normally carry a pointer landing marker.
     const postAction =

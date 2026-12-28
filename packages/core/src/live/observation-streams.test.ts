@@ -96,6 +96,80 @@ describe("admitted observations", () => {
     ac.abort();
     expect(await cancelled).toEqual({ fresh: false });
   });
+  it.each(["same target", "other app", "old sequence", "secure input"])(
+    "reviews uncertain typing only on a new compatible capture of identical pixels (%s)",
+    async (scenario) => {
+      const clock = () => 1100;
+      const frames = new LiveFrameStore({ clock });
+      const observations = new ObservationStore(clock);
+      const ingest = (data: MediaFrameMetaData) => {
+        const { frame } = frames.ingestCompanionFrame(
+          data,
+          Uint8Array.of(255, 216, 1, 255, 217),
+        );
+        observations.record(frame, data);
+        return frame;
+      };
+      const before = ingest({ ...meta(1), capture_monotonic_ms: 100 });
+      const sent: string[] = [];
+      const reviews: string[] = [];
+      const loop = new LiveLoop({
+        clock,
+        frames,
+        observations,
+        executor: {
+          beginTask: () => {},
+          endTask: async () => {},
+          releaseAll: async () => {},
+          execute: async (command) => {
+            sent.push(command.verb);
+            ingest({
+              ...meta(scenario === "old sequence" ? 1 : 2),
+              capture_monotonic_ms: 120,
+              capture_pid: scenario === "other app" ? 22 : 21,
+              secure_input: scenario === "secure input",
+            });
+            return {
+              command,
+              ok: false,
+              error: "effect_unknown",
+              startedAt: 1100,
+              finishedAt: 1100,
+              completedMonotonicMs: 110,
+            };
+          },
+        },
+        model: {
+          async *streamFast() {
+            yield 'type "draft"\npress Enter\n';
+          },
+          async completeSlow(messages) {
+            reviews.push(JSON.stringify(messages));
+            return {
+              content:
+                '{"task_completed":false,"should_continue":true,"next_action_plan":"retry typing"}',
+              elapsedMs: 1,
+            };
+          },
+          prefill: async () => {},
+          detectMaxModelLen: async () => undefined,
+        },
+      });
+      try {
+        const turn = await loop.submitTask("fill and continue");
+        expect(frames.latest()?.seq).toBe(before.seq);
+        expect(sent).toEqual(["type"]);
+        expect(reviews).toHaveLength(scenario === "same target" ? 1 : 0);
+        if (scenario === "same target") {
+          expect(reviews[0]).toContain("Do not retype");
+          expect(reviews[0]).toContain("data:image/jpeg;base64,");
+        }
+        expect(turn.reason).toBe("type_effect_unknown");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
   it("can use hints from a scan spanning a later image without treating it as an action table", () => {
     const store = new ObservationStore(() => 1100);
     store.record(frame(1), meta(1));
@@ -824,6 +898,89 @@ describe("asynchronous vision sampling", () => {
       }
       expect(body).toContain(mode === "ready" ? "linger-blob://" + key : url);
       client.clearVisionFrames();
+    },
+  );
+  it.each([
+    "first offer",
+    "in flight",
+    "burst",
+    "cleared",
+    "unsupported",
+    "model switch",
+  ])(
+    "holds bounded vision candidates until local discovery finishes (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      let finish!: (response: Response) => void;
+      const health = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      const requests: string[] = [];
+      const uploads: string[] = [];
+      const transport = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async (input, init) => {
+          const path = new URL(
+            input instanceof Request ? input.url : String(input),
+          ).pathname;
+          requests.push(path);
+          if (path === "/health") return health;
+          if (path === "/v1/models") return Response.json({ data: [] });
+          if (path === "/v1/loads") return Response.json({ idle: true });
+          if (
+            path === "/v1/vision/preencode" &&
+            typeof init?.body === "string"
+          ) {
+            const url = JSON.parse(init.body).image_url;
+            uploads.push(url);
+            return Response.json({
+              status: "ready",
+              image_id: computeFrameBlobKey(url),
+            });
+          }
+          return new Response(null, { status: 404 });
+        });
+      const client = new LiveModelClient({
+        provider: "openai-compatible",
+        model: "qwen",
+        baseUrl: "http://127.0.0.1:3425/v1",
+      });
+      try {
+        if (scenario === "in flight") await client.detectMaxModelLen();
+        client.offerVisionFrame(candidate(1));
+        if (scenario === "burst") {
+          client.offerVisionFrame(candidate(2, "action"));
+          client.offerVisionFrame(candidate(3));
+          client.offerVisionFrame(candidate(4));
+        }
+        await vi.advanceTimersByTimeAsync(50);
+        expect(requests.filter((path) => path !== "/v1/models")).toEqual([
+          "/health",
+        ]);
+        if (scenario === "cleared") client.clearVisionFrames();
+        if (scenario === "model switch")
+          client.updateConfig({
+            model: "next",
+            baseUrl: "http://127.0.0.1:3426/v1",
+          });
+        finish(
+          Response.json({ linger_frame_dedup: scenario !== "unsupported" }),
+        );
+        await vi.advanceTimersByTimeAsync(500);
+        if (scenario === "burst") {
+          expect(uploads).toEqual([
+            "data:image/jpeg;base64,Ag==",
+            "data:image/jpeg;base64,BA==",
+          ]);
+        } else if (scenario === "first offer" || scenario === "in flight") {
+          expect(uploads).toEqual(["data:image/jpeg;base64,AQ=="]);
+        } else {
+          expect(requests).toEqual(["/health"]);
+        }
+      } finally {
+        client.clearVisionFrames();
+        transport.mockRestore();
+      }
     },
   );
   it("never probes public or disabled readers for speculative images", async () => {

@@ -3274,13 +3274,26 @@ export class LiveLoop {
           const fresh = await this.#frames.waitFresh(
             freshAfterTs,
             this.#params.postActionFreshTimeoutMs,
+            signal,
           );
           if (signal.aborted) break;
+          // Identical pixels keep their image sequence. Only a new capture
+          // of the same target can reuse those pixels for review.
+          const recaptured =
+            executionFrame &&
+            fresh.frame &&
+            fresh.frame.seq === executionFrame.seq &&
+            fresh.frame.companionSeq > executionFrame.companionSeq &&
+            fresh.frame.frameGen === executionFrame.frameGen &&
+            fresh.frame.activeDisplayId === executionFrame.activeDisplayId &&
+            (!this.#observations ||
+              (this.#observations.contains(executionFrame) &&
+                this.#observations.contains(fresh.frame)));
           if (
             !fresh.fresh ||
             !fresh.frame ||
             fresh.frame.secureInput ||
-            fresh.frame.seq <= preStepLatestSeq
+            (fresh.frame.seq <= preStepLatestSeq && !recaptured)
           ) {
             return {
               steps: reportedSteps(),
@@ -4796,6 +4809,9 @@ export class LiveLoop {
         ) {
           let latestLive = this.#frames.latest();
           if (
+            // A bound AX press must keep its original frame and table until
+            // dispatch. A coordinate probe would itself retire that binding.
+            !effectiveCmd.exactControl &&
             (!latestLive || latestLive.seq <= input.executionFrame.seq) &&
             this.#clock() - input.executionFrame.ts >= 150 &&
             this.#frames.captureForPreflight &&

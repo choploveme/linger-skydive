@@ -14,6 +14,10 @@ capture clock while retaining the same image sequence. `waitFresh` accepts
 that observation. `waitChangedAfter` additionally requires a different image
 sequence. Both support cancellation.
 
+If typing has an uncertain outcome, a newer capture of the same target can
+go to Slow for review even when the pixels are identical. This never releases
+a queued Enter or permits retyping the same text in that run.
+
 When the host has to draw a landing marker locally, it can sample the
 64 × 36 luma grid from the painted pixels before JPEG compression. The
 ingest path still checks dimensions and downsizes oversized images. Native
@@ -62,7 +66,9 @@ complete table. A changed image can use hints if the same identified target
 was scanned across its capture time and the scan took at most 250 ms. Click
 and typing bindings retain the existing stricter checks. A step freezes the
 original table for target comparison even if another scan arrives for the
-same screenshot.
+same screenshot. A click bound to an exact AX element skips the on-demand
+coordinate preflight capture, which would retire its own table. A frame or
+table change before dispatch still invalidates the binding.
 
 ## Vision pre-encoding
 
@@ -75,7 +81,14 @@ encode every 100 ms. After 750 ms of continuous changes, it samples a fresh
 arrival at least 450 ms after the previous start, or flushes the latest
 candidate after 180 ms of quiet. A transition to low motion (less than 0.5%
 grid change) restores fast sampling for one frame. Action verification and
-eligible speech take priority without interrupting a running encode.
+eligible speech take priority without interrupting a running encode. During
+a streaming wait, the host offers each candidate once. The loop reserves
+the legacy active-settle path for readers without streaming observations.
+
+The first eligible offer can start or share the reader's `/health` probe.
+While discovery is pending, the queue keeps the same two candidate slots
+and waits for confirmed support before checking load or uploading images.
+Clearing the queue or switching readers discards the pending candidates.
 
 A preflight target check still enters the observation store and the normal
 action safety checks. Its request ID starts with `preflight-`. The host skips
