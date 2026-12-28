@@ -13,19 +13,14 @@ import {
   SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
   createRealtimeVoiceProvider,
 } from "./realtime-provider.js";
-import {
-  STRICT_CORRECTION_LEXICON,
-  hasCorrectionLexicon,
-  mayPartialBecomeStopOrHardSteer,
-  triageUtterance,
-} from "./utterance-triage.js";
+import { triageUtterance } from "./utterance-triage.js";
 import {
   isAmbientBackchannelOrNonCommand,
   isSpokenStop,
 } from "./voice-intent-router.js";
 
 describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
-  it("classifies cancel phrases as stop (not backchannel) while keeping multi-clause pivots as steer", () => {
+  it("classifies standalone cancel phrases as stop while routing multi-clause pivots to new_task", () => {
     for (const phrase of [
       "算了",
       "不用了",
@@ -48,70 +43,44 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     expect(isSpokenStop("算了", false)).toBe(false);
     expect(isSpokenStop("never mind", false)).toBe(false);
 
-    // Multi-clause self-correction steers the active task rather than stopping.
+    // Multi-clause self-correction supersedes the active task cleanly via new_task.
     expect(
       triageUtterance("算了，点右边那个", {
         activeTaskRunning: true,
         mode: "drive",
         nowMs: 10_000,
       }),
-    ).toEqual({ decision: "soft_steer", reason: "active_task_soft_steer" });
+    ).toEqual({ decision: "new_task", reason: "active_task_supersede" });
     expect(
       triageUtterance("never mind, click the right one", {
         activeTaskRunning: true,
         mode: "drive",
         nowMs: 10_000,
       }),
-    ).toEqual({ decision: "soft_steer", reason: "active_task_soft_steer" });
+    ).toEqual({ decision: "new_task", reason: "active_task_supersede" });
   });
 
-  it("enforces echo drop (<=3s), awaiting-answer hard_steer (<=8s ?/？ or confirm), backchannel/1-char drop (including idle), strict correction lexicon, and dictation passthrough", () => {
-    // 0. Strict 17-word correction lexicon excludes generic verbs ("点/打开/搜索/圈") and non-imperative "特别/别人"
-    expect(STRICT_CORRECTION_LEXICON).toHaveLength(17);
-    for (const cue of [
+  it("enforces echo drop (<=3s), awaiting-answer preservation (<=8s ?/？ or confirm), minimal filler/1-char drop, dictation passthrough, and model-first new_task supersede", () => {
+    // 0. Active-drive non-filler utterances (both explicit corrections and implicit follow-ups/new tasks)
+    //    uniformly supersede into the main VLM without brittle keyword splitting or weak soft_steer downgrade.
+    for (const utterance of [
       "不对，圈 25 号",
       "不是那个",
-      "那个圈错了",
-      "换成明天",
       "改成 18 乘 19",
-      "改为深色",
-      "换一个日期",
-      "别点那个",
-      "先别动",
-      "等一下再发",
-      "等等",
-      "重新算",
       "no, click the right one",
-      "wait a second",
-      "use Chrome instead",
-      "actually circle the 25th",
-      "not that button",
-    ]) {
-      expect(hasCorrectionLexicon(cue)).toBe(true);
-      expect(
-        triageUtterance(cue, {
-          activeTaskRunning: true,
-          mode: "drive",
-          nowMs: 20_000,
-        }),
-      ).toEqual({ decision: "hard_steer", reason: "correction_lexicon" });
-    }
-    for (const nonCorrection of [
-      "圈得挺好",
-      "圈 25 号",
       "点一下搜索",
       "打开淘宝",
-      "今天天气特别好",
-      "别人都在开会",
+      "右边绿色那个",
+      "帮我打开飞书发个消息",
+      "找到了吗？",
     ]) {
-      expect(hasCorrectionLexicon(nonCorrection)).toBe(false);
       expect(
-        triageUtterance(nonCorrection, {
+        triageUtterance(utterance, {
           activeTaskRunning: true,
           mode: "drive",
           nowMs: 20_000,
         }),
-      ).toEqual({ decision: "soft_steer", reason: "active_task_soft_steer" });
+      ).toEqual({ decision: "new_task", reason: "active_task_supersede" });
     }
 
     // 1. Mid-task ambient filler -> drop
@@ -125,7 +94,8 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
       ).toEqual({ decision: "drop", reason: "ambient_backchannel" });
     }
 
-    // 2. After `say "要发送吗？"` within 8s -> short reply "可以" / "好的" / "对" hard_steers!
+    // 2. After `say "要发送吗？"` within 8s -> short reply "可以" / "好的" / "对" is preserved
+    //    (hard_steer during active Drive, new_task when idle so filler drop never swallows answers).
     for (const reply of ["可以", "好的", "对", "okay"]) {
       expect(
         triageUtterance(reply, {
@@ -136,6 +106,15 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
           nowMs: 20_000,
         }),
       ).toEqual({ decision: "hard_steer", reason: "awaiting_user_answer" });
+      expect(
+        triageUtterance(reply, {
+          activeTaskRunning: false,
+          mode: "drive",
+          lastSayText: "要发送吗？",
+          lastSayAtMs: 15_000,
+          nowMs: 20_000,
+        }),
+      ).toEqual({ decision: "new_task", reason: "awaiting_user_answer" });
     }
     expect(
       triageUtterance("可以", {
@@ -145,8 +124,20 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
         nowMs: 20_000,
       }),
     ).toEqual({ decision: "hard_steer", reason: "awaiting_user_answer" });
+    // Punctuation-only ASR noise drops even inside the 8s awaiting-answer window.
+    for (const punct of ["。", "...", "！？"]) {
+      expect(
+        triageUtterance(punct, {
+          activeTaskRunning: false,
+          mode: "drive",
+          lastSayText: "要发送吗？",
+          lastSayAtMs: 15_000,
+          nowMs: 20_000,
+        }),
+      ).toEqual({ decision: "drop", reason: "empty_utterance" });
+    }
 
-    // 3. Speaker echo within 3s -> drop (both active and idle!); outside 3s -> soft_steer
+    // 3. Speaker echo within 3s -> drop (both active and idle!); outside 3s -> new_task
     expect(
       triageUtterance("我帮你点一下", {
         activeTaskRunning: true,
@@ -173,28 +164,10 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
         lastSayAtMs: 15_000,
         nowMs: 20_000,
       }),
-    ).toEqual({ decision: "soft_steer", reason: "active_task_soft_steer" });
+    ).toEqual({ decision: "new_task", reason: "active_task_supersede" });
 
-    // 4. Mid-task explicit correction -> hard_steer
-    expect(
-      triageUtterance("不对，点右边", {
-        activeTaskRunning: true,
-        mode: "drive",
-        nowMs: 20_000,
-      }),
-    ).toEqual({ decision: "hard_steer", reason: "correction_lexicon" });
-
-    // 5. Idle or Guide mode: filters backchannel, 1-char ASR hallucinations, and media broadcast lead-ins before new_task
-    for (const idleNoise of [
-      "嗯",
-      "嗯.",
-      "什。",
-      "I.",
-      "好的",
-      "哈哈",
-      "欢迎收看本期科技测评视频，很多人平时喜欢打开淘宝看看数码产品",
-      "Welcome back to our tech review video where people browse online stores",
-    ]) {
+    // 4. Idle or Guide mode: filters only minimal filler & 1-char ASR hallucinations before new_task
+    for (const idleNoise of ["嗯", "嗯.", "什。", "I.", "好的", "哈哈"]) {
       expect(
         triageUtterance(idleNoise, {
           activeTaskRunning: false,
@@ -203,7 +176,6 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
         }),
       ).toEqual({ decision: "drop", reason: "ambient_backchannel" });
     }
-    // Legitimate idle commands containing narrative words must NEVER be falsely dropped!
     for (const validIdleCmd of [
       "帮我查一下很多人喜欢用的开源笔记软件",
       "search for where people browse vintage keyboards",
@@ -232,7 +204,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
       }),
     ).toEqual({ decision: "new_task", reason: "inactive_or_non_drive" });
 
-    // 6. Dictation mode -> never drops backchannel
+    // 5. Dictation mode -> never drops backchannel
     expect(
       triageUtterance("好的", {
         activeTaskRunning: true,
@@ -251,7 +223,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     ).toEqual({ decision: "new_task", reason: "dictation_passthrough" });
   });
 
-  it("integrates with LiveSkydiveHost + in-memory companion: drops backchannel without superseding or persisting, preempts stale click on steer, stops on '算了', and enters adaptive hold bypass after 3 drops", async () => {
+  it("integrates with LiveSkydiveHost + in-memory companion: drops backchannel without superseding or persisting, preempts stale click and supersedes on mid-task voice, stops on '算了', and enters adaptive hold bypass after 3 drops", async () => {
     const dispatchedBatches: ComputerCommandsData[] = [];
     const holdMessages: Array<{
       readonly hold_epoch: number;
@@ -259,6 +231,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
       readonly speech_seq?: number;
     }> = [];
     const seenFastUserPrompts: string[] = [];
+    const seenFastHistories: string[] = [];
 
     const callBarriers = new Map<number, Promise<void>>();
     const callResolvers = new Map<number, () => void>();
@@ -301,6 +274,15 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
               ? lastUser.content
               : JSON.stringify(lastUser?.content ?? "");
           seenFastUserPrompts.push(promptStr);
+          seenFastHistories.push(
+            messages
+              .map((m) =>
+                typeof m.content === "string"
+                  ? m.content
+                  : JSON.stringify(m.content),
+              )
+              .join("\n"),
+          );
           stepEntered.get(stepNum)?.();
           const barrier = callBarriers.get(stepNum);
           if (barrier) await barrier;
@@ -308,7 +290,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
           if (stepNum === 1) {
             yield "click 200 200 left\n";
           } else if (stepNum === 2) {
-            // Streamed BEFORE user steers "不对，点右边" -> must be preempted!
+            // Superseding task runs after mid-task voice "点右边那个"
             yield "click 150 150 left\n";
           } else if (stepNum === 3) {
             yield 'click 820 200 left\ndone "clicked right"\n';
@@ -411,19 +393,30 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     const step1P = waitStepEntered(1);
     const step2P = waitStepEntered(2);
     const step3P = waitStepEntered(3);
+    const turnCompletedP = new Promise<void>((resolve) => {
+      host2.once("turnCompleted", () => resolve());
+    });
     const turnPromise = host2.runTurn("点击页面上的按钮");
     await step1P;
 
-    // 1. Test F7 first (before 3-drop adaptive bypass):
-    // Hold speech during Step 1, let model emit stale `click 200 200 left` into softPaused queue,
-    // then steer "不对，点右边" -> stale click MUST be preempted via `preempted:live_speech_interrupt`!
+    // 1. Hold speech during Step 1, let model emit stale `click 200 200 left` into speech gate,
+    //    then speak "点右边那个" (no correction keyword needed!) -> stale click MUST be preempted
+    //    via `preempted:live_speech_interrupt` and superseded by the new voice turn!
     comp2.sendEnvelope("voice.speech_onset", { seq: 1 });
     callResolvers.get(1)?.();
     await new Promise((r) => setTimeout(r, 15));
     comp2.sendEnvelope("input.text", {
-      text: "不对，点右边",
+      text: "点右边那个",
       source: "voice",
     });
+
+    const firstTurnResult = await turnPromise;
+    expect(firstTurnResult.status).toBe("superseded");
+    expect(
+      firstTurnResult.records.some(
+        (r) => r.verdict.reason === "preempted:live_speech_interrupt",
+      ),
+    ).toBe(true);
 
     await step2P;
     // Step 1's stale `click 200 200` was preempted and NEVER sent to the companion!
@@ -441,8 +434,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     comp2.sendEnvelope("voice.speech_onset", { seq: 5 });
     const snapAfterDrops = host2.getFullDuplexRuntimeSnapshot();
     expect(snapAfterDrops.voiceTriage.drop).toBe(3);
-    expect(snapAfterDrops.voiceTriage.hard_steer).toBe(1);
-    expect(snapAfterDrops.voiceTriage.steer).toBe(1);
+    expect(snapAfterDrops.voiceTriage.new_task).toBe(1);
     expect(snapAfterDrops.speechGateQueuedCount).toBe(1);
     expect(snapAfterDrops.voiceTriage.holdBypassCount).toBe(1);
     // Track U3: Speech onset never sends `held: true` (immediately acknowledges `held: false`).
@@ -451,22 +443,18 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
       holdMessages.some((m) => m.speech_seq === 5 && m.held === false),
     ).toBe(true);
 
-    // Release Step 2 (`click 150 150`) and Step 3 (`click 820 200` + `done`) -> task completes cleanly!
+    // Release Step 2 (`click 150 150`) and Step 3 (`click 820 200` + `done`) -> superseding turn completes cleanly!
     callResolvers.get(2)?.();
     await step3P;
+    await turnCompletedP;
 
-    const turnResult = await turnPromise;
-    expect(turnResult.ok).toBe(true);
-    expect(turnResult.status).toBe("completed");
-    expect(
-      turnResult.records.some(
-        (r) => r.verdict.reason === "preempted:live_speech_interrupt",
-      ),
-    ).toBe(true);
     expect(dispatchedBatches).toHaveLength(2);
-    // Step 2 prompt received both the amended goal AND the unverified-speaker live note, and ZERO dropped filler words!
-    expect(seenFastUserPrompts[1]).toContain("Live user updates: 不对，点右边");
-    expect(seenFastUserPrompts[1]).toContain("[Live mic, speaker unverified]");
+    // Step 2 prompt received the superseding voice request in the shared ledger while retaining Turn 1 history,
+    // and ZERO dropped filler words!
+    expect(seenFastUserPrompts[1]).toContain(
+      "New user request (voice): 点右边那个",
+    );
+    expect(seenFastHistories[1]).toContain("点击页面上的按钮");
     expect(seenFastUserPrompts.join("\n")).not.toContain("哈哈");
 
     // Case B: Spoken cancel phrase "算了" cancels an active running task
@@ -659,7 +647,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     await provider.close();
   });
 
-  it("Track U2/U3/U4/U7: passes move/overlay immediately during speech, queues press Enter & releases on soft_steer without goalAmendments, and stops on 2x consecutive partial stop with computer.hold(true)", async () => {
+  it("Track U3/U4/U7: passes move immediately during speech, holds press Enter until filler drop releases it, and stops on 2x consecutive partial stop with computer.hold(true)", async () => {
     const pair = createInMemoryCompanionTransportPair({
       endpoint: "in-memory://track-u-phase1",
     });
@@ -669,7 +657,6 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
       readonly held: boolean;
       readonly speech_seq?: number;
     }> = [];
-    const seenPrompts: string[] = [];
     let fastStep = 0;
     const stepBarriers = new Map<number, () => void>();
     const waitStep = (n: number): Promise<void> =>
@@ -695,30 +682,16 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
         fastBurstMaxSteps: 4,
       },
       liveModel: {
-        async *streamFast(messages) {
+        async *streamFast() {
           fastStep += 1;
-          const lastUser = [...messages]
-            .reverse()
-            .find((m) => m.role === "user");
-          seenPrompts.push(
-            typeof lastUser?.content === "string"
-              ? lastUser.content
-              : JSON.stringify(lastUser?.content ?? ""),
-          );
           stepBarriers.get(fastStep)?.();
           if (fastStep === 1) {
             await step1StreamGate;
             yield "move 300 200\npress Enter\n";
           } else if (fastStep === 2) {
-            // Step 2 runs immediately after partial "今天中午" releases `press Enter`!
             await step2StreamGate;
-            yield "move 320 220\n";
-          } else if (fastStep === 3) {
-            // Step 3 sees the finalized soft_steer note once; Step 4 must NOT see it in Goal!
-            yield "move 330 230\n";
-          } else if (fastStep === 4) {
             yield 'done "finished"\n';
-          } else if (fastStep === 5) {
+          } else if (fastStep === 3) {
             yield "wait 4000\n";
           } else {
             yield 'move 400 250\ndone "post-stop-ok"\n';
@@ -727,9 +700,9 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
         async completeSlow() {
           return {
             content: JSON.stringify({
-              goal_met: fastStep >= 4,
-              keep_running: fastStep < 4,
-              next_plan: fastStep >= 4 ? "" : "finish",
+              goal_met: fastStep >= 2,
+              keep_running: fastStep < 2,
+              next_plan: fastStep >= 2 ? "" : "finish",
               user_reply: "",
             }),
             elapsedMs: 1,
@@ -807,8 +780,6 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
 
     const s1 = waitStep(1);
     const s2 = waitStep(2);
-    const s3 = waitStep(3);
-    const s4 = waitStep(4);
     const turn1 = host.runTurn("在搜索框按回车提交");
     await s1;
 
@@ -823,46 +794,34 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
       expect.objectContaining({ held: false, speech_seq: 11 }),
     ]);
 
-    // Correction prefix partial ("不") keeps `press enter` held; non-correction partial ("今天中午") releases it early (< 300ms)!
-    expect(mayPartialBecomeStopOrHardSteer("不", { nowMs: 1000 })).toBe(true);
-    expect(mayPartialBecomeStopOrHardSteer("Wait", { nowMs: 1000 })).toBe(true);
-    expect(mayPartialBecomeStopOrHardSteer("今天中午", { nowMs: 1000 })).toBe(
-      false,
-    );
+    // Non-stop partial keeps `press Enter` safely held until final utterance settles
+    // (no brittle prefix-guessing early release).
     comp.sendEnvelope("voice.partial_transcript", {
       seq: 11,
-      partial_text: "今天中午",
+      partial_text: "打开",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(dispatchedCmds).toEqual(["move 300 200"]);
+
+    // Filler final ("嗯") drops without interrupting and releases `press Enter` cleanly.
+    comp.sendEnvelope("input.text", {
+      text: "嗯",
+      source: "voice",
     });
     await vi.waitFor(() => {
       expect(dispatchedCmds).toContain("press enter");
     });
 
     await s2;
-    // Final unrelated side chatter ("今天中午吃什么") arrives during Step 2 -> `soft_steer` injects turn-only note into Step 3!
-    comp.sendEnvelope("input.text", {
-      text: "今天中午吃什么",
-      source: "voice",
-    });
     releaseStep2Stream?.();
-
-    await s3;
-    expect(seenPrompts[2]).toContain("今天中午吃什么");
-    expect(seenPrompts[2]).toContain("不要输出 noop 停下");
-    expect(seenPrompts[2]).not.toContain("Live user updates:");
-
-    await s4;
-    // Step 4 no longer contains the one-shot soft_steer note!
-    expect(seenPrompts[3]).not.toContain("今天中午吃什么");
-    expect(seenPrompts[3]).not.toContain("Live user updates:");
-
     const res1 = await turn1;
     expect(res1.ok).toBe(true);
 
-    // U4: Single partial "算了" followed by pivot "算了，点右边" does NOT stop;
-    // 2 consecutive identical stop partials ("停" -> "停") stop immediately AND send `computer.hold(true)`!
-    const s5 = waitStep(5);
+    // U4: Single partial "算了" followed by pivot "算了，继续观察" does NOT stop;
+    // 2 consecutive identical stop partials ("停" -> "停。") stop immediately AND send `computer.hold(true)`!
+    const s3 = waitStep(3);
     const turn2 = host.runTurn("持续等待页面更新");
-    await s5;
+    await s3;
     await new Promise((r) => setTimeout(r, 15));
 
     comp.sendEnvelope("voice.speech_onset", { seq: 12 });
@@ -900,7 +859,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     expect(dispatchedCmds).toContain("move 400 250");
 
     const snap = host.getFullDuplexRuntimeSnapshot();
-    expect(snap.voiceTriage.soft_steer).toBe(1);
+    expect(snap.voiceTriage.drop).toBe(1);
     expect(snap.voiceTriage.stop).toBe(1);
     expect(snap.speechGateQueuedCount).toBeGreaterThanOrEqual(1);
     expect(snap.partialStopLatencyMs).toBeDefined();
@@ -908,9 +867,9 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     await host.stop();
   });
 
-  it("arms the 2.5s anti-starvation cap timer when mid-utterance correction partial re-engages #speechHeld", async () => {
+  it("arms the 2.5s anti-starvation cap timer when voice.speech_onset engages #speechHeld", async () => {
     const pair = createInMemoryCompanionTransportPair({
-      endpoint: "in-memory://p0-mid-utterance-rehold-cap",
+      endpoint: "in-memory://p0-speech-onset-hold-cap",
     });
     const dispatched: string[] = [];
     let releaseStep1: (() => void) | undefined;
@@ -1025,25 +984,20 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
 
     vi.useFakeTimers();
     try {
-      // 1) Initial speech onset arms hold, then non-correction partial releases it.
+      // 1) Speech onset arms `#speechHeld = true` + 2.5s anti-starvation cap timer.
       comp.sendEnvelope("voice.speech_onset", { seq: 1 });
       comp.sendEnvelope("voice.partial_transcript", {
         seq: 1,
-        partial_text: "今天中午",
-      });
-      // 2) Mid-utterance correction pivot re-engages `#speechHeld = true` — MUST arm 2.5s cap timer!
-      comp.sendEnvelope("voice.partial_transcript", {
-        seq: 1,
-        partial_text: "今天中午不对",
+        partial_text: "等一下",
       });
 
-      // 3) Release Step 1 (`press Enter`): blocked by re-engaged TS speech gate.
+      // 2) Release Step 1 (`press Enter`): blocked by TS speech gate.
       releaseStep1?.();
       await Promise.resolve();
       await Promise.resolve();
       expect(dispatched).toEqual([]);
 
-      // 4) Even if no final transcript ever arrives, the 2.5s anti-starvation cap MUST unblock `press Enter`!
+      // 3) Even if no final transcript ever arrives, the 2.5s anti-starvation cap MUST unblock `press Enter`!
       await vi.advanceTimersByTimeAsync(2_600);
       expect(dispatched).toEqual(["press enter"]);
     } finally {
@@ -1052,6 +1006,338 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
 
     const res = await turnP;
     expect(res.ok).toBe(true);
+    await host.stop();
+  });
+
+  it("executes committed non-JEV voice turns across mic-mute flush and Screen-Recording-denied conversational Q&A", async () => {
+    const { BINARY_KIND_MIC_PCM16 } = await import("../protocol/types.js");
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://non-jev-voice-start-regressions",
+    });
+    const submittedPrompts: string[] = [];
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      storagePath: ":memory:",
+      enableLocalScreenCaptureFallback: false,
+      settings: {
+        mode: "drive",
+        voiceMode: "local-live",
+        voiceSttEnabled: true,
+      },
+      useNeuralVad: false,
+      neuralVadFactory: false,
+      voiceConfigResolver: () => ({
+        voiceMode: "local-live",
+        handsFree: true,
+        useNeuralVad: false,
+        neuralVadFactory: false,
+        minVoicedMs: 80,
+        vadOptions: { startMs: 40, hangoverMs: 600, minDb: -45 },
+        sttAdapter: {
+          id: "test-stt",
+          async transcribe() {
+            return { text: "打开计算器", durationMs: 400 };
+          },
+        },
+      }),
+      liveModel: {
+        async *streamFast(messages) {
+          const lastUser = [...messages]
+            .reverse()
+            .find((m) => m.role === "user");
+          submittedPrompts.push(
+            typeof lastUser?.content === "string"
+              ? lastUser.content
+              : JSON.stringify(lastUser?.content ?? ""),
+          );
+          yield 'say "好的"\ndone "answered"\n';
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+    });
+    await host.start();
+
+    const comp = pair.createCompanionClient();
+    comp.connect();
+    comp.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 6363,
+      capabilities: [
+        "protocol.v1.1",
+        "vision",
+        "mic_control",
+        "audio_pcm16_24k",
+      ],
+    });
+    // 1. Conversational voice Q&A when Screen Recording & Accessibility are denied (`#screenSuspended === true`)
+    comp.sendEnvelope("permissions.status", {
+      screen_recording: "denied",
+      accessibility: "denied",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    const qaCompleted = new Promise<{
+      ok: boolean;
+      cancelledReason?: string;
+    }>((resolve) => {
+      host.once("turnCompleted", (res) => resolve(res));
+    });
+    comp.sendEnvelope("input.text", {
+      text: "怎么开启屏幕录制权限？",
+      source: "voice",
+    });
+    const qaRes = await qaCompleted;
+    expect(qaRes.ok).toBe(true);
+    expect(qaRes.cancelledReason).toBeUndefined();
+    expect(submittedPrompts.at(-1)).toContain("怎么开启屏幕录制权限？");
+
+    // 2. Mic transitions listening -> muted while committing trailing speech (mic-close flush)
+    comp.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    comp.sendEnvelope("mic.state", { state: "listening" });
+    const flushCompleted = new Promise<{
+      ok: boolean;
+      cancelledReason?: string;
+    }>((resolve) => {
+      host.once("turnCompleted", (res) => resolve(res));
+    });
+    const samples = 24_000 * 0.25; // 250ms @ 24kHz
+    const pcm = new Uint8Array(samples * 2);
+    const view = new DataView(pcm.buffer);
+    for (let i = 0; i < samples; i += 1) {
+      view.setInt16(
+        i * 2,
+        Math.round(Math.sin((2 * Math.PI * 440 * i) / 24_000) * 12_000),
+        true,
+      );
+    }
+    comp.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), 1, pcm);
+    comp.sendEnvelope("mic.state", { state: "muted" });
+    const flushRes = await flushCompleted;
+    expect(flushRes.ok).toBe(true);
+    expect(flushRes.cancelledReason).toBeUndefined();
+    expect(submittedPrompts.at(-1)).toContain("打开计算器");
+
+    await host.stop();
+  });
+
+  it("synchronously supersedes the active task before async display alignment and preserves pendingConfirm short answers as hard_steer", async () => {
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://sync-supersede-and-confirm",
+    });
+    const dispatchedCmds: string[] = [];
+    const seenPrompts: string[] = [];
+    let releaseStep1: (() => void) | undefined;
+    let step1EnteredResolve: (() => void) | undefined;
+    const step1Entered = new Promise<void>((r) => {
+      step1EnteredResolve = r;
+    });
+    let callIdx = 0;
+
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      storagePath: ":memory:",
+      enableLocalScreenCaptureFallback: false,
+      settings: { mode: "drive" },
+      params: {
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 20,
+      },
+      liveModel: {
+        async *streamFast(messages) {
+          callIdx += 1;
+          const lastUser = [...messages]
+            .reverse()
+            .find((m) => m.role === "user");
+          const prompt =
+            typeof lastUser?.content === "string"
+              ? lastUser.content
+              : JSON.stringify(lastUser?.content ?? "");
+          seenPrompts.push(prompt);
+          if (callIdx === 1) {
+            step1EnteredResolve?.();
+            await new Promise<void>((r) => {
+              releaseStep1 = r;
+            });
+            yield "click 200 200 left\n";
+            return;
+          }
+          if (callIdx > 100) {
+            yield 'say "要发送吗？"\ndone "asked"\n';
+            return;
+          }
+          yield 'done "superseded_ok"\n';
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+    });
+    await host.start();
+
+    const comp = pair.createCompanionClient();
+    let seq = 1;
+    const pushMultiDisplayFrame = (): void => {
+      const s = seq++;
+      comp.sendEnvelope("media.frame.meta", {
+        seq: s,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1000,
+        height: 800,
+        scale: 1,
+        active_display_rect: [0, 0, 1000, 800],
+        displays: [
+          {
+            display_id: 1,
+            rect: [0, 0, 1000, 800],
+            scale: 1,
+            is_active: true,
+          },
+          {
+            display_id: 2,
+            rect: [1000, 0, 1000, 800],
+            scale: 1,
+            is_active: false,
+          },
+        ],
+        frontmost_bundle_id: "com.apple.Safari",
+        frontmost_app: "Safari",
+        capture_pid: 6464,
+        cursor: { x: 100, y: 100 },
+        capture_monotonic_ms: s * 100,
+      });
+      comp.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        s,
+        new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      );
+    };
+    comp.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        for (const c of msg.data.cmds) dispatchedCmds.push(c.line);
+        comp.sendEnvelope("computer.command.results", {
+          cmd_id: msg.data.cmd_id,
+          ok: true,
+          status: "succeeded",
+          code: "ok",
+          lease_epoch: msg.data.lease_epoch,
+        });
+        pushMultiDisplayFrame();
+      } else if (msg.type === "computer.inspect.request") {
+        // Delay inspect response (display alignment window) by 60ms to expose any async race.
+        setTimeout(() => {
+          comp.sendEnvelope("computer.inspect.response", {
+            request_id: msg.data.request_id,
+            ok: true,
+            displays: [
+              {
+                display_id: 1,
+                rect: [0, 0, 1000, 800],
+                scale: 1,
+                is_active: true,
+              },
+              {
+                display_id: 2,
+                rect: [1000, 0, 1000, 800],
+                scale: 1,
+                is_active: false,
+              },
+            ],
+            windows: [],
+          });
+        }, 60);
+      }
+    });
+    comp.connect();
+    comp.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 6464,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch", "speech_hold_v2"],
+    });
+    comp.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    pushMultiDisplayFrame();
+
+    const turn1P = host.runTurn("点击旧任务按钮");
+    await step1Entered;
+
+    comp.sendEnvelope("voice.speech_onset", { seq: 21 });
+    releaseStep1?.();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const turn2Done = new Promise<{ ok: boolean }>((resolve) => {
+      host.once("turnCompleted", (res) => resolve(res));
+    });
+    comp.sendEnvelope("input.text", {
+      text: "打开飞书",
+      source: "voice",
+    });
+
+    const turn1Res = await turn1P;
+    expect(turn1Res.status).toBe("superseded");
+    const turn2Res = await turn2Done;
+    expect(turn2Res.ok).toBe(true);
+    // Task 1 must NEVER dispatch stale clicks OR start a Step 2 streamFast during async alignment!
+    expect(dispatchedCmds).toEqual([]);
+    expect(seenPrompts).toHaveLength(2);
+    expect(seenPrompts[1]).toContain("New user request (voice): 打开飞书");
+
+    // Verify awaiting-answer short reply ("可以") on LiveSkydiveHost routes to `hard_steer`
+    // (`amendActiveTask`) rather than superseding via `submitTask`!
+    // Emit a model `say "要发送吗？"` reply so host records `#lastAgentSayText` within the 8s window.
+    callIdx = 100;
+    await host.runTurn("询问确认");
+    vi.spyOn(host.loop, "hasActiveTask", "get").mockReturnValue(true);
+    const amendSpy = vi
+      .spyOn(host.loop, "amendActiveTask")
+      .mockReturnValue(true);
+    const submitSpy = vi.spyOn(host.loop, "submitTask");
+    comp.sendEnvelope("input.text", {
+      text: "可以",
+      source: "voice",
+    });
+    await vi.waitFor(() =>
+      expect(amendSpy).toHaveBeenCalledWith("可以", expect.any(Number)),
+    );
+    expect(submitSpy).not.toHaveBeenCalled();
+    expect(host.getFullDuplexRuntimeSnapshot().voiceTriage.hard_steer).toBe(1);
+    amendSpy.mockRestore();
+    submitSpy.mockRestore();
+
     await host.stop();
   });
 });

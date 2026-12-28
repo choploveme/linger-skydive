@@ -165,7 +165,9 @@ export function evaluateTrial(t) {
     }
     const triagedHard =
       t.agent !== "linger" ||
-      (t.triageDecisions || []).some((d) => d.decision === "hard_steer");
+      (t.triageDecisions || []).some(
+        (d) => d.decision === "hard_steer" || d.decision === "new_task",
+      );
     return {
       ...t,
       passed: adopted && triagedHard,

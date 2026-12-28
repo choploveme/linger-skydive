@@ -205,12 +205,15 @@ describe("voice final intent routing", () => {
             : () => new Promise(() => {}),
       );
       vi.spyOn(host.loop, "hasActiveTask", "get").mockReturnValue(true);
-      const note = vi.spyOn(host.loop, "pushLive").mockImplementation(() => {});
+      const submit = vi.spyOn(host.loop, "submitTask");
       send("找到了吗？");
-      await vi.waitFor(() => expect(note).toHaveBeenCalledOnce(), {
-        timeout: 1500,
-      });
-      expect(counters().soft_steer).toBe(1);
+      await vi.waitFor(
+        () => expect(submit).toHaveBeenCalledWith("找到了吗？", "voice"),
+        {
+          timeout: 1500,
+        },
+      );
+      expect(counters().new_task).toBe(1);
       expect(counters().progress_query).toBe(0);
     },
   );
@@ -517,10 +520,13 @@ describe("automatic voice routing", () => {
         kind !== "disabled",
       ).start();
       vi.spyOn(host.loop, "hasActiveTask", "get").mockReturnValue(true);
-      vi.spyOn(host.loop, "pushLive").mockImplementation(() => {});
+      const submit = vi.spyOn(host.loop, "submitTask");
       await new Promise((r) => setImmediate(r));
       send("进度怎么样？");
-      await vi.waitFor(() => expect(counters().soft_steer).toBe(1));
+      await vi.waitFor(() => expect(counters().new_task).toBe(1));
+      await vi.waitFor(() =>
+        expect(submit).toHaveBeenCalledWith("进度怎么样？", "voice"),
+      );
       expect(fetchFn).toHaveBeenCalledTimes(kind === "disabled" ? 0 : 1);
       if (kind !== "disabled")
         expect(requestBody(fetchFn.mock.calls[0]![1]).state.utterance).toBe("");
@@ -562,9 +568,12 @@ describe("automatic voice routing", () => {
     resolve(result("ASK"));
     await new Promise((r) => setImmediate(r));
     vi.spyOn(host.loop, "hasActiveTask", "get").mockReturnValue(true);
-    vi.spyOn(host.loop, "pushLive").mockImplementation(() => {});
+    const submit = vi.spyOn(host.loop, "submitTask");
     send("现在呢？");
-    await vi.waitFor(() => expect(counters().soft_steer).toBe(1));
+    await vi.waitFor(() => expect(counters().new_task).toBe(1));
+    await vi.waitFor(() =>
+      expect(submit).toHaveBeenCalledWith("现在呢？", "voice"),
+    );
     expect(fetchFn).toHaveBeenCalledOnce();
   });
 });
