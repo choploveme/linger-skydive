@@ -311,6 +311,7 @@ export interface LiveFrameStoreOptions {
 interface FreshFrameWaiter {
   readonly afterTs: number;
   readonly wakeOnAnyArrival?: boolean;
+  readonly changedFromSeq?: number;
   readonly resolve: (result: LiveFreshFrameResult) => void;
   readonly timer: ReturnType<typeof setTimeout>;
 }
@@ -1352,8 +1353,44 @@ export function drawPointerCrosshair(
   y: number,
   quality: number = LIVE_PARAMS.frameJpegQuality,
 ): Uint8Array {
+  const pixels = paintCrosshair(jpeg, x, y);
+  return pixels ? encodeRgbaToJpeg(pixels, quality) : jpeg;
+}
+
+/** Local fallback when the companion did not stamp the landing point. */
+export function stampPointerCapture(
+  meta: MediaFrameMetaData,
+  jpeg: Uint8Array,
+  x: number,
+  y: number,
+): { meta: MediaFrameMetaData; jpeg: Uint8Array } {
+  const marked: MediaFrameMetaData = { ...meta, last_pointer_marker: [x, y] };
+  const pixels = paintCrosshair(jpeg, x, y);
+  if (!pixels) return { meta: marked, jpeg };
+  // Supply the same diff input as a companion-side render rather than decoding
+  // the just-encoded image again. Never let a grid bypass dimension checks.
+  const grid =
+    meta.luma_grid_64x36_b64 ??
+    (pixels.width === meta.width && pixels.height === meta.height
+      ? Buffer.from(Uint8ClampedArray.from(buildLumaGrid(pixels))).toString(
+          "base64",
+        )
+      : undefined);
+  // A native SHM descriptor still names the original, unmarked bytes.
+  const { vision_shm: _original, ...local } = marked;
+  return {
+    jpeg: encodeRgbaToJpeg(pixels, LIVE_PARAMS.frameJpegQuality),
+    meta: grid ? { ...local, luma_grid_64x36_b64: grid } : local,
+  };
+}
+
+function paintCrosshair(
+  jpeg: Uint8Array,
+  x: number,
+  y: number,
+): DecodedRgbaImage | undefined {
   const decoded = decodeJpegSafe(jpeg);
-  if (!decoded) return jpeg;
+  if (!decoded) return undefined;
 
   const working: DecodedRgbaImage = {
     width: decoded.width,
@@ -1406,7 +1443,7 @@ export function drawPointerCrosshair(
     }
   }
 
-  return encodeRgbaToJpeg(working, quality);
+  return working;
 }
 
 function sampleBilinearLuma(
@@ -2676,22 +2713,59 @@ export class LiveFrameStore implements LiveFrameSource {
   waitFresh(
     afterTs: number,
     timeoutMs: number = this.#params.postActionFreshTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<LiveFreshFrameResult> {
+    return this.#waitObservation(afterTs, timeoutMs, signal);
+  }
+
+  /** A newer capture can contain identical bytes. Only wait for different
+   * content when specifically requested, never to prove an action succeeded. */
+  waitChangedAfter(
+    frame: LiveFrame,
+    afterTs: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<LiveFreshFrameResult> {
+    return this.#waitObservation(afterTs, timeoutMs, signal, frame.seq);
+  }
+
+  #waitObservation(
+    afterTs: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+    changedFromSeq?: number,
+  ): Promise<LiveFreshFrameResult> {
+    if (signal?.aborted) return Promise.resolve({ fresh: false });
     const current = this.#latestFrame;
-    if (current && isFrameFreshAfter(current, afterTs)) {
+    if (
+      current &&
+      current.seq !== changedFromSeq &&
+      isFrameFreshAfter(current, afterTs)
+    ) {
       return Promise.resolve({ frame: current, fresh: true });
     }
-
-    const boundedTimeout = Math.max(1, Math.round(timeoutMs));
     return new Promise<LiveFreshFrameResult>((resolve) => {
+      const cancel = () => {
+        this.#waiters.delete(waiter);
+        clearTimeout(waiter.timer);
+        waiter.resolve({ fresh: false });
+      };
       const waiter: FreshFrameWaiter = {
         afterTs,
-        resolve,
-        timer: setTimeout(() => {
-          this.#waiters.delete(waiter);
-          resolve({ frame: this.#latestFrame, fresh: false });
-        }, boundedTimeout),
+        changedFromSeq,
+        resolve: (result) => {
+          signal?.removeEventListener("abort", cancel);
+          resolve(result);
+        },
+        timer: setTimeout(
+          () => {
+            this.#waiters.delete(waiter);
+            waiter.resolve({ frame: this.#latestFrame, fresh: false });
+          },
+          Math.max(1, Math.round(timeoutMs)),
+        ),
       };
+      signal?.addEventListener("abort", cancel, { once: true });
       this.#waiters.add(waiter);
     });
   }
@@ -3375,7 +3449,8 @@ export class LiveFrameStore implements LiveFrameSource {
     for (const waiter of [...this.#waiters]) {
       if (
         waiter.wakeOnAnyArrival === true ||
-        isFrameFreshAfter(frame, waiter.afterTs)
+        (frame.seq !== waiter.changedFromSeq &&
+          isFrameFreshAfter(frame, waiter.afterTs))
       ) {
         clearTimeout(waiter.timer);
         this.#waiters.delete(waiter);

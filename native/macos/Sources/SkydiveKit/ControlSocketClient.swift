@@ -337,10 +337,17 @@ public final class ControlSocketClient: @unchecked Sendable {
         )
     }
 
+    enum AXMessage: String {
+        case elements = "ax.elements"
+        case unchanged = "ax.unchanged"
+        case invalidated = "ax.invalidated"
+        case verified = "ax.verified"
+    }
+
     @discardableResult
-    func sendAXElements(_ data: [String: JSONValue], unchanged: Bool = false) -> Bool {
+    func sendAXElements(_ data: [String: JSONValue], kind: AXMessage = .elements) -> Bool {
         guard let seq = data["frame_seq"]?.intValue.flatMap(UInt32.init(exactly:)) else { return false }
-        let envelope = WireEnvelope(type: unchanged ? "ax.unchanged" : "ax.elements", id: UUID().uuidString, seq: nextSeq(),
+        let envelope = WireEnvelope(type: kind.rawValue, id: UUID().uuidString, seq: nextSeq(),
                                     ts: Date().timeIntervalSince1970 * 1_000, data: data)
         guard let payload = try? WireEnvelope.encode(envelope) else { return false }
         let queued = lock.withLock {

@@ -55,6 +55,13 @@ public final class AXObserverMonitor: @unchecked Sendable {
     private var isStopped = false
 
     public var onEvent: EventHandler?
+    // Invalidation is independent of command-local settlement evidence.
+    var onInvalidation: (@Sendable (pid_t, ObservedAXEventKind) -> Void)?
+    private var registered = 0
+
+    func coverageComplete(for pid: pid_t) -> Bool {
+        lock.withLock { currentPID == pid && registered == Self.trackedNotifications.count }
+    }
 
     public static let trackedNotifications: [(CFString, ObservedAXEventKind)] = [
         (kAXWindowCreatedNotification as CFString, .windowCreated),
@@ -202,15 +209,16 @@ public final class AXObserverMonitor: @unchecked Sendable {
         let refcon = Unmanaged.passRetained(box).toOpaque()
         let appElement = AXUIElementCreateApplication(pid)
 
-        for (notif, _) in Self.trackedNotifications {
-            _ = AXObserverAddNotification(obs, appElement, notif, refcon)
-        }
+        let count = Self.trackedNotifications.filter { notification, _ in
+            AXObserverAddNotification(obs, appElement, notification, refcon) == .success
+        }.count
 
         let source = AXObserverGetRunLoopSource(obs)
         CFRunLoopAddSource(runLoop, source, .defaultMode)
 
         lock.withLock {
             currentPID = pid
+            registered = count
             observer = obs
             observerSource = source
             contextBox = box
@@ -249,6 +257,7 @@ public final class AXObserverMonitor: @unchecked Sendable {
         guard let kind = Self.trackedNotifications.first(where: { ($0.0 as String) == notification })?.1 else {
             return
         }
+        onInvalidation?(pid, kind)
         // Filter noisy ValueChanged notifications to the action's own target element (P1.6).
         let matchesTarget = kind != .valueChanged || matchesActionTarget(element)
         guard matchesTarget else { return }

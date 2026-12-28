@@ -24,6 +24,7 @@ import {
   computeVisualDiffRatio,
   downscaleJpeg,
   drawPointerCrosshair,
+  stampPointerCapture,
   getFramesWorkerPoolStats,
   LiveFrameStore,
   LUMA_GRID_64X36_BYTES,
@@ -1093,6 +1094,47 @@ describe("LiveFrameStore, masked diffRatio, waitFresh & persistent motion (spec 
 
     expect(store.persistentMaskedCellCount).toBeGreaterThan(0);
     expect(lastDiff).toBe(0);
+  });
+
+  it("reuses local crosshair pixels for the grid and never sends the unmarked SHM image", () => {
+    const store = new LiveFrameStore();
+    const jpeg = makeSolidJpeg(320, 180, [30, 30, 30]);
+    const meta = makeFrameMeta({
+      width: 320,
+      height: 180,
+      seq: 1,
+      vision_shm: {
+        name: "/unmarked",
+        width: 320,
+        height: 180,
+        fmt: "jpeg",
+        len: jpeg.byteLength,
+      },
+    });
+    const stamped = stampPointerCapture(meta, jpeg, 100, 90);
+    expect(stamped.jpeg).toEqual(drawPointerCrosshair(jpeg, 100, 90));
+    expect(stamped.meta.vision_shm).toBeUndefined();
+    expect(meta.vision_shm?.name).toBe("/unmarked");
+    const got = store.ingestCompanionFrame(stamped.meta, stamped.jpeg);
+    expect(got.frame.pointerMarker).toEqual([100, 90]);
+    expect(store.getVisionShm(got.frame)).toBeUndefined();
+    expect(store.zeroDecodeIngests).toBe(1);
+    expect(store.jpegDecodeIngests).toBe(0);
+    const other = stampPointerCapture({ ...meta, width: 321 }, jpeg, 10, 10);
+    expect(other.meta.luma_grid_64x36_b64).toBeUndefined();
+    const nativeGrid = Buffer.alloc(LUMA_GRID_64X36_BYTES, 25).toString(
+      "base64",
+    );
+    expect(
+      stampPointerCapture(
+        { ...meta, luma_grid_64x36_b64: nativeGrid },
+        jpeg,
+        10,
+        10,
+      ).meta.luma_grid_64x36_b64,
+    ).toBe(nativeGrid);
+    const bad = Uint8Array.of(1, 2);
+    expect(stampPointerCapture(meta, bad, 10, 10).jpeg).toBe(bad);
   });
 
   it("takes the zero-decode fast path when companion provides luma_grid_64x36_b64 and caches grids for diffRatio", () => {

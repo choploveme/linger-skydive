@@ -1,0 +1,246 @@
+import { computeFrameBlobKey } from "../models/frame-dedup.js";
+import type {
+  MediaFrameMetaData,
+  VisionShmDescriptor,
+} from "../protocol/types.js";
+import type { PreencodeFrameResult } from "./model-client.js";
+
+export interface VisionCandidate {
+  readonly jpeg: Uint8Array;
+  readonly sessionId: string;
+  readonly visionShm?: VisionShmDescriptor;
+  readonly reason: "active" | "stable" | "action" | "speech" | "settled";
+}
+
+export const PREFLIGHT_CAPTURE_PREFIX = "preflight-";
+
+// A safety inspection must update the action basis, but encoding it competes
+// with the action it guards. Explicit verification still takes priority.
+export function captureVisionReason(
+  meta: MediaFrameMetaData,
+  { deduplicated, diffRatio }: { deduplicated: boolean; diffRatio: number },
+): VisionCandidate["reason"] | undefined {
+  if (meta.verification_cmd_id || meta.last_pointer_marker) return "action";
+  if (deduplicated || meta.request_id?.startsWith(PREFLIGHT_CAPTURE_PREFIX))
+    return undefined;
+  return diffRatio < 0.005 ? "stable" : "active";
+}
+
+// Capture normally publishes changed frames at up to 8 fps. Follow short
+// transitions, then bound sustained animation and flush its trailing frame.
+const QUIET_MS = 180;
+const BURST_MS = 750;
+const MIN_SPACING_MS = 100;
+const MOTION_SPACING_MS = 450;
+const INITIAL_BACKOFF_MS = 700;
+const MAX_BACKOFF_MS = 2800;
+
+type Pending = VisionCandidate & { offered: number; sustained: boolean };
+type Encode = (
+  frame: VisionCandidate,
+  dataUrl: string,
+  signal: AbortSignal,
+) => Promise<PreencodeFrameResult>;
+
+/** Per reader. Frame arrival never aborts useful GPU work or queues a backlog. */
+export class VisionQueue {
+  #pending?: Pending;
+  #keyframe?: Pending;
+  #running?: {
+    controller: AbortController;
+    sessionId: string;
+    jpeg: Uint8Array;
+    done: Promise<void>;
+    recheck: boolean;
+  };
+  #timer?: ReturnType<typeof setTimeout>;
+  #lastStart = -Infinity;
+  #lastOffer = -Infinity;
+  #wasStable = false;
+  #burstStart = 0;
+  #retryAt = 0;
+  #backoff = 0;
+  #busy = false;
+  readonly #ready = new Map<string, number>();
+
+  constructor(
+    private readonly encode: Encode,
+    private readonly clock = Date.now,
+    private readonly confirmed?: (sessionId: string, key: string) => boolean,
+  ) {}
+
+  get canPrimeAction(): boolean {
+    return !this.#running && !this.#keyframe && this.clock() >= this.#retryAt;
+  }
+
+  offer(frame: VisionCandidate): void {
+    const offered = this.clock();
+    if (offered - this.#lastOffer >= QUIET_MS) this.#burstStart = offered;
+    this.#lastOffer = offered;
+    const stable = frame.reason === "stable";
+    const candidate = {
+      ...frame,
+      offered,
+      // A transition to low motion gets one fast sample. A stream of
+      // small changes (cursor, clock, etc.) still has a bounded rate.
+      sustained:
+        offered - this.#burstStart >= BURST_MS && (!stable || this.#wasStable),
+    };
+    this.#wasStable = stable;
+    if (frame.reason === "action" || frame.reason === "speech") {
+      this.#keyframe = candidate;
+      this.#pending = undefined;
+    } else {
+      this.#pending = candidate;
+      if (frame.reason === "settled") {
+        // The loop supplies the latest approved image at task completion.
+        this.turnEnded(frame.sessionId);
+        return;
+      }
+    }
+    this.#schedule();
+  }
+
+  // A foreground turn ending can invalidate a negative /loads probe. It
+  // cannot lift a reader's HTTP 429 or error backoff. Always probe again.
+  turnEnded(sessionId: string): void {
+    if (this.#running?.sessionId === sessionId) this.#running.recheck = true;
+    const latest = this.#pending ?? this.#keyframe;
+    if (latest?.sessionId !== sessionId) return;
+    this.#keyframe = undefined;
+    this.#pending = { ...latest, reason: "settled" };
+    if (this.#busy) this.#retryAt = 0;
+    this.#busy = false;
+    this.#schedule();
+  }
+
+  clear(): void {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    this.#pending = this.#keyframe = undefined;
+    this.#running?.controller.abort();
+    this.#running = undefined;
+    this.#lastStart = this.#lastOffer = -Infinity;
+    this.#wasStable = false;
+    this.#retryAt = this.#backoff = 0;
+    this.#busy = false;
+    this.#ready.clear();
+  }
+
+  // Join only an already running, byte-identical upload. No waiting for
+  // sampling, a different image, or a queued request behind the rate limit.
+  async join(
+    sessionId: string,
+    jpeg: Uint8Array,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const job = this.#running;
+    if (
+      !job ||
+      job.sessionId !== sessionId ||
+      signal.aborted ||
+      (job.jpeg !== jpeg && Buffer.compare(job.jpeg, jpeg) !== 0)
+    )
+      return false;
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 12);
+      signal.addEventListener("abort", finish, { once: true });
+      void job.done.then(finish);
+    });
+    return true;
+  }
+
+  #schedule(): void {
+    if (this.#running) return;
+    const now = this.clock();
+    if (this.#keyframe && now - this.#keyframe.offered > 500)
+      this.#keyframe = undefined;
+    const frame = this.#keyframe ?? this.#pending;
+    if (!frame) return;
+    let due = this.#retryAt;
+    if (frame.reason === "active" || frame.reason === "stable") {
+      // During motion, start on a fresh arrival rather than uploading an
+      // old frame at a timer boundary. A quiet tail still gets encoded.
+      const sample =
+        frame.sustained && frame.offered - this.#lastStart < MOTION_SPACING_MS
+          ? frame.offered + QUIET_MS
+          : this.#lastStart + MIN_SPACING_MS;
+      due = Math.max(due, sample);
+    }
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(
+      () => {
+        this.#timer = undefined;
+        this.#drain();
+      },
+      Math.max(0, due - now),
+    );
+    this.#timer.unref?.();
+  }
+
+  #drain(): void {
+    const now = this.clock();
+    const frame =
+      this.#keyframe && now - this.#keyframe.offered <= 500
+        ? this.#keyframe
+        : this.#pending;
+    this.#keyframe = undefined;
+    if (frame === this.#pending) this.#pending = undefined;
+    if (!frame || now - frame.offered > 3000) return;
+    const dataUrl =
+      "data:image/jpeg;base64," + Buffer.from(frame.jpeg).toString("base64");
+    const blob = computeFrameBlobKey(dataUrl);
+    const key = frame.sessionId + "/" + blob;
+    // The foreground transport can confirm an image while it is queued.
+    // Skip redundant work without manufacturing a vision-ready receipt.
+    if (
+      (this.#ready.get(key) ?? 0) > now ||
+      this.confirmed?.(frame.sessionId, blob)
+    ) {
+      this.#schedule();
+      return;
+    }
+    const controller = new AbortController();
+    this.#lastStart = now;
+    const done = this.encode(frame, dataUrl, controller.signal)
+      .catch(() => undefined)
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        const recheck = this.#running?.recheck;
+        this.#running = undefined;
+        this.#busy =
+          result?.status === "skipped_busy" && result.httpStatus === undefined;
+        if (result?.ok && result.status === "ready") {
+          this.#ready.delete(key);
+          this.#ready.set(key, this.clock() + 15_000);
+          if (this.#ready.size > 16)
+            this.#ready.delete(this.#ready.keys().next().value!);
+          this.#backoff = this.#retryAt = 0;
+        } else if (
+          result?.status === "skipped_busy" ||
+          result?.status === "error" ||
+          !result
+        ) {
+          this.#backoff = this.#backoff
+            ? Math.min(MAX_BACKOFF_MS, this.#backoff * 2)
+            : INITIAL_BACKOFF_MS;
+          this.#retryAt = this.clock() + this.#backoff;
+          if (!this.#pending && !this.#keyframe) this.#pending = frame;
+          if (recheck && this.#busy) this.turnEnded(frame.sessionId);
+        }
+        this.#schedule();
+      });
+    this.#running = {
+      controller,
+      done,
+      sessionId: frame.sessionId,
+      jpeg: frame.jpeg,
+      recheck: false,
+    };
+  }
+}

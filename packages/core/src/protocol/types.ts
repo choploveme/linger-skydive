@@ -769,7 +769,30 @@ export interface AxElementEntry {
   readonly shortcut?: string;
 }
 
+export interface AxInvalidatedData {
+  readonly frame_seq: number;
+  readonly target_pid: number;
+  readonly target_bundle_id: string;
+  readonly ax_generation: number;
+}
+
+export interface AxVerifiedData {
+  readonly frame_seq: number;
+  readonly target_pid: number;
+  readonly target_bundle_id: string;
+  readonly table_id: string;
+  readonly scan: NonNullable<AxElementsData["scan"]>;
+}
+
 export interface AxElementsData {
+  /** Native monotonic scan interval. frame_seq remains the original capture anchor. */
+  readonly scan?: {
+    readonly id: number;
+    readonly revision: number;
+    readonly generation: number;
+    readonly started_ms: number;
+    readonly finished_ms: number;
+  };
   /** Same-window document arrival for one previously bound AXLink. No URL. */
   readonly arrived_from?: { readonly table_id: string; readonly index: number };
   readonly table_id: string;
@@ -928,6 +951,8 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"mic.state", MicStateData>
   | SkydiveEnvelope<"media.frame.meta", MediaFrameMetaData>
   | SkydiveEnvelope<"ax.elements", AxElementsData>
+  | SkydiveEnvelope<"ax.verified", AxVerifiedData>
+  | SkydiveEnvelope<"ax.invalidated", AxInvalidatedData>
   | SkydiveEnvelope<"ax.unchanged", AxUnchangedData>
   | SkydiveEnvelope<"computer.command.results", ComputerCommandResultsData>
   | SkydiveEnvelope<"computer.input.nack", ComputerInputNackData>

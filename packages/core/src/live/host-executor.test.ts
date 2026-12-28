@@ -388,6 +388,34 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
       click_count: 1,
     });
 
+    // An event-driven scan can replace the control without advancing video.
+    const scan = {
+      id: 1,
+      revision: 1,
+      generation: 1,
+      started_ms: 10,
+      finished_ms: 20,
+    };
+    executor.onAxElements({ ...calcAx, scan });
+    executor.freezeActionBasis(attachedFrame);
+    executor.invalidateAx();
+    executor.onAxElements({
+      ...calcAx,
+      table_id: "new-on-five",
+      scan: { ...scan, id: 2, generation: 2, revision: 2 },
+      elements: calcAx.elements.map((e) =>
+        e.n === 12 ? { ...e, role: "AXButton", name: "Clear All" } : e,
+      ),
+    });
+    const replaced = await executor.execute(
+      parseLiveCommand("drag 382 457 442 457")!,
+      attachedFrame,
+      ac.signal,
+    );
+    expect(replaced.error).toBe("target_swap_detected");
+    executor.onAxElements(calcAx);
+    executor.freezeActionBasis(attachedFrame);
+
     // Target-swap pre-down guard: AX element at [400, 500, 120, 28] swaps from "Precision" slider to "Clear All" button before drag.
     executor.onFrameMeta(
       makeFrameMeta(6, {
@@ -2469,6 +2497,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     const { hostTransport, createCompanionClient } =
       createInMemoryCompanionTransportPair();
 
+    const joined: Uint8Array[] = [];
     let fastCallCount = 0;
     const host = new LiveSkydiveHost({
       transport: hostTransport,
@@ -2477,6 +2506,9 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
         postActionFreshTimeoutMs: 150,
       },
       liveModel: {
+        async joinVisionFrame(_session, jpeg) {
+          joined.push(jpeg);
+        },
         async *streamFast(): AsyncIterable<string> {
           fastCallCount += 1;
           if (fastCallCount === 1) {
@@ -2565,6 +2597,8 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
 
     const latest = host.frameStore.latest();
     expect(latest?.pointerMarker).toEqual([80, 45]);
+    // The Host guard must forward the join for the actual stamped bytes.
+    expect(joined).toContain(latest!.jpeg);
     // Stamped JPEG must differ from the raw unmarked companion JPEG.
     expect(
       Buffer.compare(Buffer.from(latest!.jpeg), Buffer.from(rawPostActionJpeg)),

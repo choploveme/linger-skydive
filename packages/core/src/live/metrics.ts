@@ -7,7 +7,12 @@
  */
 import type { ProviderProfileKey } from "../models/provider-matrix.js";
 import type { VoiceVadBackend } from "../voice/voice-session.js";
-import type { LiveCounterName, LiveMetricsSink, Usage } from "./types.js";
+import type {
+  LiveCounterName,
+  LiveMetricsSink,
+  ObservationEvent,
+  Usage,
+} from "./types.js";
 
 export const LIVE_COUNTER_NAMES: readonly LiveCounterName[] = Object.freeze([
   "dualGearTurns",
@@ -59,6 +64,7 @@ export interface VoiceTriageMetricsSnapshot {
 }
 
 export interface FullDuplexRuntimeSnapshot extends Readonly<LiveCounters> {
+  readonly observations?: Readonly<Partial<Record<ObservationEvent, number>>>;
   readonly activeProviderProfile: ProviderProfileKey;
   readonly ledgerMessages: number;
   readonly ledgerTokensEstimate: number;
@@ -117,6 +123,11 @@ function finiteNonNegative(value: number | undefined): number {
 
 export class LiveMetrics implements LiveMetricsSink {
   #counters: LiveCounters = emptyCounters();
+  #observations: Partial<Record<ObservationEvent, number>> = {};
+
+  recordObservation(event: ObservationEvent): void {
+    this.#observations[event] = (this.#observations[event] ?? 0) + 1;
+  }
   #promptTokens = 0;
   #cachedTokens = 0;
   #completionTokens = 0;
@@ -321,6 +332,7 @@ export class LiveMetrics implements LiveMetricsSink {
 
   reset(): void {
     this.#counters = emptyCounters();
+    this.#observations = {};
     this.#promptTokens = 0;
     this.#cachedTokens = 0;
     this.#completionTokens = 0;
@@ -398,6 +410,7 @@ export class LiveMetrics implements LiveMetricsSink {
 
     return {
       ...this.#counters,
+      observations: { ...this.#observations },
       evictions,
       activeProviderProfile: profile,
       ledgerMessages,

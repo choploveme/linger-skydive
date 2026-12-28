@@ -1,0 +1,849 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { computeFrameBlobKey } from "../models/frame-dedup.js";
+import { validateCompanionMessage } from "../protocol/codec.js";
+import type { AxElementsData, MediaFrameMetaData } from "../protocol/types.js";
+import { LiveFrameStore } from "./frames.js";
+import { LiveLoop } from "./loop.js";
+import { ObservationStore } from "./observation-store.js";
+import { LiveModelClient, type PreencodeFrameResult } from "./model-client.js";
+import type { LiveFrame, LiveModel } from "./types.js";
+import {
+  captureVisionReason,
+  VisionQueue,
+  type VisionCandidate,
+} from "./vision-queue.js";
+
+function frame(id: number, seq = id): LiveFrame {
+  return {
+    seq,
+    companionSeq: id,
+    frameGen: 1,
+    jpeg: Uint8Array.of(seq),
+    width: 100,
+    height: 60,
+    ts: 1000 + id,
+    captureMonotonicMs: 100 + id,
+  };
+}
+function meta(seq: number): MediaFrameMetaData {
+  return {
+    seq,
+    frame_gen: 1,
+    display_id: 1,
+    width: 100,
+    height: 60,
+    scale: 1,
+    active_display_rect: [0, 0, 100, 60],
+    displays: [],
+    cursor: { x: 0, y: 0 },
+    capture_pid: 21,
+    capture_bundle_id: "app",
+  };
+}
+function table(id: number, generation = 1): AxElementsData {
+  return {
+    table_id: String(id),
+    frame_seq: 1,
+    target_bundle_id: "app",
+    target_pid: 21,
+    truncated: false,
+    scan: { id, revision: id, generation, started_ms: 110, finished_ms: 120 },
+    selected_text: "hidden",
+    elements: [
+      {
+        n: 1,
+        role: "AXTextField",
+        name: "hidden",
+        value: "hidden",
+        bounds: [0, 0, 10, 10],
+        actions: [],
+        is_focused_editable: true,
+      },
+    ],
+  };
+}
+function candidate(
+  id: number,
+  reason: VisionCandidate["reason"] = "active",
+): VisionCandidate {
+  return { jpeg: Uint8Array.of(id), sessionId: "s", reason };
+}
+const ready: PreencodeFrameResult = { ok: true, status: "ready" };
+afterEach(() => vi.useRealTimers());
+
+describe("admitted observations", () => {
+  it("distinguishes freshly observed identical bytes from changed pixels and supports cancellation", async () => {
+    const store = new LiveFrameStore({ clock: () => 1000 });
+    const ingest = (seq: number, content: number) =>
+      store.ingestCompanionFrame(
+        {
+          ...meta(seq),
+          capture_monotonic_ms: seq,
+          luma_grid_64x36_b64: Buffer.alloc(2304, content).toString("base64"),
+        },
+        Uint8Array.of(255, 216, content, 255, 217),
+      ).frame;
+    const first = ingest(1, 1);
+    const observed = store.waitFresh(1, 100);
+    const changed = store.waitChangedAfter(first, 1, 100);
+    const same = ingest(2, 1);
+    expect(same.seq).toBe(first.seq);
+    expect(await observed).toEqual({ frame: same, fresh: true });
+    const next = ingest(3, 2);
+    expect(await changed).toEqual({ frame: next, fresh: true });
+    const ac = new AbortController();
+    const cancelled = store.waitFresh(3, 30000, ac.signal);
+    ac.abort();
+    expect(await cancelled).toEqual({ fresh: false });
+  });
+  it("can use hints from a scan spanning a later image without treating it as an action table", () => {
+    const store = new ObservationStore(() => 1100);
+    store.record(frame(1), meta(1));
+    const during = { ...frame(2), captureMonotonicMs: 114 };
+    const after = { ...frame(3), captureMonotonicMs: 121 };
+    store.record(during, meta(2));
+    const original = table(1);
+    expect(store.recordAx(original)).toBe(true);
+    expect(store.hint(during, 0)).toContain("editable focused");
+    expect(original.frame_seq).toBe(1);
+    store.record(after, meta(3));
+    expect(store.hint(after, 0)).toBeUndefined();
+  });
+  it("uses verification only for hints and leaves the original table anchored", () => {
+    const store = new ObservationStore(() => 1100);
+    const first = frame(1),
+      second = frame(2);
+    store.record(first, meta(1));
+    const original = table(1);
+    store.recordAx(original);
+    store.record(second, meta(2));
+    expect(store.hint(second, 0)).toBeUndefined();
+    const proof = {
+      frame_seq: 2,
+      table_id: "1",
+      target_pid: 21,
+      target_bundle_id: "app",
+      scan: { ...original.scan!, id: 2 },
+    };
+    expect(store.verify({ ...proof, table_id: "other" })).toBe(false);
+    expect(store.verify(proof)).toBe(true);
+    expect(store.hint(second, 0)).toContain("editable focused");
+    expect(original.frame_seq).toBe(1);
+    expect(store.verify(proof)).toBe(false);
+    expect(store.invalidate({ ...proof, ax_generation: 2 })).toBe(true);
+    expect(store.verify({ ...proof, scan: { ...proof.scan, id: 3 } })).toBe(
+      false,
+    );
+  });
+  it("freezes an admitted frame and bounded AX facts for a real Fast step, then runs without AX", async () => {
+    const store = new ObservationStore(() => 1100);
+    const first = frame(1),
+      second = frame(2);
+    store.record(first, meta(1));
+    store.recordAx(table(1));
+    const inputs: string[] = [];
+    let current = first;
+    const loop = new LiveLoop({
+      clock: () => 1100,
+      observations: store,
+      frames: {
+        latest: () => current,
+        capture: async () => current,
+        waitFresh: async () => ({ frame: current, fresh: true }),
+      },
+      executor: {
+        beginTask: () => {},
+        endTask: async () => {},
+        releaseAll: async () => {},
+        execute: async (command) => ({
+          command,
+          ok: true,
+          startedAt: 1100,
+          finishedAt: 1100,
+        }),
+      },
+      model: {
+        async *streamFast(messages) {
+          inputs.push(JSON.stringify(messages.at(-1)));
+          yield 'done "ok"\n';
+        },
+        completeSlow: async () => ({ content: "ok", elapsedMs: 0 }),
+        prefill: async () => {},
+        detectMaxModelLen: async () => undefined,
+      },
+    });
+    try {
+      await loop.submitTask("What is focused?");
+      current = second;
+      store.record(second, meta(2));
+      await loop.submitTask("Describe the screen");
+      expect(inputs[0]).toContain("editable focused");
+      expect(inputs[0]).not.toContain("hidden");
+      expect(inputs[1]).not.toContain("editable focused");
+      expect(inputs[1]).toContain("data:image/jpeg;base64,Ag==");
+    } finally {
+      await loop.close();
+    }
+  });
+  it.each([
+    "during-join",
+    "drag-with-speech-during-join",
+    "before-review",
+    "before-wait",
+    "invalidated",
+  ] as const)(
+    "aligns observations and pointer evidence when frames change (%s)",
+    async (timing) => {
+      const drag = timing === "drag-with-speech-during-join";
+      const store = new ObservationStore(() => 1100);
+      let now = 1001;
+      let current = frame(1);
+      const add = (f: LiveFrame) => {
+        current = f;
+        now = f.ts;
+        store.record(f, meta(f.companionSeq));
+      };
+      add(current);
+      const marked = {
+        ...frame(2),
+        pointerMarker: [30, 24] as [number, number],
+      };
+      const latest = frame(3);
+      const fast: string[] = [],
+        slow: string[] = [];
+      const joins: number[] = [],
+        bases: number[] = [];
+      const model: LiveModel = {
+        async joinVisionFrame(_session, jpeg) {
+          joins.push(jpeg[0]!);
+          if (drag && jpeg[0] === 1) {
+            loop.pushLive({
+              speech: "Move this card",
+              onsetMs: now,
+              anchorCompanionSeq: 1,
+            });
+          }
+          if (jpeg[0] === 2 && (timing === "during-join" || drag)) add(latest);
+          if (jpeg[0] === 2 && timing === "invalidated") store.clear();
+        },
+        async *streamFast(messages) {
+          fast.push(JSON.stringify(messages.at(-1)));
+          if (fast.length === 1)
+            yield drag ? "drag 200 300 310 417\n" : "click 310 410\n";
+          else {
+            if (timing === "before-review") add(latest);
+            yield 'done "clicked"\n';
+          }
+        },
+        async completeSlow(messages) {
+          slow.push(JSON.stringify(messages.at(-1)));
+          return {
+            content:
+              '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+            elapsedMs: 1,
+          };
+        },
+        prefill: async () => {},
+        detectMaxModelLen: async () => undefined,
+      };
+      const loop = new LiveLoop({
+        clock: () => now,
+        observations: store,
+        model,
+        getCoordinateSpace: () => "norm1000",
+        params: { postActionSettleMs: 0 },
+        frames: {
+          latest: () => current,
+          capture: async () => current,
+          waitFresh: async () => {
+            add(marked);
+            if (timing === "before-wait") add(latest);
+            return { frame: current, fresh: true };
+          },
+        },
+        executor: {
+          beginTask: () => {},
+          endTask: async () => {},
+          releaseAll: async () => {},
+          freezeActionBasis: (f) => {
+            bases.push(f.companionSeq);
+          },
+          execute: async (command) => ({
+            command,
+            ok: true,
+            landing: [31, 25],
+            startedAt: 1001,
+            finishedAt: 1001,
+          }),
+        },
+      });
+      try {
+        const result = await loop.submitTask(
+          drag ? "Drag the card" : "Click the tab",
+        );
+        if (timing === "invalidated") {
+          expect(result.status).toBe("paused");
+          expect(bases).toEqual([1]);
+          expect(fast).toHaveLength(1);
+          expect(slow).toHaveLength(0);
+          return;
+        }
+        expect(result.status).toBe("completed");
+        expect(fast).toHaveLength(2);
+        expect(slow).toHaveLength(1);
+        expect(joins).toEqual(timing === "before-wait" ? [1, 3, 3] : [1, 2, 3]);
+        expect(bases).toEqual(timing === "before-review" ? [1, 2] : [1, 3]);
+        if (timing !== "before-review") {
+          expect(fast[1]).toContain("frame seq=3");
+          expect(fast[1]).toContain("base64,Aw==");
+          if (drag) {
+            // Keep the speech anchor, but use the drag receipt rather than the superseded marker.
+            expect(fast[1]).toContain("Speech-onset anchor (frame seq=1");
+            expect(fast[1]).toContain(
+              "Last drag grabbed at 200 300 and dropped at 310 417 (no matching crosshair",
+            );
+          } else {
+            expect(fast[1]).toContain("Last pointer target: 300 400");
+          }
+          expect(fast[1]).not.toContain("Check the red crosshair");
+          expect(slow[0]).not.toContain("base64,");
+        } else {
+          expect(fast[1]).toContain("300 400 (red crosshair)");
+          expect(slow[0]).toContain("base64,Aw==");
+        }
+        expect(slow[0]).toContain("Post-action frame seq=3");
+        expect(slow[0]).toContain(
+          drag
+            ? "Last pointer target: 310 417"
+            : "Last pointer target: 300 400",
+        );
+        expect(slow[0]).not.toContain("(red crosshair)");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it("only recovers a marker for the current action and capture scope", () => {
+    const store = new ObservationStore(() => 1100);
+    const before = frame(1),
+      stamp = { ...frame(2), pointerMarker: [9, 10] as [number, number] },
+      after = frame(3);
+    for (const f of [before, stamp, after]) store.record(f, meta(f.seq));
+    expect(store.landingFrame(before, after, 1001)).toBe(stamp);
+    expect(store.landingFrame(before, after, 1003)).toBeUndefined();
+    expect(store.landingFrame(stamp, after, 1001)).toBeUndefined();
+    expect(store.landingFrame(before, before, 1001)).toBeUndefined();
+    const other = frame(4);
+    store.record(other, { ...meta(4), capture_pid: 55 });
+    expect(store.landingFrame(before, other, 1001)).toBeUndefined();
+  });
+
+  it("advances identical observations and ignores late scans, actions and target changes", () => {
+    let now = 1100;
+    const store = new ObservationStore(() => now);
+    const first = frame(1),
+      same = frame(2, 1),
+      next = frame(3);
+    store.record(first, meta(1));
+    store.record(same, meta(2));
+    expect(store.select(first)).toBe(same);
+    expect(store.recordAx(table(3))).toBe(true);
+    expect(store.recordAx(table(2))).toBe(false);
+    expect(store.hint(same, 0)).toBe(
+      "[AX hints, verify visually] editable focused",
+    );
+    expect(store.hint(same, 1100)).toBeUndefined();
+    expect(store.invalidate({ ...table(3), ax_generation: 2 })).toBe(true);
+    expect(store.hint(same, 0)).toBeUndefined();
+    expect(store.recordAx(table(4))).toBe(false);
+    expect(store.recordAx(table(5, 2))).toBe(true);
+    expect(store.invalidate({ ...table(5), ax_generation: 2 })).toBe(false);
+    now += 1600;
+    expect(store.hint(same, 0)).toBeUndefined();
+    store.record(next, meta(3));
+    expect(store.record(first, meta(1))).toBe("stale");
+    expect(store.hint(next, 0)).toBeUndefined();
+    expect(store.record(frame(4), { ...meta(4), capture_pid: 22 })).toBe(
+      "changed",
+    );
+    expect(store.recordAx(table(6, 2))).toBe(false);
+    expect(store.select(next)).toBe(next);
+    expect(store.record(frame(5), { ...meta(5), secure_input: true })).toBe(
+      "blocked",
+    );
+    expect(store.recordAx(table(7, 2))).toBe(false);
+  });
+  it("checks scan ordering and owner fields on the wire, allowing legacy tables", () => {
+    const env = {
+      type: "ax.elements",
+      seq: 1,
+      ts: 110,
+      id: "ax",
+      data: table(1),
+    };
+    expect(validateCompanionMessage(env).data).toMatchObject({
+      scan: { id: 1 },
+    });
+    expect(() =>
+      validateCompanionMessage({
+        ...env,
+        data: { ...table(1), scan: { ...table(1).scan, finished_ms: 20 } },
+      }),
+    ).toThrow();
+    expect(
+      validateCompanionMessage({
+        ...env,
+        data: { ...table(1), scan: undefined },
+      }).type,
+    ).toBe("ax.elements");
+    const invalidated = {
+      ...env,
+      type: "ax.invalidated",
+      data: {
+        frame_seq: 1,
+        target_pid: 21,
+        target_bundle_id: "app",
+        ax_generation: 2,
+      },
+    };
+    expect(validateCompanionMessage(invalidated).type).toBe("ax.invalidated");
+    expect(() =>
+      validateCompanionMessage({
+        ...invalidated,
+        data: { ...invalidated.data, target_pid: 0 },
+      }),
+    ).toThrow();
+  });
+});
+
+describe("asynchronous vision sampling", () => {
+  it("leaves preflight and repeated images out of the queue without dropping verification", () => {
+    const check = { ...meta(1), request_id: "preflight-xyz" };
+    const fresh = { deduplicated: false, diffRatio: 0.15 };
+    expect(captureVisionReason(check, fresh)).toBeUndefined();
+    expect(
+      captureVisionReason(meta(2), { ...fresh, deduplicated: true }),
+    ).toBeUndefined();
+    expect(
+      captureVisionReason({ ...check, verification_cmd_id: "cmd" }, fresh),
+    ).toBe("action");
+    expect(
+      captureVisionReason(
+        { ...meta(3), last_pointer_marker: [4, 5] },
+        { ...fresh, deduplicated: true },
+      ),
+    ).toBe("action");
+    expect(
+      captureVisionReason({ ...meta(4), request_id: "post-open" }, fresh),
+    ).toBe("active");
+    expect(captureVisionReason(meta(5), { ...fresh, diffRatio: 0.002 })).toBe(
+      "stable",
+    );
+  });
+
+  function reader(idle = true) {
+    const requests: string[] = [];
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      model: "qwen",
+      baseUrl: "http://127.0.0.1:3425/v1",
+      sessionId: "s",
+      frameDedup: true,
+      fetchFn: async (input, init) => {
+        const path = input instanceof Request ? input.url : String(input);
+        if (path.endsWith("/loads")) {
+          requests.push("load");
+          return Response.json({ idle });
+        }
+        if (path.endsWith("/preencode")) {
+          requests.push("pre");
+          if (typeof init?.body !== "string") throw new Error("Expected JSON");
+          const url = JSON.parse(init.body).image_url;
+          return Response.json({
+            status: "ready",
+            image_id: computeFrameBlobKey(url),
+          });
+        }
+        if (path.endsWith("/chat/completions")) requests.push("chat");
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    return { client, requests };
+  }
+
+  it("uses a single early load check for the next keyboard frame, never uploads before capture", async () => {
+    vi.useFakeTimers();
+    const { client, requests } = reader();
+    client.prepareActionVision("s");
+    await vi.advanceTimersByTimeAsync(60);
+    expect(requests).toEqual(["load"]);
+    client.offerVisionFrame(candidate(1, "stable"));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(requests).toEqual(["load", "pre"]);
+    client.offerVisionFrame(candidate(2, "action"));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(requests).toEqual(["load", "pre", "load", "pre"]);
+    client.clearVisionFrames();
+  });
+
+  it.each(["expired", "cleared", "session"] as const)(
+    "rechecks a %s action probe before encoding",
+    async (mode) => {
+      vi.useFakeTimers();
+      const { client, requests } = reader();
+      client.prepareActionVision(mode === "session" ? "other" : "s");
+      await vi.advanceTimersByTimeAsync(mode === "expired" ? 150 : 10);
+      if (mode === "cleared") client.clearVisionFrames();
+      client.offerVisionFrame(candidate(1, "action"));
+      await vi.advanceTimersByTimeAsync(5);
+      expect(requests).toEqual(["load", "load", "pre"]);
+      client.clearVisionFrames();
+    },
+  );
+
+  it("honors negative probes and does not prime through backoff", async () => {
+    vi.useFakeTimers();
+    const { client, requests } = reader(false);
+    client.prepareActionVision("s");
+    client.offerVisionFrame(candidate(1, "action"));
+    await vi.advanceTimersByTimeAsync(15);
+    client.prepareActionVision("s");
+    client.offerVisionFrame(candidate(2, "action"));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(requests).toEqual(["load"]);
+    client.clearVisionFrames();
+  });
+
+  it("skips a queued foreground-confirmed blob only in its session", async () => {
+    vi.useFakeTimers();
+    const { client, requests } = reader();
+    client.offerVisionFrame(candidate(1));
+    for await (const _chunk of client.streamFast(
+      [
+        {
+          role: "user",
+          content: [
+            {
+              type: "image_url",
+              image_url: { url: "data:image/jpeg;base64,AQ==" },
+            },
+          ],
+        },
+      ],
+      new AbortController().signal,
+    )) {
+      /* drain */
+    }
+    await vi.advanceTimersByTimeAsync(10);
+    expect(requests).toEqual(["chat"]);
+    client.offerVisionFrame({ ...candidate(1, "action"), sessionId: "other" });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(requests).toEqual(["chat", "load", "pre"]);
+    client.clearVisionFrames();
+  });
+  it.each(["active", "stable"] as const)(
+    "follows short bursts, bounds sustained %s frames and flushes the quiet tail",
+    async (reason) => {
+      vi.useFakeTimers();
+      const ids: number[] = [];
+      const queue = new VisionQueue(async (f) => {
+        ids.push(f.jpeg[0]!);
+        return ready;
+      });
+      for (let i = 1; i <= 5; i++) {
+        queue.offer(candidate(i, reason));
+        await vi.advanceTimersByTimeAsync(125);
+      }
+      expect(ids).toEqual([1, 2, 3, 4, 5]);
+      for (let i = 6; i <= 16; i++) {
+        queue.offer(candidate(i, reason));
+        await vi.advanceTimersByTimeAsync(125);
+      }
+      expect(ids.at(-1)).toBeGreaterThan(10);
+      expect(ids.length).toBeLessThan(11);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(ids.at(-1)).toBe(16);
+      const count = ids.length;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(ids).toHaveLength(count);
+    },
+  );
+  it.each(["action", "stable", "settled"] as const)(
+    "reschedules a motion timer when a %s frame arrives",
+    async (reason) => {
+      vi.useFakeTimers();
+      const ids: number[] = [];
+      const queue = new VisionQueue(async (f) => {
+        ids.push(f.jpeg[0]!);
+        return ready;
+      });
+      for (let i = 1; i <= 7; i++) {
+        queue.offer(candidate(i));
+        await vi.advanceTimersByTimeAsync(125);
+      }
+      expect(ids.at(-1)).toBe(6);
+      queue.offer(candidate(8, reason));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ids.at(-1)).toBe(8);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(ids).not.toContain(7);
+    },
+  );
+  it("wakes only the latest busy image once, then backs off again if still busy", async () => {
+    vi.useFakeTimers();
+    const ids: number[] = [];
+    const queue = new VisionQueue(async (f) => {
+      ids.push(f.jpeg[0]!);
+      return { ok: false, status: "skipped_busy" };
+    });
+    queue.offer(candidate(1));
+    await vi.advanceTimersByTimeAsync(125);
+    queue.offer(candidate(2, "action"));
+    queue.offer(candidate(3));
+    queue.turnEnded("other");
+    await vi.advanceTimersByTimeAsync(400);
+    expect(ids).toEqual([1]);
+    queue.turnEnded("s");
+    queue.offer(candidate(3, "settled"));
+    await vi.advanceTimersByTimeAsync(150);
+    expect(ids).toEqual([1, 3]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ids).toEqual([1, 3]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(ids).toEqual([1, 3, 3]);
+    queue.clear();
+  });
+  it("reprobes at foreground stream completion before the next task starts", async () => {
+    vi.useFakeTimers();
+    let probes = 0;
+    const uploads: string[] = [];
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      model: "qwen",
+      baseUrl: "http://127.0.0.1:3425/v1",
+      sessionId: "s",
+      frameDedup: true,
+      fetchFn: async (input, init) => {
+        const path = input instanceof Request ? input.url : String(input);
+        if (path.endsWith("/loads"))
+          return Response.json({ idle: ++probes > 1 });
+        if (path.endsWith("/preencode")) {
+          const url = JSON.parse(
+            typeof init?.body === "string" ? init.body : "",
+          ).image_url;
+          uploads.push(url);
+          return Response.json({
+            status: "ready",
+            image_id: computeFrameBlobKey(url),
+          });
+        }
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"done"}}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    for await (const _chunk of client.streamFast(
+      [{ role: "user", content: "read" }],
+      new AbortController().signal,
+    )) {
+      client.offerVisionFrame(candidate(1));
+      await vi.advanceTimersByTimeAsync(100);
+      client.offerVisionFrame(candidate(2));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(probes).toBe(1);
+    }
+    await vi.advanceTimersByTimeAsync(5);
+    expect(probes).toBe(2);
+    expect(uploads).toEqual(["data:image/jpeg;base64,Ag=="]);
+    client.clearVisionFrames();
+  });
+  it("handles a turn ending during a load probe without parallel encodes", async () => {
+    vi.useFakeTimers();
+    let finish!: (result: PreencodeFrameResult) => void;
+    const ids: number[] = [];
+    const queue = new VisionQueue(async (f) => {
+      ids.push(f.jpeg[0]!);
+      if (ids.length === 1)
+        return new Promise<PreencodeFrameResult>((resolve) => {
+          finish = resolve;
+        });
+      return ready;
+    });
+    queue.offer(candidate(1));
+    await vi.advanceTimersByTimeAsync(5);
+    queue.offer(candidate(2, "settled"));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(ids).toEqual([1]);
+    finish({ ok: false, status: "skipped_busy" });
+    await vi.advanceTimersByTimeAsync(5);
+    expect(ids).toEqual([1, 2]);
+    queue.offer(candidate(2, "settled"));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(ids).toEqual([1, 2]);
+  });
+  it.each([
+    { status: "error" },
+    { status: "skipped_busy", httpStatus: 429 },
+  ] as const)("does not bypass $status HTTP backoff", async (failure) => {
+    vi.useFakeTimers();
+    const encode = vi.fn(async () => ({ ok: false, ...failure }));
+    const queue = new VisionQueue(encode);
+    queue.offer(candidate(1));
+    await vi.advanceTimersByTimeAsync(100);
+    queue.offer(candidate(2, "settled"));
+    await vi.advanceTimersByTimeAsync(599);
+    expect(encode).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(encode).toHaveBeenCalledTimes(2);
+    queue.clear();
+  });
+  it("finishes the running image, keeps one keyframe and the latest ordinary candidate", async () => {
+    vi.useFakeTimers();
+    const ids: number[] = [];
+    let finish!: (r: PreencodeFrameResult) => void;
+    const queue = new VisionQueue(async (f) => {
+      ids.push(f.jpeg[0]!);
+      if (ids.length === 1)
+        return new Promise<PreencodeFrameResult>((resolve) => {
+          finish = resolve;
+        });
+      return ready;
+    });
+    queue.offer(candidate(1));
+    await vi.advanceTimersByTimeAsync(1);
+    queue.offer(candidate(2));
+    queue.offer(candidate(3, "action"));
+    for (let i = 4; i <= 20; i++) queue.offer(candidate(i));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(ids).toEqual([1]);
+    finish(ready);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(ids).toEqual([1, 3, 20]);
+    queue.offer(candidate(20));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(ids).toEqual([1, 3, 20]);
+    queue.clear();
+  });
+  it("backs off busy readers and cancels pending and in-flight work", async () => {
+    vi.useFakeTimers();
+    const signals: AbortSignal[] = [];
+    const queue = new VisionQueue(async (_f, _url, signal) => {
+      signals.push(signal);
+      if (signals.length === 1) return { ok: false, status: "skipped_busy" };
+      return new Promise<PreencodeFrameResult>(() => {});
+    });
+    queue.offer(candidate(1));
+    await vi.advanceTimersByTimeAsync(699);
+    expect(signals).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(signals).toHaveLength(2);
+    queue.offer(candidate(2));
+    queue.clear();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(signals[1]?.aborted).toBe(true);
+    expect(signals).toHaveLength(2);
+  });
+  it("only joins the same session and byte-identical foreground request for up to 12 ms", async () => {
+    vi.useFakeTimers();
+    const queue = new VisionQueue(() => new Promise(() => {}));
+    queue.offer(candidate(1));
+    await vi.advanceTimersByTimeAsync(1);
+    const signal = new AbortController().signal;
+    await queue.join("other", Uint8Array.of(1), signal);
+    await queue.join("s", Uint8Array.of(2), signal);
+    let released = false;
+    const wait = queue.join("s", Uint8Array.of(1), signal).then(() => {
+      released = true;
+    });
+    await vi.advanceTimersByTimeAsync(11);
+    expect(released).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await wait;
+    expect(released).toBe(true);
+    queue.clear();
+  });
+  it.each(["ready", "invalid", "pending", "cancelled"])(
+    "uses exact receipts on chat and falls back inline (%s)",
+    async (mode) => {
+      vi.useFakeTimers();
+      const url = "data:image/jpeg;base64,AQ==";
+      const key = computeFrameBlobKey(url);
+      let body = "";
+      const calls: string[] = [];
+      const client = new LiveModelClient({
+        provider: "openai-compatible",
+        model: "qwen",
+        baseUrl: "http://127.0.0.1:3425/v1",
+        frameDedup: true,
+        sessionId: "s",
+        fetchFn: async (input, init) => {
+          const path =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          calls.push(path);
+          if (path.endsWith("/loads")) return Response.json({ idle: true });
+          if (path.endsWith("/preencode")) {
+            expect(
+              JSON.parse(typeof init?.body === "string" ? init.body : "")
+                .image_url,
+            ).toBe(url);
+            if (mode === "cancelled") client.clearVisionFrames();
+            return Response.json({
+              status: mode === "pending" ? "pending" : "ready",
+              image_id: mode === "invalid" ? "b".repeat(24) : key,
+            });
+          }
+          body = typeof init?.body === "string" ? init.body : "";
+          return new Response(
+            'data: {"choices":[{"delta":{"content":"done"}}]}\n\ndata: [DONE]\n\n',
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        },
+      });
+      client.offerVisionFrame(candidate(1));
+      await vi.advanceTimersByTimeAsync(5);
+      expect(calls.some((path) => path.endsWith("/preencode"))).toBe(true);
+      for await (const _chunk of client.streamFast(
+        [
+          {
+            role: "user",
+            content: [{ type: "image_url", image_url: { url } }],
+          },
+        ],
+        new AbortController().signal,
+      )) {
+        /* drain */
+      }
+      expect(body).toContain(mode === "ready" ? "linger-blob://" + key : url);
+      client.clearVisionFrames();
+    },
+  );
+  it("never probes public or disabled readers for speculative images", async () => {
+    vi.useFakeTimers();
+    const fetchFn = vi.fn(async () => new Response());
+    for (const [baseUrl, frameDedup] of [
+      ["https://example.org/v1", true],
+      ["http://127.0.0.1:3425/v1", false],
+    ] as const) {
+      const client = new LiveModelClient({
+        provider: "openai-compatible",
+        model: "x",
+        baseUrl,
+        frameDedup,
+        fetchFn,
+      });
+      client.prepareActionVision("s");
+      client.offerVisionFrame(candidate(1));
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+});

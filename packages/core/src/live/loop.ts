@@ -8,6 +8,8 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
+import type { ObservationStore } from "./observation-store.js";
+import type { VisionCandidate } from "./vision-queue.js";
 import { randomUUID } from "node:crypto";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import {
@@ -146,6 +148,7 @@ export interface LiveLoopOptions {
   readonly model: LiveModel;
   readonly executor: LiveExecutor;
   readonly frames: LiveFrameSource;
+  readonly observations?: ObservationStore;
   readonly os?: LiveTargetOs;
   readonly customInstructions?: string;
   readonly systemPrompt?: string;
@@ -230,6 +233,9 @@ interface ExtendedLiveModel extends LiveModel {
     options?: LiveModelCallOptions,
   ): Promise<void>;
   probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
+  offerVisionFrame?(frame: VisionCandidate): void;
+  prepareActionVision?(sessionId: string): void;
+  clearVisionFrames?(): void;
   preencodeFrame?(
     jpegBytes: Uint8Array,
     opts?: {
@@ -511,6 +517,7 @@ export class LiveLoop {
   #model: LiveModel;
   readonly #executor: LiveExecutor;
   readonly #frames: LiveFrameSource;
+  readonly #observations: ObservationStore | undefined;
   readonly #params: LiveParams;
   readonly #ledger: LiveLedger;
   readonly #history: LiveHistory;
@@ -626,6 +633,7 @@ export class LiveLoop {
     this.#model = options.model;
     this.#executor = options.executor;
     this.#frames = options.frames;
+    this.#observations = options.observations;
     this.#params = resolveLiveParams(options.params);
     this.#clock = options.clock ?? Date.now;
     this.#monotonicClock =
@@ -740,6 +748,7 @@ export class LiveLoop {
   setSessionId(sessionId: string): void {
     const trimmed = sessionId.trim();
     if (trimmed) {
+      if (trimmed !== this.#sessionId) this.clearObservations();
       this.#sessionId = trimmed;
     }
   }
@@ -905,6 +914,7 @@ export class LiveLoop {
   }
 
   setModel(model: LiveModel): void {
+    this.clearVisionFrames();
     this.#model = model;
     this.#slowGear.setModel(this.#createSessionBoundModel(model));
     this.#maxModelLenChecked = false;
@@ -1270,7 +1280,11 @@ export class LiveLoop {
             continuousSpeechMs: update.continuousSpeechMs,
             diffRatio: update.ratio ?? 0,
           });
-        } else if (this.#state === "idle" && this.#lastActionFinishedAt > 0) {
+        } else if (
+          !this.streamsVision &&
+          this.#state === "idle" &&
+          this.#lastActionFinishedAt > 0
+        ) {
           void this.maybePreencodeIdleFrame(frame, { idlePostSettle: true });
         } else if (
           this.#waitWaker !== undefined &&
@@ -1541,9 +1555,44 @@ export class LiveLoop {
     void this.stop("wake_refresh");
   }
 
+  clearVisionFrames(): void {
+    this.#cancelPreencode();
+    (this.#model as ExtendedLiveModel).clearVisionFrames?.();
+  }
+
+  clearObservations(): void {
+    this.#observations?.clear();
+    this.clearVisionFrames();
+    this.#lastCommittedFrame = undefined;
+    this.#liveFrames = [];
+  }
+
+  get streamsVision(): boolean {
+    return (
+      !!this.#observations &&
+      typeof (this.#model as ExtendedLiveModel).offerVisionFrame === "function"
+    );
+  }
+
+  offerVisionFrame(frame: LiveFrame, reason: VisionCandidate["reason"]): void {
+    if (
+      this.#closed ||
+      frame.secureInput ||
+      !this.#observations?.contains(frame) ||
+      this.#state === "stopping"
+    )
+      return;
+    (this.#model as ExtendedLiveModel).offerVisionFrame?.({
+      sessionId: this.#sessionId,
+      jpeg: frame.jpeg,
+      reason,
+      visionShm: this.#frames.getVisionShm?.(frame),
+    });
+  }
+
   async stop(reason = "user_stop"): Promise<void> {
     this.#cancelPrefill();
-    this.#cancelPreencode();
+    this.clearObservations();
     this.#cancelAotCompaction();
     this.#dropQueuedPartial("cancelled", reason);
     this.softPause(false);
@@ -1568,7 +1617,7 @@ export class LiveLoop {
 
   clearMemory(): void {
     this.#cancelPrefill();
-    this.#cancelPreencode();
+    this.clearObservations();
     this.#cancelAotCompaction();
     this.#ledger.reset();
     this.#history.clear();
@@ -1595,7 +1644,7 @@ export class LiveLoop {
     if (this.#closed) return;
     this.#closed = true;
     this.#cancelPrefill();
-    this.#cancelPreencode();
+    this.clearObservations();
     this.#cancelAotCompaction();
     this.#dropQueuedPartial("cancelled", "closed");
     this.softPause(false);
@@ -2559,16 +2608,46 @@ export class LiveLoop {
     let activePlan: string | undefined;
     let recalledSummary: string | undefined;
     let prevExecutedInfos: ExecutedLineInfo[] = [];
-    let prevLanding: readonly [number, number] | undefined;
     let prevDragStart: readonly [number, number] | undefined;
     let prevNoEffectDragStart: readonly [number, number] | undefined;
     let consecutiveNoEffectDragStarts = 0;
     let prevHeldMovePoint: readonly [number, number] | undefined;
     let consecutiveSameHeldMoves = 0;
     let pendingMotionSummary: string | undefined;
-    let prevLandingDims:
-      | { readonly width: number; readonly height: number }
+    // Keep the landing through a fast done until the corresponding reflection.
+    // The frame is an anchor for scope/coordinates, never an extra attachment.
+    let lastLanding:
+      | { point: readonly [number, number]; frame: LiveFrame }
       | undefined;
+    const landingFor = (image: LiveFrame | undefined) => {
+      if (!lastLanding || !image || image.secureInput) return undefined;
+      const { point, frame } = lastLanding;
+      if (
+        frame.width <= 0 ||
+        frame.height <= 0 ||
+        (this.#observations &&
+          (!this.#observations.contains(frame) ||
+            !this.#observations.contains(image)))
+      )
+        return undefined;
+      const landing: readonly [number, number] =
+        this.#getCoordinateSpace() === "norm1000"
+          ? [
+              Math.round((point[0] * 1000) / frame.width),
+              Math.round((point[1] * 1000) / frame.height),
+            ]
+          : point;
+      return {
+        landing,
+        markerVisible:
+          frame.activeDisplayId === image.activeDisplayId &&
+          frame.width === image.width &&
+          frame.height === image.height &&
+          !!image.pointerMarker &&
+          image.pointerMarker[0] === point[0] &&
+          image.pointerMarker[1] === point[1],
+      };
+    };
     let prevStale = false;
     let nextTurnWarnings: string[] = [];
 
@@ -2621,10 +2700,27 @@ export class LiveLoop {
       step += 1;
       burst += 1;
       this.#currentTaskStep = step;
+      // Preserve ROI, sampled trajectories and already committed voice turns.
+      if (
+        currentFrame &&
+        pendingFrames.length === 1 &&
+        pendingFrames[0] === currentFrame &&
+        this.#observations?.contains(currentFrame)
+      ) {
+        const selected = await this.#prepareObservation(currentFrame, signal);
+        if (signal.aborted) break;
+        if (!selected)
+          return {
+            steps: step - 1,
+            status: "paused",
+            reason: "observation_invalidated",
+          };
+        currentFrame = selected;
+        pendingFrames = [currentFrame];
+      }
       const stepTs = this.#clock();
       const drainedNotes = this.#drainLiveNotes();
       const effectiveGoal = resolveEffectiveGoal();
-
       const msSinceLastAction = this.msSinceLastAction;
       const baseFrameDims =
         pendingFrames.length > 0
@@ -2639,18 +2735,9 @@ export class LiveLoop {
       let appendOptions: LedgerAppendOptions;
 
       const coordSpace = this.#getCoordinateSpace();
-      const landingDims = prevLandingDims ?? promptFrameDims;
-      const promptLanding: readonly [number, number] | undefined =
-        prevLanding !== undefined &&
-        coordSpace === "norm1000" &&
-        landingDims !== undefined &&
-        landingDims.width > 0 &&
-        landingDims.height > 0
-          ? [
-              Math.round((prevLanding[0] / landingDims.width) * 1000),
-              Math.round((prevLanding[1] / landingDims.height) * 1000),
-            ]
-          : prevLanding;
+      const feedback = landingFor(pendingFrames.at(-1) ?? currentFrame);
+      const promptLanding = feedback?.landing;
+      const landingDims = lastLanding?.frame ?? promptFrameDims;
       const promptDragStart: readonly [number, number] | undefined =
         prevDragStart !== undefined &&
         coordSpace === "norm1000" &&
@@ -2766,7 +2853,7 @@ export class LiveLoop {
           maxBurst,
           previous: prevExecutedInfos,
           ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
-          ...(promptLanding !== undefined ? { landing: promptLanding } : {}),
+          ...feedback,
           ...(promptDragStart !== undefined
             ? { dragStart: promptDragStart }
             : {}),
@@ -3103,7 +3190,10 @@ export class LiveLoop {
         const companionAlreadyDeliveredFreshFrame =
           succeededGuiResults.length > 0 &&
           latestBeforeWait !== undefined &&
-          latestBeforeWait.seq > preStepLatestSeq &&
+          (latestBeforeWait.seq > preStepLatestSeq ||
+            (currentFrame &&
+              latestBeforeWait.seq === currentFrame.seq &&
+              latestBeforeWait.companionSeq > currentFrame.companionSeq)) &&
           (lastGui.settledFrameSeq !== undefined && lastGui.settledFrameSeq > 0
             ? latestBeforeWait.companionSeq >= lastGui.settledFrameSeq
             : isOpenCommand
@@ -3163,6 +3253,7 @@ export class LiveLoop {
           const freshRes = await this.#frames.waitFresh(
             freshAfterTs,
             Math.min(80, this.#params.postActionFreshTimeoutMs),
+            signal,
           );
           if (freshRes.frame && freshRes.fresh) {
             postFrame = freshRes.frame;
@@ -3190,6 +3281,7 @@ export class LiveLoop {
           const freshRes = await this.#frames.waitFresh(
             freshAfterTs,
             this.#params.postActionFreshTimeoutMs,
+            signal,
           );
           if (freshRes.frame) {
             postFrame = freshRes.frame;
@@ -3204,38 +3296,27 @@ export class LiveLoop {
           }
         }
 
-        if (postFrame?.pointerMarker !== undefined) {
-          prevLanding = postFrame.pointerMarker;
-          prevLandingDims =
-            postFrame.width > 0 && postFrame.height > 0
-              ? { width: postFrame.width, height: postFrame.height }
-              : undefined;
-        } else if (stepRes.lastPointerLanding !== undefined) {
-          prevLanding = stepRes.lastPointerLanding;
-          prevLandingDims =
-            executionFrame !== undefined &&
-            executionFrame.width > 0 &&
-            executionFrame.height > 0
-              ? { width: executionFrame.width, height: executionFrame.height }
-              : undefined;
-        } else {
-          prevLanding = undefined;
-          prevLandingDims = undefined;
+        lastLanding = undefined;
+        if (
+          lastGui.ok &&
+          executionFrame &&
+          stepRes.lastPointerLanding &&
+          (lastGui.landing || inferCommandTargetPoint(lastGui.command))
+        ) {
+          const marked =
+            postFrame &&
+            (this.#observations
+              ? this.#observations.landingFrame(
+                  executionFrame,
+                  postFrame,
+                  lastGui.startedAt,
+                )
+              : postFrame);
+          lastLanding = !stepRes.lastDragStart && marked?.pointerMarker
+            ? { point: marked.pointerMarker, frame: marked }
+            : { point: stepRes.lastPointerLanding, frame: executionFrame };
         }
         prevDragStart = stepRes.lastDragStart;
-        if (
-          stepRes.lastDragStart !== undefined &&
-          postFrame?.pointerMarker !== undefined &&
-          stepRes.lastPointerLanding !== undefined
-        ) {
-          prevLanding = stepRes.lastPointerLanding;
-          prevLandingDims =
-            executionFrame !== undefined &&
-            executionFrame.width > 0 &&
-            executionFrame.height > 0
-              ? { width: executionFrame.width, height: executionFrame.height }
-              : prevLandingDims;
-        }
 
         const succeededDrags = succeededGuiResults.filter(
           (r) => r.command.verb === "drag",
@@ -3330,10 +3411,9 @@ export class LiveLoop {
             nextTurnWarnings.push(msg);
           }
         }
-      } else {
-        prevLanding = undefined;
+      } else if (!stepRes.sawDone) {
+        lastLanding = undefined;
         prevDragStart = undefined;
-        prevLandingDims = undefined;
       }
 
       const repeatedNoEffectDrag =
@@ -3706,10 +3786,23 @@ export class LiveLoop {
         );
       }
 
-      const slowPostFrame =
-        nextMotionFrames[nextMotionFrames.length - 1] ??
-        postFrame ??
-        currentFrame;
+      // A fast "done" can arrive long after its input frame. Recheck the
+      // admitted observation for the arbiter even if fast attached that input.
+      let slowPostFrame = nextMotionFrames.at(-1) ?? postFrame ?? currentFrame;
+      if (slowPostFrame && this.#observations?.contains(slowPostFrame)) {
+        const selected = await this.#prepareObservation(slowPostFrame, signal);
+        if (signal.aborted) break;
+        if (!selected)
+          return {
+            steps: step,
+            status: "paused",
+            reason: "observation_invalidated",
+          };
+        if (selected !== slowPostFrame) {
+          slowPostFrame = selected;
+          currentFrame = selected;
+        }
+      }
       const attachPostToSlow =
         slowPostFrame !== undefined &&
         slowPostFrame.secureInput !== true &&
@@ -3795,6 +3888,7 @@ export class LiveLoop {
             ? { postFrameVisionShm: slowPostVisionShm }
             : {}),
           attachPostFrame: attachPostToSlow,
+          ...landingFor(slowPostFrame),
           warnings: slowWarnings,
           signal: reflectSignal,
           beforeCommit: waitForIntent,
@@ -3831,6 +3925,8 @@ export class LiveLoop {
       // A new final may also arrive while draining the recorder.
       if (handle.pendingIntent) await waitForIntent();
 
+      lastLanding = undefined;
+      prevDragStart = undefined;
       if (attachPostToSlow && slowPostFrame) {
         this.#lastCommittedFrame = slowPostFrame;
       }
@@ -4063,6 +4159,26 @@ export class LiveLoop {
     };
   }
 
+  // Wait at most once for the *current* image. An arriving frame wins even
+  // when it has no embedding yet. Never join the replacement or chase motion.
+  async #prepareObservation(
+    frame: LiveFrame,
+    signal: AbortSignal,
+  ): Promise<LiveFrame | undefined> {
+    const store = this.#observations;
+    if (!store?.contains(frame) || frame.secureInput) return frame;
+    const selected = store.select(frame);
+    const session = this.#sessionId;
+    await this.#model.joinVisionFrame?.(session, selected.jpeg, signal);
+    if (
+      signal.aborted ||
+      session !== this.#sessionId ||
+      !store.contains(selected)
+    )
+      return undefined;
+    return store.select(selected);
+  }
+
   async #runFastStep(input: {
     readonly handle: ActiveRunHandle;
     readonly step: number;
@@ -4088,21 +4204,35 @@ export class LiveLoop {
       frameToLedgerImage(frame, this.#frames.getVisionShm?.(frame)),
     );
 
+    if (input.executionFrame)
+      this.#executor.freezeActionBasis?.(input.executionFrame);
+    const axHint =
+      input.executionFrame &&
+      !input.localCommand &&
+      safeFrames.at(-1) === input.executionFrame
+        ? this.#observations?.hint(
+            input.executionFrame,
+            this.#lastActionFinishedAt,
+          )
+        : undefined;
+    if (axHint) this.#metrics?.recordObservation?.("axHints");
+    const userText = axHint ? input.userText + "\n" + axHint : input.userText;
+
     let requestMessages: ChatMessage[];
     if (input.ephemeral) {
       const extraTokens =
-        estimateLiveTextTokens(input.userText) +
+        estimateLiveTextTokens(userText) +
         images.length * this.#params.imageTokenEstimate;
       if (this.#ledger.evictIfNeeded(extraTokens)) {
         this.#metrics?.increment("evictions");
       }
       requestMessages = this.#ledger.messagesWithEphemeralUser(
-        input.userText,
+        userText,
         images,
         handle.kind,
       );
     } else {
-      this.#ledger.appendUser(input.userText, images, input.appendOptions);
+      this.#ledger.appendUser(userText, images, input.appendOptions);
       if (safeFrames.length > 0) {
         this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
       }
@@ -4613,6 +4743,19 @@ export class LiveLoop {
         );
         if (!res.preempted) {
           this.#recordActionFinished(res.finishedAt);
+        }
+
+        if (
+          res.ok &&
+          !res.preempted &&
+          !signal.aborted &&
+          this.streamsVision &&
+          isLiveGuiCommand(effectiveCmd) &&
+          !res.settledFrameSeq
+        ) {
+          (this.#model as ExtendedLiveModel).prepareActionVision?.(
+            this.#sessionId,
+          );
         }
 
         const rawInferred = res.landing
@@ -6343,6 +6486,13 @@ export class LiveLoop {
       return false;
     }
 
+    if (this.streamsVision) {
+      this.offerVisionFrame(
+        frame,
+        initialWindow.staticSpeech ? "speech" : "settled",
+      );
+      return true;
+    }
     this.#cancelPreencode();
     const ac = new AbortController();
     this.#preencodeAbort = ac;
