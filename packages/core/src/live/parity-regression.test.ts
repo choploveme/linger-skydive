@@ -3206,7 +3206,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           }
           seenImageCounts.push(imgs);
           if (step < 17) {
-            yield "click 100 100\n";
+            yield `click ${String(100 + step * 10)} 100\n`;
             return;
           }
           yield 'done "finished 17 steps"\n';
@@ -3326,7 +3326,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           }
           smallWindowCounts.push(imgs);
           if (smallStep < 15) {
-            yield "click 100 100\n";
+            yield `click ${String(100 + smallStep * 10)} 100\n`;
             return;
           }
           yield 'done "finished small window"\n';

@@ -19,6 +19,14 @@ export const DEFAULT_FOREGROUND_LEASE_BARRIER_TIMEOUT_MS = 600 as const;
 
 export type HandoffEngineKind = "skydive" | "linger_cua";
 export type BackgroundDelegationTier = "browser" | "cua" | "pi";
+export type HandoffReason = "explicit_background" | "stuck_fallback";
+export type StuckFallbackSignal =
+  | "action_cycle"
+  | "static_no_progress"
+  | "no_effect_drag"
+  | "post_roi_miss"
+  | "slow_stuck"
+  | "stall_budget_exhausted";
 export type GlobalBrakeReason = "double_escape" | "user_stop" | "voice_stop";
 export type StopSessionOrigin = "skydive" | "desktop_brake";
 
@@ -34,6 +42,8 @@ export interface HandoffPacketV1 {
   readonly handoffId: string;
   readonly originEngine: HandoffEngineKind;
   readonly handoffDepth: number;
+  readonly handoffReason?: HandoffReason;
+  readonly stuckSignal?: StuckFallbackSignal;
   readonly goal: string;
   readonly targetAppOrUrl?: string;
   readonly completedReceipts: readonly HandoffReceiptV1[];
@@ -164,6 +174,15 @@ const VALID_NOTE_KINDS = new Set<HostBackgroundNoteKind>([
   "escalation_ready",
 ]);
 
+const VALID_STUCK_FALLBACK_SIGNALS = new Set<StuckFallbackSignal>([
+  "action_cycle",
+  "static_no_progress",
+  "no_effect_drag",
+  "post_roi_miss",
+  "slow_stuck",
+  "stall_budget_exhausted",
+]);
+
 export function parseHandoffPacketV1(raw: unknown): HandoffPacketV1 {
   if (!isRecord(raw)) {
     throw new Error("HandoffPacketV1 must be an object");
@@ -200,6 +219,16 @@ export function parseHandoffPacketV1(raw: unknown): HandoffPacketV1 {
   }
   const targetAppOrUrl = sanitizeSingleLine(raw.targetAppOrUrl, 1_024);
   const sideEffectWarning = sanitizeSingleLine(raw.sideEffectWarning, 2_000);
+  const handoffReason: HandoffReason | undefined =
+    raw.handoffReason === "explicit_background" ||
+    raw.handoffReason === "stuck_fallback"
+      ? raw.handoffReason
+      : undefined;
+  const stuckSignal: StuckFallbackSignal | undefined =
+    typeof raw.stuckSignal === "string" &&
+    VALID_STUCK_FALLBACK_SIGNALS.has(raw.stuckSignal as StuckFallbackSignal)
+      ? (raw.stuckSignal as StuckFallbackSignal)
+      : undefined;
   const createdAtMs =
     typeof raw.createdAtMs === "number" && Number.isFinite(raw.createdAtMs)
       ? Math.max(0, Math.floor(raw.createdAtMs))
@@ -239,6 +268,8 @@ export function parseHandoffPacketV1(raw: unknown): HandoffPacketV1 {
     handoffId,
     originEngine,
     handoffDepth: rawDepth,
+    ...(handoffReason ? { handoffReason } : {}),
+    ...(stuckSignal ? { stuckSignal } : {}),
     goal,
     ...(targetAppOrUrl ? { targetAppOrUrl } : {}),
     completedReceipts,
@@ -382,6 +413,15 @@ const CUA_HINT_RE =
 const URL_EXTRACT_RE = /https?:\/\/[^\s"'<>）)]+/i;
 const TRAILING_URL_PUNCT_RE = /[.,;:!?，。；：！？]+$/;
 
+export const STATIC_IRREVERSIBLE_SIDE_EFFECT_WARNING =
+  "One or more irreversible or uncertain foreground actions already executed before handoff. Inspect live state carefully and NEVER replay completed or committing actions.";
+
+export function isDelegationGoalSafe(rawUserText: string): boolean {
+  const trimmed = rawUserText.trim();
+  if (!trimmed || trimmed.length > 4_000) return false;
+  return !HARD_DENY_DELEGATION_RE.test(trimmed);
+}
+
 /**
  * Deterministic pre-observation router for explicit user-requested background
  * delegation. Runs ONLY on raw user text / verified final speech transcripts
@@ -414,5 +454,360 @@ export function detectExplicitBackgroundDelegationIntent(
     tier,
     goal: trimmed,
     ...(cleanedUrl ? { targetAppOrUrl: cleanedUrl } : {}),
+  };
+}
+
+export interface HostActionReceiptInput {
+  readonly step: number;
+  readonly verb: string;
+  readonly kind: "gui" | "overlay" | "reply" | "control";
+  readonly args: Readonly<Record<string, string | number | boolean | number[]>>;
+  readonly ok: boolean;
+  readonly preempted?: boolean;
+  readonly error?: string;
+  readonly timestampMs: number;
+  readonly frontmostApp?: string;
+  readonly verdictOutcome?: string;
+  readonly verdictRule?: string;
+}
+
+export interface SanitizedHandoffReceiptsResult {
+  readonly receipts: readonly HandoffReceiptV1[];
+  readonly hasIrreversible: boolean;
+  readonly sideEffectWarning?: string;
+}
+
+const UNCERTAIN_ACTION_ERRORS = new Set<string>([
+  "effect_unknown",
+  "receipt_timeout",
+  "command_result_timeout",
+  "type_effect_unknown",
+]);
+
+export function isUncertainActionError(error: string | undefined): boolean {
+  if (!error) return false;
+  return UNCERTAIN_ACTION_ERRORS.has(error.trim().toLowerCase());
+}
+
+const SAFE_KEY_TOKEN_RE = /^[a-z0-9_+.-]{1,40}$/i;
+const SAFE_APP_NAME_RE = /^[\p{L}\p{N} ._+()-]{1,48}$/u;
+const SAFE_WINDOW_SUBVERB_RE = /^(?:snap|scale|nudge|rect)$/i;
+const IRREVERSIBLE_HOTKEY_RE =
+  /^(?:(?:cmd|ctrl)\+(?:return|enter)|cmd\+shift\+d|(?:cmd|shift)\+(?:delete|backspace|forwarddelete))$/i;
+const NON_IRREVERSIBLE_TIMEOUT_VERBS = new Set<string>([
+  "open_app",
+  "open_url",
+  "scroll",
+  "window",
+]);
+
+/**
+ * Strips credentials, paths, query strings, and fragments from a URL, leaving
+ * only `origin` (`scheme://host[:port]`) so VLM-emitted URL path tokens or
+ * prompt-injected path segments can never cross the `[D1-02]` boundary.
+ */
+export function sanitizeReceiptUrl(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return undefined;
+    }
+    if (!parsed.origin || parsed.origin === "null") {
+      return undefined;
+    }
+    return parsed.origin.slice(0, 128);
+  } catch {
+    return undefined;
+  }
+}
+
+function finiteInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.round(value)
+    : undefined;
+}
+
+function isIrreversibleReceiptInput(entry: HostActionReceiptInput): boolean {
+  const verb = entry.verb.trim().toLowerCase();
+  if (
+    isUncertainActionError(entry.error) &&
+    !NON_IRREVERSIBLE_TIMEOUT_VERBS.has(verb)
+  ) {
+    return true;
+  }
+  if (
+    entry.verdictOutcome === "confirm" ||
+    entry.verdictRule === "rule3_always_confirm"
+  ) {
+    return true;
+  }
+  if (verb === "hotkey" || verb === "press") {
+    const rawKey = String(entry.args.keys ?? entry.args.key ?? "")
+      .trim()
+      .toLowerCase();
+    if (IRREVERSIBLE_HOTKEY_RE.test(rawKey)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatSanitizedActionSummary(
+  entry: HostActionReceiptInput,
+): string | undefined {
+  const verb = entry.verb.trim().toLowerCase();
+  let base: string | undefined;
+  switch (verb) {
+    case "click":
+    case "double_click":
+    case "right_click":
+    case "mouse_down":
+    case "mouse_up": {
+      const x = finiteInt(entry.args.x);
+      const y = finiteInt(entry.args.y);
+      base =
+        x !== undefined && y !== undefined
+          ? `${verb} (${String(x)}, ${String(y)})`
+          : verb;
+      break;
+    }
+    case "drag": {
+      const x1 = finiteInt(entry.args.x1);
+      const y1 = finiteInt(entry.args.y1);
+      const x2 = finiteInt(entry.args.x2);
+      const y2 = finiteInt(entry.args.y2);
+      base =
+        x1 !== undefined &&
+        y1 !== undefined &&
+        x2 !== undefined &&
+        y2 !== undefined
+          ? `drag (${String(x1)}, ${String(y1)}) -> (${String(x2)}, ${String(y2)})`
+          : "drag";
+      break;
+    }
+    case "scroll": {
+      const dy = finiteInt(entry.args.dy);
+      const dx = finiteInt(entry.args.dx);
+      base =
+        dy !== undefined
+          ? `scroll dy=${String(dy)}${dx ? ` dx=${String(dx)}` : ""}`
+          : "scroll";
+      break;
+    }
+    case "type": {
+      // [D1-02] Never embed raw typed text (prevents prompt injection and credential leaks).
+      const charCount =
+        typeof entry.args.text === "string" ? entry.args.text.length : 0;
+      base = `typed text (${String(charCount)} chars)`;
+      break;
+    }
+    case "press":
+    case "hotkey":
+    case "hold_key":
+    case "key_down":
+    case "key_up": {
+      const rawKey = String(entry.args.keys ?? entry.args.key ?? "").trim();
+      const safeKey = SAFE_KEY_TOKEN_RE.test(rawKey)
+        ? rawKey.toLowerCase()
+        : "(redacted-key)";
+      base = `${verb} ${safeKey}`;
+      break;
+    }
+    case "open_app": {
+      // [D1-02] Never echo unverified VLM-authored app strings on failed/timed-out launches.
+      if (!entry.ok) {
+        base = "open_app (unverified)";
+        break;
+      }
+      const rawApp = sanitizeSingleLine(
+        entry.args.app ?? entry.args.name ?? entry.args.target,
+        48,
+      );
+      const safeApp = rawApp && SAFE_APP_NAME_RE.test(rawApp) ? rawApp : undefined;
+      base = safeApp ? `open_app ${safeApp}` : "open_app (redacted-app)";
+      break;
+    }
+    case "open_url": {
+      const rawUrl = String(entry.args.url ?? entry.args.target ?? "");
+      const safeUrl = sanitizeReceiptUrl(rawUrl);
+      base = `open_url ${safeUrl ?? "(redacted-url)"}`;
+      break;
+    }
+    case "window": {
+      const rawSub = String(
+        entry.args.op ?? entry.args.subverb ?? entry.args.action ?? "",
+      );
+      const safeSub = SAFE_WINDOW_SUBVERB_RE.test(rawSub)
+        ? rawSub.toLowerCase()
+        : "adjust";
+      base = `window ${safeSub}`;
+      break;
+    }
+    case "stroke":
+    case "circle":
+    case "ellipse": {
+      base = `canvas ${verb}`;
+      break;
+    }
+    default:
+      return undefined;
+  }
+
+  const app = sanitizeSingleLine(entry.frontmostApp, 64);
+  const uncertain =
+    entry.error !== undefined &&
+    UNCERTAIN_ACTION_ERRORS.has(entry.error.trim().toLowerCase());
+  const parts = [base];
+  if (app) parts.push(`in ${app}`);
+  if (uncertain) parts.push("[uncertain outcome]");
+  return sanitizeSingleLine(parts.join(" "), 200);
+}
+
+/**
+ * Deterministically builds `[D1-02]`-sanitized `HandoffReceiptV1[]` strictly
+ * from host-verified GUI execution records (never VLM prose or raw typed text).
+ */
+export function buildSanitizedHandoffReceipts(
+  entries: readonly HostActionReceiptInput[],
+  maxReceipts = 32,
+): SanitizedHandoffReceiptsResult {
+  const cap = Math.max(
+    1,
+    Math.min(MAX_HANDOFF_RECEIPTS, Math.floor(maxReceipts)),
+  );
+  const built: HandoffReceiptV1[] = [];
+
+  for (const entry of entries) {
+    if (entry.kind !== "gui" || entry.preempted === true) continue;
+    const isUncertain =
+      entry.error !== undefined &&
+      UNCERTAIN_ACTION_ERRORS.has(entry.error.trim().toLowerCase());
+    if (!entry.ok && !isUncertain) continue;
+    const summary = formatSanitizedActionSummary(entry);
+    if (!summary) continue;
+    const irreversible = isIrreversibleReceiptInput(entry);
+    built.push({
+      step:
+        Number.isInteger(entry.step) && entry.step >= 0
+          ? entry.step
+          : built.length + 1,
+      actionSummary: summary,
+      timestampMs: Number.isFinite(entry.timestampMs)
+        ? Math.max(0, Math.floor(entry.timestampMs))
+        : 0,
+      ...(irreversible ? { irreversible: true } : {}),
+    });
+  }
+
+  let finalReceipts = built;
+  if (built.length > cap) {
+    // Preserve earlier irreversible receipts alongside the newest tail so
+    // non-replay safety warnings are never lost on long 50-100+ step runs.
+    const irreversibleHead = built
+      .slice(0, built.length - cap)
+      .filter((r) => r.irreversible === true);
+    const keepHead = irreversibleHead.slice(-Math.min(8, Math.floor(cap / 2)));
+    const tailSlots = Math.max(1, cap - keepHead.length);
+    finalReceipts = [...keepHead, ...built.slice(-tailSlots)];
+  }
+
+  const hasIrreversible = finalReceipts.some((r) => r.irreversible === true);
+  return {
+    receipts: finalReceipts,
+    hasIrreversible,
+    ...(hasIrreversible
+      ? { sideEffectWarning: STATIC_IRREVERSIBLE_SIDE_EFFECT_WARNING }
+      : {}),
+  };
+}
+
+const KNOWN_BROWSER_BUNDLE_IDS = new Set<string>([
+  "com.google.chrome",
+  "com.google.chrome.beta",
+  "com.google.chrome.canary",
+  "org.chromium.chromium",
+  "com.apple.safari",
+  "com.apple.safaritechnologypreview",
+  "com.microsoft.edgemac",
+  "com.microsoft.edgemac.beta",
+  "com.brave.browser",
+  "company.thebrowser.browser",
+  "company.thebrowser.dia",
+  "org.mozilla.firefox",
+  "org.mozilla.firefoxdeveloperedition",
+  "com.operasoftware.opera",
+  "com.vivaldi.vivaldi",
+  "com.kagi.kagimacos",
+  "app.zen-browser.zen",
+]);
+
+const KNOWN_BROWSER_APP_NAME_RE =
+  /^(?:google chrome(?: beta| canary)?|chromium|safari(?: technology preview)?|microsoft edge|brave browser|arc|dia|firefox|opera|vivaldi|orion|zen browser|chrome\.exe|msedge\.exe|firefox\.exe|brave\.exe)$/i;
+
+export function isKnownBrowserSurface(info: {
+  readonly frontmostBundleId?: string;
+  readonly frontmostApp?: string;
+}): boolean {
+  const bundle = info.frontmostBundleId?.trim().toLowerCase();
+  if (bundle && KNOWN_BROWSER_BUNDLE_IDS.has(bundle)) return true;
+  const app = info.frontmostApp?.trim();
+  if (app && KNOWN_BROWSER_APP_NAME_RE.test(app)) return true;
+  return false;
+}
+
+export interface StuckFallbackRoute {
+  readonly tier: "browser" | "cua";
+  readonly targetAppOrUrl?: string;
+}
+
+/**
+ * Truthful frontmost-surface routing for `stuck_fallback`:
+ * - Routes to isolated `tier: "browser"` ONLY when frontmost is a browser AND
+ *   the trusted original user goal carries a direct `http(s)://` URL AND zero
+ *   stateful in-page browser mutations have already executed.
+ * - Routes to `tier: "cua"` for native desktop apps AND live authenticated /
+ *   mid-form browser windows so Linger CUA attaches to the active window and
+ *   preserves login cookies & unsaved DOM state.
+ */
+export function classifyStuckFallbackRoute(input: {
+  readonly trustedGoal: string;
+  readonly frontmostBundleId?: string;
+  readonly frontmostApp?: string;
+  readonly hasStatefulBrowserMutations: boolean;
+}): StuckFallbackRoute {
+  const isBrowser = isKnownBrowserSurface({
+    ...(input.frontmostBundleId
+      ? { frontmostBundleId: input.frontmostBundleId }
+      : {}),
+    ...(input.frontmostApp ? { frontmostApp: input.frontmostApp } : {}),
+  });
+
+  if (isBrowser && !input.hasStatefulBrowserMutations) {
+    const urlMatch = URL_EXTRACT_RE.exec(input.trustedGoal);
+    const rawUrl = urlMatch?.[0]?.replace(TRAILING_URL_PUNCT_RE, "");
+    if (rawUrl) {
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          return {
+            tier: "browser",
+            targetAppOrUrl: sanitizeSingleLine(rawUrl, 1_024),
+          };
+        }
+      } catch {
+        // Fall through to live-window CUA route.
+      }
+    }
+  }
+
+  const targetApp = sanitizeSingleLine(
+    input.frontmostApp ?? input.frontmostBundleId,
+    256,
+  );
+  return {
+    tier: "cua",
+    ...(targetApp ? { targetAppOrUrl: targetApp } : {}),
   };
 }

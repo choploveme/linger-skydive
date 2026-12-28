@@ -67,7 +67,7 @@ export const PROVIDER_CAPABILITY_MATRIX: Readonly<
     allowProactiveWatchByDefault: false,
     supportsDualTemplatePrefill: false,
     pruneImagesAfterTask: true,
-    defaultTaskTokenBudget: 250_000,
+    defaultTaskTokenBudget: 600_000,
     defaultDailyTokenBudget: 2_000_000,
   },
   anthropic: {
@@ -78,7 +78,7 @@ export const PROVIDER_CAPABILITY_MATRIX: Readonly<
     allowProactiveWatchByDefault: false,
     supportsDualTemplatePrefill: false,
     pruneImagesAfterTask: true,
-    defaultTaskTokenBudget: 250_000,
+    defaultTaskTokenBudget: 600_000,
     defaultDailyTokenBudget: 2_000_000,
   },
   gemini: {
@@ -89,7 +89,7 @@ export const PROVIDER_CAPABILITY_MATRIX: Readonly<
     allowProactiveWatchByDefault: false,
     supportsDualTemplatePrefill: false,
     pruneImagesAfterTask: true,
-    defaultTaskTokenBudget: 300_000,
+    defaultTaskTokenBudget: 600_000,
     defaultDailyTokenBudget: 2_500_000,
   },
   "codex-cli": {
@@ -100,7 +100,7 @@ export const PROVIDER_CAPABILITY_MATRIX: Readonly<
     allowProactiveWatchByDefault: false,
     supportsDualTemplatePrefill: false,
     pruneImagesAfterTask: true,
-    defaultTaskTokenBudget: 300_000,
+    defaultTaskTokenBudget: 600_000,
     defaultDailyTokenBudget: 2_500_000,
   },
   "openai-compatible": {
@@ -111,7 +111,7 @@ export const PROVIDER_CAPABILITY_MATRIX: Readonly<
     allowProactiveWatchByDefault: false,
     supportsDualTemplatePrefill: false,
     pruneImagesAfterTask: true,
-    defaultTaskTokenBudget: 200_000,
+    defaultTaskTokenBudget: 600_000,
     defaultDailyTokenBudget: 1_500_000,
   },
 };

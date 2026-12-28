@@ -58,7 +58,7 @@ function isDisallowedOpenUriScheme(rawTarget: string): string | undefined {
   }
 }
 
-function isProtectedOpenTarget(rawTarget: string): boolean {
+export function isProtectedOpenTarget(rawTarget: string): boolean {
   const trimmed = rawTarget.trim();
   if (trimmed.length === 0) return false;
   if (isProtectedBundleId(trimmed)) return true;

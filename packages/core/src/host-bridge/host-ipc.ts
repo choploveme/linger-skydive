@@ -1205,6 +1205,7 @@ export async function startHostIpcServer(
               cancelledReason: result.cancelledReason,
               errorCode: result.errorCode,
               error: result.error,
+              ...(result.delegated ? { delegated: result.delegated } : {}),
               recordCount: result.records.length,
               telemetry: result.telemetry,
             },

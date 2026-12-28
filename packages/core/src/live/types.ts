@@ -254,13 +254,24 @@ export type LiveTaskStatus =
   | "superseded"
   | "failed"
   | "noop"
-  | "max_steps";
+  | "max_steps"
+  | "stuck";
+
+export type LiveStuckSignal =
+  | "action_cycle"
+  | "static_no_progress"
+  | "no_effect_drag"
+  | "post_roi_miss"
+  | "slow_stuck"
+  | "stall_budget_exhausted";
 
 export interface LiveSlowDecision {
   taskCompleted: boolean;
   shouldContinue: boolean;
   nextActionPlan: string;
   userReply?: string;
+  progressMade?: boolean;
+  stuck?: boolean;
 }
 
 export interface LiveTaskCompletedEvent {
@@ -274,6 +285,10 @@ export interface LiveTaskCompletedEvent {
   firstActionMs?: number;
   cacheHitRatio: number;
   reason?: string;
+  stuckSignal?: LiveStuckSignal;
+  hadActiveMotion?: boolean;
+  hadGuiAttempt?: boolean;
+  effectiveGoal?: string;
 }
 
 export type LiveLoopEvent =

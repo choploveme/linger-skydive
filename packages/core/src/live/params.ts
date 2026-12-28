@@ -113,6 +113,12 @@ export interface LiveParams {
   readonly cycleWindow: number;
   /** Consecutive static GUI actions with virtually zero visual change (`< 0.1%` luma diff on fresh post-action frames) before waking Slow gear (0 disables). */
   readonly staticNoProgressSlowSteps: number;
+  /** Consecutive stalled Fast->Slow bursts without verified progress before exiting with `status: "stuck"` (0 disables). */
+  readonly maxConsecutiveStalledBursts: number;
+  /** Persistent failed/no-effect GUI steps following `roi_zoom` / 4K ROI refinement before flagging a `post_roi_miss` stall (0 disables). */
+  readonly maxPostRoiZoomMisses: number;
+  /** Minimum burst-level non-oscillating luma diff ratio counted as host-verified visual progress. */
+  readonly burstProgressMinLumaDiff: number;
   readonly receiptTimeoutMs: number;
 }
 
@@ -200,6 +206,9 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   softPauseAutoResumeMs: 6000,
   cycleWindow: 8,
   staticNoProgressSlowSteps: 4,
+  maxConsecutiveStalledBursts: 2,
+  maxPostRoiZoomMisses: 2,
+  burstProgressMinLumaDiff: 0.008,
   receiptTimeoutMs: T.receiptTimeoutMs,
 });
 

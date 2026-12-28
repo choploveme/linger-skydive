@@ -60,7 +60,7 @@ export const DEFAULT_FULL_DUPLEX_TUNING: Readonly<FullDuplexRuntimeTuning> =
     arbiterReasoningEffort: "low",
     arbiterEnableThinking: true,
     reflectMode: "always",
-    maxStepsPerTask: 36,
+    maxStepsPerTask: 120,
     fastBurstMaxSteps: 12,
 
     // Prefix & KV cache

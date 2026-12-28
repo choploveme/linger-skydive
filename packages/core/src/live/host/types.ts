@@ -23,8 +23,11 @@ import type {
   SkydiveSettingsSection,
 } from "../../protocol/types.js";
 import type {
+  BackgroundDelegationTier,
+  HandoffReason,
   HostDelegateBackgroundResolution,
   HostDelegateBackgroundTaskEvent,
+  StuckFallbackSignal,
 } from "../../host-bridge/hybrid-protocol.js";
 import type {
   ConnectorActionCatalog,
@@ -104,6 +107,14 @@ export interface LiveHostTurnTelemetry {
   readonly validationRetryCount: number;
 }
 
+export interface LiveHostDelegationInfo {
+  readonly handoffId: string;
+  readonly tier: BackgroundDelegationTier;
+  readonly reason: HandoffReason;
+  readonly stuckSignal?: StuckFallbackSignal;
+  readonly receiptCount: number;
+}
+
 /**
  * Turn execution result returned by `LiveSkydiveHost.runTurn(...)` (used by
  * VoiceSession delegated turns, CLI demo checks, and Arena evaluation).
@@ -116,6 +127,7 @@ export interface LiveHostTurnResult {
   readonly cancelledReason?: string;
   readonly errorCode?: string;
   readonly error?: string;
+  readonly delegated?: LiveHostDelegationInfo;
   readonly records: readonly LiveExecutedCommandRecord[];
   readonly parseErrors: readonly LiveTurnParseError[];
   readonly telemetry?: LiveHostTurnTelemetry;

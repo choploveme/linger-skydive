@@ -112,6 +112,7 @@ import type {
   LiveMetricsSink,
   LiveModel,
   LiveSlowCompletion,
+  LiveStuckSignal,
   LiveTaskCompletedEvent,
   LiveTaskKind,
   LiveTaskSource,
@@ -320,6 +321,7 @@ interface FastStepOutcome {
   readonly lastDragStart?: readonly [number, number];
   readonly ttftMs?: number;
   readonly modelDecodeMs?: number;
+  readonly roiZoomUsed?: boolean;
   readonly roiZoomMs?: number;
   readonly actionExecMs?: number;
 }
@@ -2116,6 +2118,10 @@ export class LiveLoop {
     let firstActionMs: number | undefined;
     let status: LiveTaskStatus;
     let finishReason: string | undefined;
+    let stuckSignal: LiveStuckSignal | undefined;
+    let hadActiveMotion: boolean | undefined;
+    let hadGuiAttempt: boolean | undefined;
+    let effectiveGoal: string | undefined;
 
     this.#executor.beginTask();
     try {
@@ -2193,6 +2199,10 @@ export class LiveLoop {
           firstStepTtftMs = outcome.ttftMs ?? firstStepTtftMs;
           status = outcome.status;
           finishReason = outcome.reason;
+          stuckSignal = outcome.stuckSignal;
+          hadActiveMotion = outcome.hadActiveMotion;
+          hadGuiAttempt = outcome.hadGuiAttempt;
+          effectiveGoal = outcome.effectiveGoal;
         }
       }
     } catch (err) {
@@ -2304,6 +2314,10 @@ export class LiveLoop {
       ...(firstActionMs !== undefined ? { firstActionMs } : {}),
       cacheHitRatio: this.#ledger.cacheHitRatio,
       ...(effectiveReason !== undefined ? { reason: effectiveReason } : {}),
+      ...(stuckSignal !== undefined ? { stuckSignal } : {}),
+      ...(hadActiveMotion !== undefined ? { hadActiveMotion } : {}),
+      ...(hadGuiAttempt !== undefined ? { hadGuiAttempt } : {}),
+      ...(effectiveGoal !== undefined ? { effectiveGoal } : {}),
     };
     this.#emit(completed);
     this.#logger?.info("skydive.live.task_finished", {
@@ -2650,6 +2664,10 @@ export class LiveLoop {
     ttftMs?: number;
     status: LiveTaskStatus;
     reason?: string;
+    stuckSignal?: LiveStuckSignal;
+    hadActiveMotion?: boolean;
+    hadGuiAttempt?: boolean;
+    effectiveGoal?: string;
   }> {
     const signal = handle.abortController.signal;
     const maxSteps = this.#params.maxStepsPerTask;
@@ -2660,6 +2678,15 @@ export class LiveLoop {
     const staticNoProgressCap = Math.max(
       0,
       this.#params.staticNoProgressSlowSteps,
+    );
+    const maxStalledBursts = Math.max(
+      0,
+      this.#params.maxConsecutiveStalledBursts,
+    );
+    const maxPostRoiZoomMisses = Math.max(0, this.#params.maxPostRoiZoomMisses);
+    const burstProgressMinLumaDiff = Math.max(
+      0.001,
+      this.#params.burstProgressMinLumaDiff,
     );
 
     let step = 0;
@@ -2672,6 +2699,18 @@ export class LiveLoop {
     let consecutiveStaleContextSteps = 0;
     let consecutiveSuppressedCycles = 0;
     let realtimePrematureDoneNudges = 0;
+    // Cross-burst progress-renewed stall budget (never blindly wiped on SlowGear `keep_running`).
+    let consecutiveStalledBursts = 0;
+    let postRoiZoomMisses = 0;
+    let awaitingSlowRoiVerification = false;
+    let slowReflectionCount = 0;
+    let lastStuckSignal: LiveStuckSignal | undefined;
+    let burstHadGuiAttempt = false;
+    let burstHadActiveMotion = false;
+    let burstStartFrame: LiveFrame | undefined = initialFrame;
+    const recentBurstAnchors: LiveFrame[] = initialFrame ? [initialFrame] : [];
+    const burstActionSignatures: string[] = [];
+    const recentBurstSignatures: string[] = [];
     const reportedSteps = (): number => Math.max(step, turnIndex > 0 ? 1 : 0);
     this.#recordFrameForOnsetAnchor(initialFrame);
     let firstStepTtftMs: number | undefined;
@@ -2786,6 +2825,12 @@ export class LiveLoop {
         cycleWindow.clear();
         nearClickWindow.clear();
         consecutiveStaticNoProgressGuiSteps = 0;
+        consecutiveStalledBursts = 0;
+        postRoiZoomMisses = 0;
+        awaitingSlowRoiVerification = false;
+        lastStuckSignal = undefined;
+        burstHadGuiAttempt = false;
+        burstHadActiveMotion = false;
         burstExecutedAccumulator.length = 0;
         nextTurnWarnings.push(
           "A live update superseded the previous assessment. Use the latest input and existing receipts. Do not replay earlier actions.",
@@ -2798,6 +2843,13 @@ export class LiveLoop {
         ) {
           currentFrame = latest;
           pendingFrames = [latest];
+        }
+        burstStartFrame = currentFrame;
+        recentBurstAnchors.length = 0;
+        burstActionSignatures.length = 0;
+        recentBurstSignatures.length = 0;
+        if (currentFrame && currentFrame.secureInput !== true) {
+          recentBurstAnchors.push(currentFrame);
         }
       }
       handle.reflection = undefined;
@@ -3177,7 +3229,10 @@ export class LiveLoop {
           reason: stepRes.results[0]?.error ?? "scroll_interrupted",
         };
       }
-      if (hasGuiAction) taskHadAnyGuiAction = true;
+      if (hasGuiAction) {
+        taskHadAnyGuiAction = true;
+        burstHadGuiAttempt = true;
+      }
       if (stepRes.results.some((r) => r.command.kind === "overlay")) {
         taskHadAnyOverlayAction = true;
       }
@@ -3670,6 +3725,42 @@ export class LiveLoop {
           consecutiveStaticNoProgressGuiSteps = 0;
         }
 
+        const hasNonHoverGuiAction = guiResults.some(
+          (r) => r.command.verb !== "move",
+        );
+        if (hasNonHoverGuiAction) {
+          burstActionSignatures.push(
+            guiResults.map((r) => commandSignature(r.command.raw)).join(" | "),
+          );
+        }
+        const roiVerifiedStep =
+          hasNonHoverGuiAction &&
+          (stepRes.roiZoomUsed === true || awaitingSlowRoiVerification);
+        if (roiVerifiedStep) {
+          awaitingSlowRoiVerification = false;
+          const postRoiMissed =
+            stepHadError ||
+            prevStale ||
+            (measuredActionLumaDiff !== undefined &&
+              measuredActionLumaDiff < 0.002);
+          if (postRoiMissed) {
+            postRoiZoomMisses += 1;
+          } else if (
+            measuredActionLumaDiff !== undefined &&
+            measuredActionLumaDiff >= burstProgressMinLumaDiff
+          ) {
+            postRoiZoomMisses = 0;
+          }
+        } else if (
+          hasNonHoverGuiAction &&
+          !stepHadError &&
+          !prevStale &&
+          measuredActionLumaDiff !== undefined &&
+          measuredActionLumaDiff >= burstProgressMinLumaDiff
+        ) {
+          postRoiZoomMisses = 0;
+        }
+
         if (!explicitRepeat) {
           const stepSig = guiResults
             .map((r) => commandSignature(r.command.raw))
@@ -3995,6 +4086,9 @@ export class LiveLoop {
       }
       if (realtimeStreamActive) {
         consecutiveStaticNoProgressGuiSteps = 0;
+        if (hasActiveMotionAtLatest || heldWithActiveChange) {
+          burstHadActiveMotion = true;
+        }
       }
       const staticNoProgressReached =
         !realtimeStreamActive &&
@@ -4002,6 +4096,16 @@ export class LiveLoop {
         consecutiveStaticNoProgressGuiSteps >= staticNoProgressCap;
       if (staticNoProgressReached) {
         const msg = `No visible screen change across ${String(consecutiveStaticNoProgressGuiSteps)} consecutive GUI actions — verify target window focus/state before retrying.`;
+        slowWarnings.push(msg);
+        nextTurnWarnings.push(msg);
+      }
+      const postRoiZoomMissReached =
+        !explicitRepeat &&
+        !realtimeStreamActive &&
+        maxPostRoiZoomMisses > 0 &&
+        postRoiZoomMisses >= maxPostRoiZoomMisses;
+      if (postRoiZoomMissReached) {
+        const msg = `Target still failed to change screen state across ${String(postRoiZoomMisses)} post-ROI-zoom attempt(s) — pivot strategy or mark stuck if foreground GUI cannot complete this step.`;
         slowWarnings.push(msg);
         nextTurnWarnings.push(msg);
       }
@@ -4015,6 +4119,7 @@ export class LiveLoop {
         gaveUpWithNoop ||
         effectiveCyclePeriod > 0 ||
         staticNoProgressReached ||
+        postRoiZoomMissReached ||
         repeatedNoEffectDrag ||
         waitCapReached ||
         (!hasGuiAction && !onlyWaits && !suppressRealtimeHeldDone) ||
@@ -4108,6 +4213,7 @@ export class LiveLoop {
         taskHadAnyError ||
         effectiveCyclePeriod > 0 ||
         staticNoProgressReached ||
+        postRoiZoomMissReached ||
         repeatedNoEffectDrag ||
         waitCapReached ||
         burstCapReached ||
@@ -4296,6 +4402,12 @@ export class LiveLoop {
           attachPostFrame: attachPostToSlow,
           ...landingFor(slowPostFrame),
           warnings: slowWarnings,
+          ...(consecutiveStalledBursts > 0 && maxStalledBursts > 0
+            ? {
+                stalledBursts: consecutiveStalledBursts,
+                maxStalledBursts,
+              }
+            : {}),
           signal: reflectSignal,
           beforeCommit: waitForIntent,
         });
@@ -4397,6 +4509,137 @@ export class LiveLoop {
 
       burstExecutedAccumulator.length = 0;
       consecutiveSuppressedCycles = 0;
+      slowReflectionCount += 1;
+
+      const burstStallSignal: LiveStuckSignal | undefined =
+        postRoiZoomMissReached
+          ? "post_roi_miss"
+          : repeatedNoEffectDrag
+            ? "no_effect_drag"
+            : effectiveCyclePeriod > 0
+              ? "action_cycle"
+              : staticNoProgressReached
+                ? "static_no_progress"
+                : undefined;
+
+      const burstAnchorDiff =
+        burstStartFrame !== undefined &&
+        slowPostFrame !== undefined &&
+        burstStartFrame.secureInput !== true &&
+        slowPostFrame.secureInput !== true
+          ? computeFrameLumaDiffRatio(burstStartFrame, slowPostFrame, {
+              excludePoints: [
+                burstStartFrame.pointerMarker,
+                slowPostFrame.pointerMarker,
+              ],
+              excludeRadiusCells: 2,
+            })
+          : undefined;
+      let oscillatedToEarlierAnchor = false;
+      if (
+        slowPostFrame !== undefined &&
+        slowPostFrame.secureInput !== true &&
+        burstAnchorDiff !== undefined &&
+        burstAnchorDiff >= burstProgressMinLumaDiff &&
+        recentBurstAnchors.length > 1
+      ) {
+        for (let i = 0; i < recentBurstAnchors.length - 1; i += 1) {
+          const prior = recentBurstAnchors[i];
+          if (!prior || prior.secureInput === true) continue;
+          const priorDiff = computeFrameLumaDiffRatio(prior, slowPostFrame, {
+            excludePoints: [prior.pointerMarker, slowPostFrame.pointerMarker],
+            excludeRadiusCells: 2,
+          });
+          if (priorDiff !== undefined && priorDiff < burstProgressMinLumaDiff) {
+            oscillatedToEarlierAnchor = true;
+            break;
+          }
+        }
+      }
+      const currentBurstSignature = burstActionSignatures.join(" ; ");
+      const burstRepeatedPriorSignature =
+        currentBurstSignature.length > 0 &&
+        recentBurstSignatures.includes(currentBurstSignature);
+      const effectiveExplicitRepeat =
+        explicitRepeat || isExplicitRepeatRequest(resolveEffectiveGoal());
+
+      const frontmostAppChanged = Boolean(
+        burstStartFrame?.frontmostApp &&
+        slowPostFrame?.frontmostApp &&
+        burstStartFrame.frontmostApp !== slowPostFrame.frontmostApp,
+      );
+      // Distinguish real A->B->A stall oscillation (repeating prior burst action
+      // signatures or unconfirmed progress) from legitimate list->detail->list
+      // workflows where distinct targets advance with SlowGear `progress_made=true`.
+      const oscillationStall =
+        oscillatedToEarlierAnchor &&
+        (slowRes.decision.progressMade !== true ||
+          burstRepeatedPriorSignature ||
+          burstStallSignal !== undefined);
+      const hostVisualProgressed =
+        burstAnchorDiff !== undefined &&
+        burstAnchorDiff >= burstProgressMinLumaDiff &&
+        !oscillationStall;
+      // Modest UI edits (e.g. spreadsheet cells, checkboxes, small modal fields
+      // changing 0.1%..0.8% outside the pointer mask) count as verified progress
+      // when SlowGear confirms `progress_made: true` and no stall signal fired.
+      const hostMicroProgressed =
+        burstAnchorDiff !== undefined &&
+        burstAnchorDiff >= 0.001 &&
+        !oscillationStall &&
+        slowRes.decision.progressMade === true &&
+        burstStallSignal === undefined;
+      const slowProbeOnlyTurn =
+        !burstHadGuiAttempt &&
+        slowRes.toolRounds > 0 &&
+        slowRes.usedRoiZoom !== true;
+      const hostNoProgress =
+        oscillationStall ||
+        (burstAnchorDiff !== undefined &&
+          !hostVisualProgressed &&
+          !hostMicroProgressed &&
+          !frontmostAppChanged &&
+          !slowProbeOnlyTurn);
+      // Clicking the same control across a multi-page wizard (e.g. "Next")
+      // where each page shows genuinely new, non-oscillating content is valid
+      // forward progress, not a stall.
+      const verifiedCycleProgress =
+        burstStallSignal === "action_cycle" &&
+        (hostVisualProgressed ||
+          (burstAnchorDiff !== undefined &&
+            burstAnchorDiff >= 0.001 &&
+            !oscillationStall &&
+            slowRes.decision.progressMade === true) ||
+          frontmostAppChanged) &&
+        !oscillationStall &&
+        slowRes.decision.progressMade !== false &&
+        slowRes.decision.stuck !== true;
+      const effectiveBurstStallSignal: LiveStuckSignal | undefined =
+        verifiedCycleProgress ? undefined : burstStallSignal;
+      const realtimeStallExcluded =
+        effectiveExplicitRepeat ||
+        realtimeStreamActive ||
+        burstHadActiveMotion ||
+        this.#executor.isMouseHeld === true;
+      const hasHostStallEvidence =
+        effectiveBurstStallSignal !== undefined ||
+        consecutiveStalledBursts >= 1 ||
+        postRoiZoomMisses >= 1 ||
+        oscillationStall ||
+        (burstHadGuiAttempt && hostNoProgress && slowReflectionCount >= 2);
+
+      const makeStuckOutcome = (signalKind: LiveStuckSignal) => ({
+        steps: reportedSteps(),
+        ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+        status: "stuck" as const,
+        reason: `stuck:${signalKind}`,
+        stuckSignal: signalKind,
+        hadActiveMotion: burstHadActiveMotion,
+        hadGuiAttempt: taskHadAnyGuiAction,
+        ...(this.#goalAmendments.length > 0
+          ? { effectiveGoal: resolveEffectiveGoal() }
+          : {}),
+      });
 
       const buildReplyCommand = (
         replyText: string | undefined,
@@ -4412,6 +4655,15 @@ export class LiveLoop {
 
       if (reflectSignal.aborted) continue;
       if (slowRes.decision.taskCompleted || !slowRes.decision.shouldContinue) {
+        if (
+          !slowRes.decision.taskCompleted &&
+          slowRes.decision.stuck === true &&
+          !realtimeStallExcluded &&
+          hasHostStallEvidence &&
+          maxStalledBursts > 0
+        ) {
+          return makeStuckOutcome(effectiveBurstStallSignal ?? "slow_stuck");
+        }
         if (
           !quadrantRescueAttempted &&
           !taskHadAnyGuiAction &&
@@ -4526,6 +4778,52 @@ export class LiveLoop {
         };
       }
 
+      const burstStalled =
+        !realtimeStallExcluded &&
+        (effectiveBurstStallSignal !== undefined ||
+          slowRes.decision.stuck === true ||
+          slowRes.decision.progressMade === false ||
+          noCommands ||
+          gaveUpWithNoop ||
+          (waitCapReached && !hasActiveMotionAtLatest) ||
+          (burstHadGuiAttempt && hostNoProgress));
+      if (burstStalled) {
+        consecutiveStalledBursts += 1;
+        lastStuckSignal =
+          effectiveBurstStallSignal ??
+          (postRoiZoomMisses > 0
+            ? "post_roi_miss"
+            : oscillationStall
+              ? "action_cycle"
+              : slowRes.decision.stuck === true
+                ? "slow_stuck"
+                : "stall_budget_exhausted");
+      } else if (
+        !slowProbeOnlyTurn &&
+        slowRes.decision.progressMade !== false &&
+        slowRes.decision.stuck !== true &&
+        !hostNoProgress
+      ) {
+        consecutiveStalledBursts = 0;
+        postRoiZoomMisses = 0;
+        lastStuckSignal = undefined;
+      }
+
+      if (
+        maxStalledBursts > 0 &&
+        !realtimeStallExcluded &&
+        (consecutiveStalledBursts >= maxStalledBursts ||
+          (slowRes.decision.stuck === true && hasHostStallEvidence))
+      ) {
+        const finalSignal: LiveStuckSignal =
+          effectiveBurstStallSignal ??
+          lastStuckSignal ??
+          (slowRes.decision.stuck === true
+            ? "slow_stuck"
+            : "stall_budget_exhausted");
+        return makeStuckOutcome(finalSignal);
+      }
+
       if (step >= maxSteps) {
         return {
           steps: reportedSteps(),
@@ -4540,12 +4838,33 @@ export class LiveLoop {
       // executed a 1:1 native `roi_zoom`; prose coordinates inferred from a
       // blurry downscaled frame still benefit from 768->512 / 512->512 zoom.
       skipNext4KRoiZoom = slowRes.usedRoiZoom === true;
+      if (slowRes.usedRoiZoom === true) {
+        awaitingSlowRoiVerification = true;
+      }
       burst = 0;
       motionBurstDeferrals = 0;
       consecutiveWaitSteps = 0;
       cycleWindow.clear();
       nearClickWindow.clear();
       consecutiveStaticNoProgressGuiSteps = 0;
+      if (currentBurstSignature.length > 0) {
+        recentBurstSignatures.push(currentBurstSignature);
+        if (recentBurstSignatures.length > 4) {
+          recentBurstSignatures.splice(0, recentBurstSignatures.length - 4);
+        }
+      }
+      burstActionSignatures.length = 0;
+      burstHadGuiAttempt = false;
+      burstHadActiveMotion = false;
+      if (slowPostFrame && slowPostFrame.secureInput !== true) {
+        burstStartFrame = slowPostFrame;
+        if (recentBurstAnchors.at(-1)?.seq !== slowPostFrame.seq) {
+          recentBurstAnchors.push(slowPostFrame);
+          if (recentBurstAnchors.length > 3) {
+            recentBurstAnchors.splice(0, recentBurstAnchors.length - 3);
+          }
+        }
+      }
       justReflected = true;
 
       const attachableThink = thinkFrames.filter((f) => f.secureInput !== true);
@@ -5758,7 +6077,7 @@ export class LiveLoop {
         ...(streamFinished && !abortedMidStream && modelDecodeMs !== undefined
           ? { modelDecodeMs }
           : {}),
-        ...(roiZoomUsedInStep ? { roiZoomMs } : {}),
+        ...(roiZoomUsedInStep ? { roiZoomUsed: true, roiZoomMs } : {}),
         ...(actionExecMs !== undefined ? { actionExecMs } : {}),
       };
     }
@@ -5835,7 +6154,7 @@ export class LiveLoop {
       ...(lastDragStart !== undefined ? { lastDragStart } : {}),
       ...(ttftMs !== undefined ? { ttftMs } : {}),
       ...(modelDecodeMs !== undefined ? { modelDecodeMs } : {}),
-      ...(roiZoomUsedInStep ? { roiZoomMs } : {}),
+      ...(roiZoomUsedInStep ? { roiZoomUsed: true, roiZoomMs } : {}),
       ...(actionExecMs !== undefined ? { actionExecMs } : {}),
     };
   }
