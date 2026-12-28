@@ -23,6 +23,7 @@ const images = [60, 180, 120].map(
 );
 
 interface Scene {
+  frameAgeMs?: number;
   goal?: string;
   count?: number;
   selected?: boolean;
@@ -63,7 +64,9 @@ async function runScene(scene: Scene = {}) {
     slow = 0;
   let start = 0,
     wireMs: number | undefined;
+  let offsetMs = 0;
   const host = new LiveSkydiveHost({
+    nowMs: () => Date.now() + offsetMs,
     transport: hostTransport,
     dbPath: ":memory:",
     storagePath: ":memory:",
@@ -236,6 +239,11 @@ async function runScene(scene: Scene = {}) {
     client.on("message", (m: HostToCompanionMessage) => {
       if (
         m.type === "computer.inspect.request" &&
+        m.data.request_id.startsWith("preflight-")
+      )
+        queueMicrotask(() => push(2));
+      if (
+        m.type === "computer.inspect.request" &&
         sent.length &&
         scene.arrival === "after-inspect"
       )
@@ -303,6 +311,7 @@ async function runScene(scene: Scene = {}) {
       if (scene.interrupt === "changed") push(2, true);
       if (scene.interrupt === "permission") permissions(false);
     });
+    offsetMs = scene.frameAgeMs ?? 0;
     start = performance.now();
     const turn = await host.loop.submitTask(
       scene.goal ?? "点击 Videos。",
@@ -323,6 +332,17 @@ async function runScene(scene: Scene = {}) {
 }
 
 describe("exact AX tab activation", () => {
+  it("activates a still-bound tab exactly once past the coordinate preflight threshold", async () => {
+    const result = await runScene({ frameAgeMs: 250, sameImage: true });
+    expect(result.turn.status).toBe("completed");
+    expect(result.sent).toHaveLength(1);
+    expect(result.sent[0]?.cmds[0]?.element).toEqual({
+      table_id: "t1",
+      index: 2,
+    });
+    expect(result.fast + result.slow).toBe(0);
+  });
+
   const view = { role: "AXRadioButton", name: "图表", selection_group: 7 };
   it.each(["帮我切回那个图表报表。", "请点击窗口上的 图表。", "切到图表"])(
     "selects a native toolbar choice: %s",

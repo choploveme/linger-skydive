@@ -822,12 +822,16 @@ export class SlowGear {
         : {}),
     });
 
+    const preserveFromTurnIndex = this.#ledger.turns.length;
     this.#ledger.appendUser(reflectText, images, {
       ts: startedAt,
       tag: "arbiter_verdict",
     });
 
-    let decision = await this.#completeAndCommitDecision(input);
+    let decision = await this.#completeAndCommitDecision(
+      input,
+      preserveFromTurnIndex,
+    );
     let toolRounds = 0;
     let usedRoiZoom = false;
     const recalledSnippets: string[] = [];
@@ -849,7 +853,10 @@ export class SlowGear {
           maxRounds,
           input.signal,
         );
-        decision = await this.#completeAndCommitDecision(input);
+        decision = await this.#completeAndCommitDecision(
+          input,
+          preserveFromTurnIndex,
+        );
         continue;
       }
 
@@ -863,7 +870,10 @@ export class SlowGear {
           maxRounds,
         );
         recalledSnippets.push(recalled);
-        decision = await this.#completeAndCommitDecision(input);
+        decision = await this.#completeAndCommitDecision(
+          input,
+          preserveFromTurnIndex,
+        );
         continue;
       }
 
@@ -878,7 +888,10 @@ export class SlowGear {
           maxRounds,
           input.signal,
         );
-        decision = await this.#completeAndCommitDecision(input);
+        decision = await this.#completeAndCommitDecision(
+          input,
+          preserveFromTurnIndex,
+        );
         continue;
       }
 
@@ -893,7 +906,10 @@ export class SlowGear {
           maxRounds,
           input.signal,
         );
-        decision = await this.#completeAndCommitDecision(input);
+        decision = await this.#completeAndCommitDecision(
+          input,
+          preserveFromTurnIndex,
+        );
         continue;
       }
 
@@ -943,9 +959,13 @@ export class SlowGear {
     if (this.#ledger.evictIfNeeded(extraTokens)) {
       this.#metrics?.increment("evictions");
     }
+    const preserveFromTurnIndex = this.#ledger.turns.length;
     this.#ledger.appendUser(prompt, [], { ts, tag: "watch_cleanup" });
 
-    const completion = await this.#callSlowModel(input.signal);
+    const completion = await this.#callSlowModel(
+      input.signal,
+      preserveFromTurnIndex,
+    );
     const parsed =
       parseWatchCleanupJson(completion.content) ??
       parseWatchCleanupJson(completion.reasoning);
@@ -974,7 +994,10 @@ export class SlowGear {
       ts: rescueTs,
       tag: "watch_cleanup_rescue",
     });
-    const rescue = await this.#callSlowModel(input.signal);
+    const rescue = await this.#callSlowModel(
+      input.signal,
+      preserveFromTurnIndex,
+    );
     const rescued =
       parseWatchCleanupJson(rescue.content) ??
       parseWatchCleanupJson(rescue.reasoning);
@@ -988,19 +1011,41 @@ export class SlowGear {
 
   // -------------------------------------------------------------------------
 
-  async #callSlowModel(signal: AbortSignal): Promise<LiveSlowCompletion> {
+  async #callSlowModel(
+    signal: AbortSignal,
+    preserveFromTurnIndex?: number,
+  ): Promise<LiveSlowCompletion> {
     if (this.#tokenBudgetGuard) {
       const preCheck = this.#tokenBudgetGuard.checkBudget();
       if (!preCheck.allowed) {
         throw new TokenBudgetExceededError(preCheck);
       }
     }
+    let effectivePreserveFrom = preserveFromTurnIndex;
     if (this.#ledger.evictIfNeeded()) {
       this.#metrics?.increment("evictions");
+      effectivePreserveFrom = undefined;
     }
-    let messages = this.#ledger.messages();
-    let sentLedgerEstimate = this.#ledger.estimateTokens();
+    const buildSlowPayload = () =>
+      this.#params.slowMaxRecentImages > 0
+        ? this.#ledger.messagesForSlowView({
+            maxRecentImages: this.#params.slowMaxRecentImages,
+            ...(effectivePreserveFrom !== undefined
+              ? { preserveFromTurnIndex: effectivePreserveFrom }
+              : {}),
+          })
+        : {
+            messages: this.#ledger.messages(),
+            omittedImages: 0,
+            compactedTextTurns: 0,
+            estimatedTokens: this.#ledger.estimateTokens(),
+          };
+    let slowPayload = buildSlowPayload();
+    let messages = slowPayload.messages;
+    let sentLedgerEstimate = slowPayload.estimatedTokens;
     let sentLedgerEpoch = this.#ledger.prefixEpoch;
+    let usedCompactSlowView =
+      slowPayload.omittedImages > 0 || slowPayload.compactedTextTurns > 0;
     this.#metrics?.increment("slowGearCalls");
     let completion: LiveSlowCompletion;
     try {
@@ -1012,9 +1057,13 @@ export class SlowGear {
         this.#ledger.compactForContextOverflow()
       ) {
         this.#metrics?.increment("evictions");
-        messages = this.#ledger.messages();
-        sentLedgerEstimate = this.#ledger.estimateTokens();
+        effectivePreserveFrom = undefined;
+        slowPayload = buildSlowPayload();
+        messages = slowPayload.messages;
+        sentLedgerEstimate = slowPayload.estimatedTokens;
         sentLedgerEpoch = this.#ledger.prefixEpoch;
+        usedCompactSlowView =
+          slowPayload.omittedImages > 0 || slowPayload.compactedTextTurns > 0;
         completion = await this.#model.completeSlow(messages, signal);
       } else {
         throw err;
@@ -1022,11 +1071,13 @@ export class SlowGear {
     }
     this.#ledger.recordUsage(completion.usage);
     if (completion.usage) {
-      this.#ledger.recordPromptCalibration(
-        sentLedgerEstimate,
-        sentLedgerEpoch,
-        completion.usage.promptTokens,
-      );
+      if (!usedCompactSlowView) {
+        this.#ledger.recordPromptCalibration(
+          sentLedgerEstimate,
+          sentLedgerEpoch,
+          completion.usage.promptTokens,
+        );
+      }
       this.#metrics?.recordUsage?.(completion.usage);
       if (this.#tokenBudgetGuard) {
         const uncached =
@@ -1044,13 +1095,12 @@ export class SlowGear {
     return completion;
   }
 
-  async #completeAndCommitDecision({
-    step,
-    signal,
-    beforeCommit,
-  }: SlowGearReflectInput): Promise<LiveSlowDecision> {
+  async #completeAndCommitDecision(
+    { step, signal, beforeCommit }: SlowGearReflectInput,
+    preserveFromTurnIndex?: number,
+  ): Promise<LiveSlowDecision> {
     signal.throwIfAborted();
-    const completion = await this.#callSlowModel(signal);
+    const completion = await this.#callSlowModel(signal, preserveFromTurnIndex);
     await beforeCommit?.();
     // A backend may finish after the user superseded this request. Keep its
     // accounting, but don't commit its reply, launch tools, or run JSON rescue.
@@ -1088,7 +1138,7 @@ export class SlowGear {
       ts: rescueTs,
       tag: "slow_json_rescue",
     });
-    const rescue = await this.#callSlowModel(signal);
+    const rescue = await this.#callSlowModel(signal, preserveFromTurnIndex);
     await beforeCommit?.();
     signal.throwIfAborted();
     decision = parseSlowDecisionJson(rescue.content) ??

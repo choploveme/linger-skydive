@@ -47,6 +47,7 @@ type Encode = (
 
 /** Per reader. Frame arrival never aborts useful GPU work or queues a backlog. */
 export class VisionQueue {
+  #discovery?: Promise<void>;
   #pending?: Pending;
   #keyframe?: Pending;
   #running?: {
@@ -74,6 +75,21 @@ export class VisionQueue {
 
   get canPrimeAction(): boolean {
     return !this.#running && !this.#keyframe && this.clock() >= this.#retryAt;
+  }
+
+  waitForReader(probe: Promise<void>, supported: () => boolean): void {
+    if (this.#discovery === probe) return;
+    this.#discovery = probe;
+    const resume = (ready: boolean) => {
+      if (this.#discovery !== probe) return;
+      this.#discovery = undefined;
+      if (ready) this.#schedule();
+      else this.#pending = this.#keyframe = undefined;
+    };
+    void probe.then(
+      () => resume(supported()),
+      () => resume(false),
+    );
   }
 
   offer(frame: VisionCandidate): void {
@@ -120,6 +136,7 @@ export class VisionQueue {
   clear(): void {
     clearTimeout(this.#timer);
     this.#timer = undefined;
+    this.#discovery = undefined;
     this.#pending = this.#keyframe = undefined;
     this.#running?.controller.abort();
     this.#running = undefined;
@@ -159,7 +176,7 @@ export class VisionQueue {
   }
 
   #schedule(): void {
-    if (this.#running) return;
+    if (this.#running || this.#discovery) return;
     const now = this.clock();
     if (this.#keyframe && now - this.#keyframe.offered > 500)
       this.#keyframe = undefined;
