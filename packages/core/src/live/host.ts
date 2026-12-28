@@ -6,18 +6,27 @@
 
 import { randomUUID } from "node:crypto";
 import {
+  buildSanitizedHandoffReceipts,
+  classifyStuckFallbackRoute,
   detectExplicitBackgroundDelegationIntent,
   formatHandoffPromptForForeground,
+  isDelegationGoalSafe,
+  isKnownBrowserSurface,
+  isUncertainActionError,
   MAX_HANDOFF_DEPTH,
   type BackgroundDelegationTier,
   type GlobalBrakeReason,
   type HandoffPacketV1,
+  type HandoffReason,
+  type HandoffReceiptV1,
+  type HostActionReceiptInput,
   type HostBackgroundNotePayload,
   type HostBackgroundStateUpdate,
   type HostDelegateBackgroundResolution,
   type HostDelegateBackgroundTaskEvent,
   type HostGlobalBrakeEvent,
   type StopSessionOrigin,
+  type StuckFallbackSignal,
 } from "../host-bridge/hybrid-protocol.js";
 import { ObservationStore } from "./observation-store.js";
 import {
@@ -180,6 +189,8 @@ import {
   type BackgroundWorkerTaskInput,
   type DualTrackTaskResult,
 } from "./dual-track-scheduler.js";
+import { isProtectedOpenTarget } from "../safety/safety-gate.js";
+import { isExplicitRepeatRequest } from "./cycle.js";
 import { LiveLoop, formatUnverifiedLiveMicNote } from "./loop.js";
 import {
   LiveMetrics,
@@ -222,6 +233,7 @@ export type {
   LiveCapturePowerSnapshot,
   LiveExecutedCommandRecord,
   LiveExecutedRecordVerdict,
+  LiveHostDelegationInfo,
   LiveHostTurnResult,
   LiveHostTurnTelemetry,
   LiveSettingUpdateReply,
@@ -237,6 +249,12 @@ interface ActiveTurnCollector {
   readonly records: LiveExecutedCommandRecord[];
   readonly parseErrors: LiveTurnParseError[];
   readonly replies: string[];
+  readonly actionReceipts: HostActionReceiptInput[];
+  stepCount: number;
+  hasStatefulBrowserMutations: boolean;
+  touchedProtectedSurface: boolean;
+  lastFrontmostApp?: string;
+  lastFrontmostBundleId?: string;
   doneSummary?: string;
   firstActionMs?: number;
   ttftMs?: number;
@@ -622,6 +640,7 @@ export class LiveSkydiveHost extends EventEmitter {
   readonly #pendingEscalationPackets = new Map<string, HandoffPacketV1>();
   readonly #activeHandoffs = new Map<symbol, number>();
   #stopEpoch = 0;
+  #turnEpoch = 0;
   #temporaryModeOwner: symbol | undefined;
   #temporaryModeRestoreTo: SkydiveMode | undefined;
   readonly #grantedWorkspaceRoots: (() => readonly string[]) | undefined;
@@ -2151,6 +2170,10 @@ export class LiveSkydiveHost extends EventEmitter {
     readonly tier: BackgroundDelegationTier;
     readonly targetAppOrUrl?: string;
     readonly rawUserUtterance?: string;
+    readonly completedReceipts?: readonly HandoffReceiptV1[];
+    readonly sideEffectWarning?: string;
+    readonly handoffReason?: HandoffReason;
+    readonly stuckSignal?: StuckFallbackSignal;
     readonly timeoutMs?: number;
   }): Promise<HostDelegateBackgroundResolution> {
     const requestId = `del_${randomUUID()}`;
@@ -2180,9 +2203,16 @@ export class LiveSkydiveHost extends EventEmitter {
       handoffId,
       originEngine: "skydive",
       handoffDepth: 1,
+      ...(input.handoffReason ? { handoffReason: input.handoffReason } : {}),
+      ...(input.stuckSignal ? { stuckSignal: input.stuckSignal } : {}),
       goal: input.goal.trim(),
       ...(input.targetAppOrUrl ? { targetAppOrUrl: input.targetAppOrUrl } : {}),
-      completedReceipts: [],
+      completedReceipts: input.completedReceipts
+        ? [...input.completedReceipts]
+        : [],
+      ...(input.sideEffectWarning
+        ? { sideEffectWarning: input.sideEffectWarning }
+        : {}),
       createdAtMs: this.#clock(),
     };
     const event: HostDelegateBackgroundTaskEvent = {
@@ -5535,6 +5565,7 @@ export class LiveSkydiveHost extends EventEmitter {
     } = {},
   ): Promise<LiveHostTurnResult> {
     const stopEpochAtStart = this.#stopEpoch;
+    const turnEpochAtStart = ++this.#turnEpoch;
     const ownedHandoffToken =
       options.handoffToken ??
       (options.handoffPacket
@@ -5593,6 +5624,7 @@ export class LiveSkydiveHost extends EventEmitter {
             tier: explicitIntent.tier,
             targetAppOrUrl: explicitIntent.targetAppOrUrl,
             rawUserUtterance: text,
+            handoffReason: "explicit_background",
           });
           if (this.#stopEpoch !== stopEpochAtStart || this.#retiring) {
             return {
@@ -5611,7 +5643,11 @@ export class LiveSkydiveHost extends EventEmitter {
               : res.rejectionCode === "HOST_OFFLINE_OR_UNAUTHENTICATED"
                 ? "后台执行不可用：请先登录并连接 Linger。"
                 : `后台委托失败：${res.error ?? res.rejectionCode ?? "unknown_error"}`;
-          if (this.#server.isClientConnected && !this.#privacyHoldActive) {
+          if (
+            this.#turnEpoch === turnEpochAtStart &&
+            this.#server.isClientConnected &&
+            !this.#privacyHoldActive
+          ) {
             this.#dispatchSay(
               replyText,
               source === "voice" &&
@@ -5626,6 +5662,16 @@ export class LiveSkydiveHost extends EventEmitter {
             ok: Boolean(res.ok && res.accepted !== false),
             status: res.ok && res.accepted !== false ? "completed" : "failed",
             doneSummary: replyText,
+            ...(res.ok && res.accepted !== false && res.handoffId
+              ? {
+                  delegated: {
+                    handoffId: res.handoffId,
+                    tier: explicitIntent.tier,
+                    reason: "explicit_background" as const,
+                    receiptCount: 0,
+                  },
+                }
+              : {}),
             ...(res.rejectionCode ? { errorCode: res.rejectionCode } : {}),
             ...(res.error ? { error: res.error } : {}),
             records: [],
@@ -5818,6 +5864,10 @@ export class LiveSkydiveHost extends EventEmitter {
         records: [],
         parseErrors: [],
         replies: [],
+        actionReceipts: [],
+        stepCount: 0,
+        hasStatefulBrowserMutations: false,
+        touchedProtectedSurface: false,
         promptTokens: 0,
         cachedTokens: 0,
         completionTokens: 0,
@@ -5852,6 +5902,277 @@ export class LiveSkydiveHost extends EventEmitter {
 
       const turnId = completedEvent.taskId;
       this.#activeCollectors.delete(turnId);
+
+      // Stuck-triggered automatic fallback to Linger CUA / Browser Use.
+      // Runs strictly AFTER `LiveLoop` has exited to `idle` (releasing physical
+      // input and flushing `event.status_changed(idle)` over Host IPC) and
+      // enforces every `[D1-02]`, mode, privacy, depth, motion, and brake gate
+      // using O(1) host metadata (zero full-AX dependency).
+      const latestMeta = this.#executor.latestFrameMeta;
+      const latestFrame = this.#frameStore.latest();
+      const observedFrontmostBundleId =
+        latestMeta?.frontmost_bundle_id ??
+        this.#composition.frontmostBundleId ??
+        collector.lastFrontmostBundleId;
+      const observedFrontmostApp =
+        latestMeta?.frontmost_app ??
+        latestFrame?.frontmostApp ??
+        collector.lastFrontmostApp;
+      const onProtectedSurface =
+        collector.touchedProtectedSurface ||
+        isProtectedBundleId(observedFrontmostBundleId) ||
+        isProtectedBundleId(latestMeta?.capture_bundle_id) ||
+        isProtectedBundleId(collector.lastFrontmostBundleId) ||
+        (observedFrontmostApp !== undefined &&
+          isProtectedOpenTarget(observedFrontmostApp)) ||
+        (collector.lastFrontmostApp !== undefined &&
+          isProtectedOpenTarget(collector.lastFrontmostApp));
+      const trustedFallbackGoal = completedEvent.effectiveGoal ?? text;
+      const hadAnyGuiAttempt =
+        collector.actionReceipts.length > 0 ||
+        completedEvent.hadGuiAttempt === true;
+      const canAttemptStuckFallback =
+        completedEvent.status === "stuck" &&
+        hadAnyGuiAttempt &&
+        effectiveMode === "drive" &&
+        options.allowPreObservationDelegation !== false &&
+        !options.handoffPacket &&
+        this.#currentHandoffDepth() === 0 &&
+        this.#stopEpoch === stopEpochAtStart &&
+        this.#turnEpoch === turnEpochAtStart &&
+        !this.#retiring &&
+        !this.#privacyHoldActive &&
+        !this.#screenSuspended &&
+        !this.#composition.secureInput &&
+        latestFrame?.secureInput !== true &&
+        latestMeta?.secure_input !== true &&
+        !onProtectedSurface &&
+        !completedEvent.hadActiveMotion &&
+        !isExplicitRepeatRequest(trustedFallbackGoal) &&
+        isDelegationGoalSafe(trustedFallbackGoal) &&
+        this.#backgroundDelegationBridge !== undefined &&
+        (this.#isBackgroundDelegationReady?.() ?? true);
+
+      if (canAttemptStuckFallback) {
+        const sanitized = buildSanitizedHandoffReceipts(
+          collector.actionReceipts,
+        );
+        const route = classifyStuckFallbackRoute({
+          trustedGoal: trustedFallbackGoal,
+          ...(observedFrontmostBundleId
+            ? { frontmostBundleId: observedFrontmostBundleId }
+            : {}),
+          ...(observedFrontmostApp
+            ? { frontmostApp: observedFrontmostApp }
+            : {}),
+          hasStatefulBrowserMutations:
+            collector.hasStatefulBrowserMutations || sanitized.hasIrreversible,
+        });
+        const stuckSignal = completedEvent.stuckSignal;
+        const res = await this.delegateBackgroundTask({
+          goal: trustedFallbackGoal,
+          tier: route.tier,
+          ...(route.targetAppOrUrl
+            ? { targetAppOrUrl: route.targetAppOrUrl }
+            : {}),
+          rawUserUtterance: text,
+          completedReceipts: sanitized.receipts,
+          ...(sanitized.sideEffectWarning
+            ? { sideEffectWarning: sanitized.sideEffectWarning }
+            : {}),
+          handoffReason: "stuck_fallback",
+          ...(stuckSignal ? { stuckSignal } : {}),
+        });
+        const supersededByNewerTurn = this.#turnEpoch !== turnEpochAtStart;
+        if (this.#queuedVoice?.taskId === turnId) {
+          this.#queuedVoice = undefined;
+        }
+        if (!supersededByNewerTurn && this.#progress?.taskId === turnId) {
+          this.#progress.clear();
+        }
+        if (this.#stopEpoch !== stopEpochAtStart || this.#retiring) {
+          if (memoryTurn && this.#memory) {
+            this.#memory.endTurn(memoryTurn, "stopped", collector.doneSummary);
+          }
+          return {
+            turnId,
+            ok: false,
+            status: "cancelled",
+            cancelledReason: "user_stop",
+            records: collector.records,
+            parseErrors: collector.parseErrors,
+            telemetry: {
+              turnsUsed: Math.max(1, completedEvent.steps),
+              ...(completedEvent.ttftMs !== undefined
+                ? { firstOutputMs: completedEvent.ttftMs }
+                : {}),
+              ...(completedEvent.firstActionMs !== undefined
+                ? { ttfaMs: completedEvent.firstActionMs }
+                : {}),
+              totalMs: completedEvent.totalMs,
+              inputTokens: collector.promptTokens,
+              inputTokensReported: collector.usageReported,
+              ...(collector.usageReported
+                ? { cachedInputTokens: collector.cachedTokens }
+                : {}),
+              outputTokens: collector.completionTokens,
+              parseErrorCount: collector.parseErrors.length,
+              emptyActionCount: 0,
+              validationRetryCount: 0,
+            },
+          };
+        }
+
+        const accepted = Boolean(res.ok && res.accepted !== false);
+        const isZhGoal = /[\u4e00-\u9fff]/.test(text);
+        const replyText = accepted
+          ? isZhGoal
+            ? sanitized.receipts.length > 0
+              ? `这一步前台遇到卡点，已自动转交 Linger 后台继续执行（已完成 ${String(sanitized.receipts.length)} 步）。`
+              : "这一步前台遇到卡点，已自动转交 Linger 后台继续执行。"
+            : sanitized.receipts.length > 0
+              ? `Foreground hit a snag; handed off to Linger to continue (${String(sanitized.receipts.length)} completed step(s) forwarded).`
+              : "Foreground hit a snag; handed off to Linger to continue."
+          : res.rejectionCode === "HOST_OFFLINE_OR_UNAUTHENTICATED"
+            ? isZhGoal
+              ? "前台执行受阻，自动转交后台失败：请先登录并连接 Linger。"
+              : "Foreground got stuck and background handoff failed: please sign in and connect Linger."
+            : isZhGoal
+              ? `前台执行受阻，自动转交后台失败：${res.error ?? res.rejectionCode ?? "unknown_error"}`
+              : `Foreground got stuck and background handoff failed: ${res.error ?? res.rejectionCode ?? "unknown_error"}`;
+
+        if (!supersededByNewerTurn) {
+          if (this.#server.isClientConnected && !this.#privacyHoldActive) {
+            this.#dispatchSay(
+              replyText,
+              source === "voice" &&
+                this.#settings.spokenRepliesEnabled &&
+                this.#voice.voiceMode !== "off" &&
+                this.#voice.voiceMode !== "xai-live",
+              true,
+            );
+          }
+          if (accepted) {
+            this.#lastError = undefined;
+          } else {
+            this.#lastError =
+              res.error ?? res.rejectionCode ?? completedEvent.reason ?? "stuck";
+          }
+        }
+        if (memoryTurn && this.#memory) {
+          this.#memory.endTurn(
+            memoryTurn,
+            accepted ? "completed" : "incomplete",
+            replyText,
+          );
+        } else if (!this.#privacyHoldActive && !this.#storage) {
+          this.#recordInMemorySessionHistory(
+            turnId,
+            text,
+            { ...collector, doneSummary: replyText },
+            accepted,
+            undefined,
+          );
+        }
+        this.#hostEvents.publish({
+          kind: accepted ? "turn.completed" : "turn.failed",
+          summary: accepted
+            ? "Stuck foreground turn handed off to Linger"
+            : "Stuck foreground handoff rejected",
+          metadata: {
+            turnId,
+            ok: accepted,
+            mode: effectiveMode,
+            handoffReason: "stuck_fallback",
+            tier: route.tier,
+            ...(stuckSignal ? { stuckSignal } : {}),
+            ...(res.handoffId ? { handoffId: res.handoffId } : {}),
+            receiptCount: sanitized.receipts.length,
+            ...(res.rejectionCode ? { rejectionCode: res.rejectionCode } : {}),
+          },
+        });
+        this.#logger.info("skydive.live.stuck_fallback_delegated", {
+          turnId,
+          accepted,
+          tier: route.tier,
+          target: route.targetAppOrUrl,
+          stuckSignal,
+          receiptCount: sanitized.receipts.length,
+          hasIrreversible: sanitized.hasIrreversible,
+          handoffId: res.handoffId,
+          rejectionCode: res.rejectionCode,
+        });
+        if (!supersededByNewerTurn) {
+          this.#armIdleHibernateIfEligible(
+            this.#launcher.visible ? "idle_visible" : "idle_timeout_after_turn",
+          );
+          this.#emitStatus();
+        }
+        return {
+          turnId,
+          ok: accepted,
+          status: accepted ? "completed" : "stuck",
+          doneSummary: replyText,
+          ...(accepted && res.handoffId
+            ? {
+                delegated: {
+                  handoffId: res.handoffId,
+                  tier: route.tier,
+                  reason: "stuck_fallback" as const,
+                  ...(stuckSignal ? { stuckSignal } : {}),
+                  receiptCount: sanitized.receipts.length,
+                },
+              }
+            : {}),
+          ...(!accepted
+            ? {
+                errorCode: res.rejectionCode ?? "stuck_fallback_rejected",
+                error:
+                  res.error ?? completedEvent.reason ?? "stuck_fallback_failed",
+              }
+            : {}),
+          records: collector.records,
+          parseErrors: collector.parseErrors,
+          telemetry: {
+            turnsUsed: Math.max(1, completedEvent.steps),
+            ...(completedEvent.ttftMs !== undefined
+              ? { firstOutputMs: completedEvent.ttftMs }
+              : {}),
+            ...(completedEvent.firstActionMs !== undefined
+              ? { ttfaMs: completedEvent.firstActionMs }
+              : {}),
+            totalMs: completedEvent.totalMs,
+            inputTokens: collector.promptTokens,
+            inputTokensReported: collector.usageReported,
+            ...(collector.usageReported
+              ? { cachedInputTokens: collector.cachedTokens }
+              : {}),
+            outputTokens: collector.completionTokens,
+            parseErrorCount: collector.parseErrors.length,
+            emptyActionCount: 0,
+            validationRetryCount: 0,
+          },
+        };
+      }
+      if (
+        completedEvent.status === "stuck" &&
+        (this.#stopEpoch !== stopEpochAtStart || this.#retiring)
+      ) {
+        if (this.#queuedVoice?.taskId === turnId) {
+          this.#queuedVoice = undefined;
+        }
+        if (memoryTurn && this.#memory) {
+          this.#memory.endTurn(memoryTurn, "stopped", collector.doneSummary);
+        }
+        return {
+          turnId,
+          ok: false,
+          status: "cancelled",
+          cancelledReason: "user_stop",
+          records: collector.records,
+          parseErrors: collector.parseErrors,
+        };
+      }
 
       let lastBlockedIndex = -1;
       let lastSucceededActionIndex = -1;
@@ -6097,6 +6418,7 @@ export class LiveSkydiveHost extends EventEmitter {
         case "fast_step": {
           const col = this.#activeCollectors.get(event.taskId);
           if (col) {
+            col.stepCount = Math.max(col.stepCount, event.step);
             if (col.ttftMs === undefined && event.ttftMs !== undefined) {
               col.ttftMs = event.ttftMs;
             }
@@ -6160,6 +6482,60 @@ export class LiveSkydiveHost extends EventEmitter {
               typeof event.result.error === "string" &&
               event.result.error.startsWith("preempted:");
             const gateVerdict = event.result.verdict;
+            const latestMeta = this.#executor.latestFrameMeta;
+            const frontmostBundleId =
+              latestMeta?.frontmost_bundle_id ??
+              this.#composition.frontmostBundleId;
+            const frontmostApp =
+              latestMeta?.frontmost_app ??
+              this.#frameStore.latest()?.frontmostApp;
+            if (frontmostBundleId) {
+              col.lastFrontmostBundleId = frontmostBundleId;
+            }
+            if (frontmostApp) {
+              col.lastFrontmostApp = frontmostApp;
+            }
+            if (
+              latestMeta?.secure_input === true ||
+              this.#composition.secureInput ||
+              isProtectedBundleId(frontmostBundleId) ||
+              isProtectedBundleId(latestMeta?.capture_bundle_id) ||
+              (frontmostApp !== undefined &&
+                isProtectedOpenTarget(frontmostApp))
+            ) {
+              col.touchedProtectedSurface = true;
+            }
+            if (cmd.kind === "gui" && !isPreempted) {
+              col.actionReceipts.push({
+                step: Math.max(1, col.stepCount),
+                verb: cmd.verb,
+                kind: cmd.kind,
+                args: cmd.args,
+                ok: event.result.ok,
+                ...(event.result.preempted ? { preempted: true } : {}),
+                ...(event.result.error ? { error: event.result.error } : {}),
+                timestampMs: event.result.finishedAt,
+                ...(frontmostApp ? { frontmostApp } : {}),
+                ...(gateVerdict?.outcome
+                  ? { verdictOutcome: gateVerdict.outcome }
+                  : {}),
+                ...(gateVerdict?.rule ? { verdictRule: gateVerdict.rule } : {}),
+              });
+              if (
+                (event.result.ok ||
+                  isUncertainActionError(event.result.error)) &&
+                isKnownBrowserSurface({
+                  ...(frontmostBundleId ? { frontmostBundleId } : {}),
+                  ...(frontmostApp ? { frontmostApp } : {}),
+                }) &&
+                cmd.verb !== "open_url" &&
+                cmd.verb !== "open_app" &&
+                cmd.verb !== "move" &&
+                cmd.verb !== "scroll"
+              ) {
+                col.hasStatefulBrowserMutations = true;
+              }
+            }
             const isDryRunPreview =
               gateVerdict === undefined &&
               this.#settings.mode === "dry-run" &&

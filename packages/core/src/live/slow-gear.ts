@@ -142,6 +142,8 @@ export interface SlowGearReflectInput extends PointerFeedback {
   readonly postFrameVisionShm?: VisionShmDescriptor;
   readonly attachPostFrame?: boolean;
   readonly warnings: readonly string[];
+  readonly stalledBursts?: number;
+  readonly maxStalledBursts?: number;
   readonly beforeCommit?: () => Promise<void>;
   readonly signal: AbortSignal;
 }
@@ -204,6 +206,11 @@ const DECISION_KEYS = new Set([
   "next_step",
   "nextStep",
   "plan",
+  "progress_made",
+  "progressMade",
+  "stuck",
+  "is_stuck",
+  "isStuck",
 ]);
 
 const WATCH_CLEANUP_KEYS = new Set([
@@ -367,12 +374,16 @@ export function parseSlowDecisionJson(
       typeof rawReply === "string" && rawReply.trim().length > 0
         ? rawReply.trim()
         : undefined;
+    const progressMade = coerceBoolean(obj.progress_made ?? obj.progressMade);
+    const stuck = coerceBoolean(obj.stuck ?? obj.is_stuck ?? obj.isStuck);
 
     return {
       taskCompleted,
       shouldContinue,
       nextActionPlan,
       ...(userReply !== undefined ? { userReply } : {}),
+      ...(progressMade !== undefined ? { progressMade } : {}),
+      ...(stuck !== undefined ? { stuck } : {}),
     };
   }
   return undefined;
@@ -671,6 +682,10 @@ function formatDecisionWireText(
     keep_running: decision.shouldContinue,
     next_plan: decision.nextActionPlan,
     user_reply: decision.userReply ?? "",
+    ...(decision.progressMade !== undefined
+      ? { progress_made: decision.progressMade }
+      : {}),
+    ...(decision.stuck !== undefined ? { stuck: decision.stuck } : {}),
   });
 }
 
@@ -811,6 +826,12 @@ export class SlowGear {
         ? { landing: input.landing, markerVisible: input.markerVisible }
         : {}),
       warnings: input.warnings,
+      ...(input.stalledBursts !== undefined
+        ? { stalledBursts: input.stalledBursts }
+        : {}),
+      ...(input.maxStalledBursts !== undefined
+        ? { maxStalledBursts: input.maxStalledBursts }
+        : {}),
       coordinateSpace: this.#getCoordinateSpace(),
       surfaceMode: this.#getMode(),
       ...(this.#history.timeBounds()

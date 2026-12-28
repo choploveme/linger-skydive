@@ -609,7 +609,7 @@ export const SLOW_TOOLS_DESCRIPTION =
   "Arbiter probes: roi_zoom X Y W H | recall_history HH:MM:SS HH:MM:SS | recall_history last Nm | recall_history turns A-B | recall_history seq A-B | run_shell <command> | run_code <js> (sandboxed deterministic math/JSON/CSV/DOM transform; bounded timeout).";
 
 const ARBITER_JSON_CONTRACT =
-  'Reply with ONLY {"goal_met": bool, "keep_running": bool, "next_plan": string, "user_reply": string}.';
+  'Reply with ONLY {"goal_met": bool, "keep_running": bool, "next_plan": string, "user_reply": string} (optional: "progress_made": bool, "stuck": bool).';
 
 export function slowReflectTurn(
   input: PointerFeedback & {
@@ -623,6 +623,8 @@ export function slowReflectTurn(
     readonly historyRange?: { readonly from: number; readonly to: number };
     readonly coordinateSpace?: ResolvedCoordinateSpace;
     readonly surfaceMode?: SkydiveMode;
+    readonly stalledBursts?: number;
+    readonly maxStalledBursts?: number;
   },
 ): string {
   const isNorm = input.coordinateSpace === "norm1000";
@@ -657,6 +659,16 @@ export function slowReflectTurn(
   const note = landingNote(input);
   if (note) lines.push(note);
   for (const w of input.warnings) lines.push(`Warning: ${w}`);
+  if (
+    input.stalledBursts !== undefined &&
+    input.maxStalledBursts !== undefined &&
+    input.maxStalledBursts > 0 &&
+    input.stalledBursts > 0
+  ) {
+    lines.push(
+      `Stall budget: ${String(input.stalledBursts)}/${String(input.maxStalledBursts)} consecutive stalled bursts without verified progress. Pivot to a genuinely different approach if viable; if foreground GUI cannot reliably complete this step, set "stuck": true and "keep_running": false.`,
+    );
+  }
   if (input.historyRange) {
     lines.push(
       `Timeline window available: ${formatLocalClock(input.historyRange.from)} – ${formatLocalClock(input.historyRange.to)}.`,
