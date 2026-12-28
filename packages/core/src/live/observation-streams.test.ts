@@ -250,56 +250,60 @@ describe("admitted observations", () => {
     ).toBeUndefined();
     expect(original.frame_seq).toBe(1);
   });
-  it("freezes an admitted frame and bounded AX facts for a real Fast step, then runs without AX", async () => {
-    const store = new ObservationStore(() => 1100);
-    const first = frame(1),
-      second = frame(2);
-    store.record(first, meta(1));
-    store.recordAx(table(1));
-    const inputs: string[] = [];
-    let current = first;
-    const loop = new LiveLoop({
-      clock: () => 1100,
-      observations: store,
-      frames: {
-        latest: () => current,
-        capture: async () => current,
-        waitFresh: async () => ({ frame: current, fresh: true }),
-      },
-      executor: {
-        beginTask: () => {},
-        endTask: async () => {},
-        releaseAll: async () => {},
-        execute: async (command) => ({
-          command,
-          ok: true,
-          startedAt: 1100,
-          finishedAt: 1100,
-        }),
-      },
-      model: {
-        async *streamFast(messages) {
-          inputs.push(JSON.stringify(messages.at(-1)));
-          yield 'done "ok"\n';
+  it.each([false, true])(
+    "keeps Fast hints independent of the frozen frame (enabled=%s)",
+    async (enabled) => {
+      const store = new ObservationStore(() => 1100);
+      const first = frame(1),
+        second = frame(2);
+      store.record(first, meta(1));
+      store.recordAx(table(1));
+      const inputs: string[] = [];
+      let current = first;
+      const loop = new LiveLoop({
+        clock: () => 1100,
+        ...(enabled ? { params: { fastAxHints: true } } : {}),
+        observations: store,
+        frames: {
+          latest: () => current,
+          capture: async () => current,
+          waitFresh: async () => ({ frame: current, fresh: true }),
         },
-        completeSlow: async () => ({ content: "ok", elapsedMs: 0 }),
-        prefill: async () => {},
-        detectMaxModelLen: async () => undefined,
-      },
-    });
-    try {
-      await loop.submitTask("What is focused?");
-      current = second;
-      store.record(second, meta(2));
-      await loop.submitTask("Describe the screen");
-      expect(inputs[0]).toContain("editable focused");
-      expect(inputs[0]).not.toContain("hidden");
-      expect(inputs[1]).not.toContain("editable focused");
-      expect(inputs[1]).toContain("data:image/jpeg;base64,Ag==");
-    } finally {
-      await loop.close();
-    }
-  });
+        executor: {
+          beginTask: () => {},
+          endTask: async () => {},
+          releaseAll: async () => {},
+          execute: async (command) => ({
+            command,
+            ok: true,
+            startedAt: 1100,
+            finishedAt: 1100,
+          }),
+        },
+        model: {
+          async *streamFast(messages) {
+            inputs.push(JSON.stringify(messages.at(-1)));
+            yield 'done "ok"\n';
+          },
+          completeSlow: async () => ({ content: "ok", elapsedMs: 0 }),
+          prefill: async () => {},
+          detectMaxModelLen: async () => undefined,
+        },
+      });
+      try {
+        await loop.submitTask("What is focused?");
+        current = second;
+        store.record(second, meta(2));
+        await loop.submitTask("Describe the screen");
+        expect(inputs[0]?.includes("editable focused")).toBe(enabled);
+        expect(inputs[0]).not.toContain("hidden");
+        expect(inputs[1]).not.toContain("editable focused");
+        expect(inputs[1]).toContain("data:image/jpeg;base64,Ag==");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
   it.each([
     "during-join",
     "drag-with-speech-during-join",
@@ -1059,7 +1063,13 @@ describe("asynchronous vision sampling", () => {
       jpeg: bytes,
       sessionId: "s",
       reason: "action",
-      visionShm: { name: "/sv_in_dedup_1", len: bytes.byteLength, width: 16, height: 16, fmt: "jpeg" },
+      visionShm: {
+        name: "/sv_in_dedup_1",
+        len: bytes.byteLength,
+        width: 16,
+        height: 16,
+        fmt: "jpeg",
+      },
     });
     await vi.advanceTimersByTimeAsync(5);
     expect(preencodeCalls).toBe(1);
@@ -1068,7 +1078,13 @@ describe("asynchronous vision sampling", () => {
       jpeg: new Uint8Array(bytes),
       sessionId: "s",
       reason: "action",
-      visionShm: { name: "/sv_in_dedup_2", len: bytes.byteLength, width: 16, height: 16, fmt: "jpeg" },
+      visionShm: {
+        name: "/sv_in_dedup_2",
+        len: bytes.byteLength,
+        width: 16,
+        height: 16,
+        fmt: "jpeg",
+      },
     });
     await vi.advanceTimersByTimeAsync(5);
     expect(preencodeCalls).toBe(1);

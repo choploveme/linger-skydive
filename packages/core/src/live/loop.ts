@@ -3079,6 +3079,30 @@ export class LiveLoop {
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
       const executionFrame = currentFrame;
+      // Only the two local planners can request a structural table. All other
+      // steps enter Fast synchronously, even on a peer with no AX data.
+      if (
+        executionFrame &&
+        turnIndex === 1 &&
+        this.#os === "macos" &&
+        this.#getMode() === "drive" &&
+        this.#params.reflectMode === "smart" &&
+        !this.#softPaused &&
+        !drainedNotes.length &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#goalAmendments.length &&
+        this.#frames.latest() === executionFrame
+      ) {
+        const lookup = this.#executor.prepareLocalTable?.(
+          effectiveGoal,
+          executionFrame,
+          signal,
+        );
+        if (lookup) {
+          await lookup;
+          if (signal.aborted || handle.interruptStatus) break;
+        }
+      }
       const scroll =
         turnIndex === 1 &&
         this.#os === "macos" &&
@@ -3086,11 +3110,12 @@ export class LiveLoop {
         this.#params.reflectMode === "smart" &&
         !this.#softPaused &&
         !drainedNotes.length &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#goalAmendments.length &&
         executionFrame
           ? this.#executor.prepareScroll?.(effectiveGoal, executionFrame)
           : undefined;
-      // A synchronous first-step proposal only. A miss has no extra frame
-      // wait and goes straight to the regular Fast / Slow path.
+      // A miss goes straight to the regular Fast / Slow path.
       const control =
         !scroll &&
         turnIndex === 1 &&
@@ -3844,7 +3869,23 @@ export class LiveLoop {
             status: handle.interruptStatus ?? "cancelled",
             reason: handle.interruptReason,
           };
-        const moved = !prevStale && postFrame && scroll.verified(postFrame);
+        if (!prevStale && postFrame && !stepHadError && !stepHadPreempted) {
+          const evidence = scroll.requestEvidence?.(postFrame, signal);
+          if (evidence) {
+            await evidence;
+            if (signal.aborted || handle.interruptStatus)
+              return {
+                steps: reportedSteps(),
+                status: handle.interruptStatus ?? "cancelled",
+                reason: handle.interruptReason,
+              };
+          }
+        }
+        const moved =
+          !signal.aborted &&
+          !prevStale &&
+          postFrame &&
+          scroll.verified(postFrame);
         this.#logger?.info("skydive.live.explicit_scroll", {
           verified: !!moved,
         });
@@ -5001,6 +5042,7 @@ export class LiveLoop {
     if (input.executionFrame)
       this.#executor.freezeActionBasis?.(input.executionFrame);
     const axHint =
+      this.#params.fastAxHints &&
       input.executionFrame &&
       !input.localCommand &&
       safeFrames.at(-1) === input.executionFrame

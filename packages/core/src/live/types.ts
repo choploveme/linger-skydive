@@ -141,6 +141,12 @@ export interface LiveActionResult {
 }
 
 export interface LiveExecutor {
+  /** Optional structural lookup for a single local command, never for a prompt. */
+  prepareLocalTable?(
+    goal: string,
+    frame: LiveFrame,
+    signal: AbortSignal,
+  ): Promise<void> | undefined;
   freezeActionBasis?(frame: LiveFrame): void;
   planExactControl?(
     goal: string,
@@ -162,6 +168,10 @@ export interface LiveExecutor {
   ):
     | {
         command: LiveCommand;
+        requestEvidence?(
+          after: LiveFrame,
+          signal: AbortSignal,
+        ): Promise<void> | undefined;
         verified(after: LiveFrame): boolean;
       }
     | undefined;
@@ -359,6 +369,13 @@ export type LiveCounterName =
 export type ObservationEvent =
   | "framesObserved"
   | "axScans"
+  | "axTableRequests"
+  | "axLateTables"
+  | "axTablesConsulted"
+  | "axTablesEffective"
+  | "axLocalPlans"
+  | "axLocalConfirmed"
+  | "axTargetSwaps"
   | "axVerified"
   | "axInvalidated"
   | "axHints"

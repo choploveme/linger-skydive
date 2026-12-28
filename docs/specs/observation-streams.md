@@ -57,8 +57,9 @@ image. Legacy peers use host timing and an explicit stale warning.
 
 ## Accessibility on macOS
 
-Peers negotiate `ax_revision_v1`. The latest approved capture anchors the
-target and window permissions. Observer events can invalidate and refresh a
+The latest approved capture anchors the target and window permissions.
+The default policy negotiates `ax_revision_v1` when available and keeps
+frame-driven scans. Observer events can invalidate and refresh a
 foreground tree while the image stays unchanged. Value events coalesce over
 40 ms. Event-driven rescans respect a 450 ms cooldown. A forced scan can
 preempt a delayed scan. While the task or microphone is active, a missed
@@ -75,7 +76,9 @@ its result.
 | `ax.unchanged`   | Preserve the existing scroll-only geometry proof.                                                     |
 
 Legacy peers retain frame-based AX delivery. Ordinary Fast steps wait zero
-milliseconds for AX. Hints contain only fixed state labels from a recent,
+milliseconds for AX. Fast text hints are off by default, independently of
+the executor. With `fastAxHints` enabled, hints contain only fixed state
+labels from a recent,
 complete table. A verified revision reuses its fixed labels after the timing
 checks. A changed image can use hints if the same identified target
 was scanned across its capture time and the scan took at most 250 ms. Click
@@ -84,6 +87,52 @@ original table for target comparison even if another scan arrives for the
 same screenshot. A click bound to an exact AX element skips the on-demand
 coordinate preflight capture, which would retire its own table. A frame or
 table change before dispatch still invalidates the binding.
+
+### Pilot for foreground drive
+
+Start the host with `SKYDIVE_AX_ON_DEMAND=1` to opt in. Both peers must
+negotiate `ax_on_demand_v1` and `ax_revision_v1` on macOS. Unset the
+variable and restart the host to restore automatic tables. Background
+operation and older peers keep the frame-driven policy.
+
+1. Keep the current approved frame as an anchor. Frames, image-only
+   inspections, notifications, microphone activity and coverage timers never
+   initiate an actionable table walk in the pilot. Notifications still
+   invalidate the previous generation and feed command settlement.
+2. The first local planner may request a table for an explicit scroll or an
+   exact control name. It sends `computer.inspect.request` with standard tier,
+   `request_id` and `ax_frame_seq`. A new frame, invalidation, cancellation,
+   disconnect or 80 ms deadline retires that request. The reply must be a
+   fresh `ax.elements` with the same request ID, frame, PID and bundle.
+   A miss falls through to Fast. There is no automatic rescan.
+3. After local input, request fresh evidence against the post-action frame.
+   Missing evidence cannot confirm the action or justify repeating it.
+   Coordinate clicks and scrolls can read the numeric state of a single
+   permitted toggle or scrollbar before and after input. Only a change bit
+   enters the receipt. Keyboard input keeps its existing focus checks.
+   Speculative action chains that rely on continuous AX evidence stay disabled.
+4. A separate redaction pass on the capture worker checks roles and geometry
+   before publishing standard frames. Cache coverage per PID and capture
+   filter generation. On a change of focus, window, layout or an existing
+   mask's value, refresh it independently of actionable tables. An incomplete
+   walk masks the affected window or drops the frame. This pass can add
+   latency. Verify real desktop costs and secure fields across display and
+   crop changes before expanding the pilot.
+
+### Interpreting counts
+
+Native `AXActivity` logs cumulative requests, starts by trigger, coalescing,
+discarded and duplicate results, publications, node counts and elapsed time.
+Count privacy passes and local checks separately. Host `axScans` counts
+accepted tables and excludes walks that never published. `axTableRequests`
+counts sent requests and `axLateTables` counts unmatched replies that reach
+the demand filter.
+
+`axTablesConsulted` counts distinct tables used for instrumented lookup or
+verification. `axTablesEffective` counts distinct tables used for a confirmed
+local action or a target-swap veto. A successful local operation can use two
+tables. Use `axLocalPlans`, `axLocalConfirmed` and `axTargetSwaps` for action
+counts. These metrics alone cannot establish a gain in task success.
 
 ## Vision pre-encoding
 

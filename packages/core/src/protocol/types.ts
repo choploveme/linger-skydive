@@ -786,6 +786,8 @@ export interface AxVerifiedData {
 }
 
 export interface AxElementsData {
+  /** Correlates a single negotiated explicit lookup; never an action capability. */
+  readonly request_id?: string;
   /** Native monotonic scan interval. frame_seq remains the original capture anchor. */
   readonly scan?: {
     readonly id: number;

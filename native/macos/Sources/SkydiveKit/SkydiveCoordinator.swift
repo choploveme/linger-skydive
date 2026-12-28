@@ -275,6 +275,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private static let minEventAXRescanIntervalMs: Double = 450.0
     private static let pendingTextSubmissionAXWindowMs: Double = 5_000.0
     private var axObservations = AXObservationQueue()
+    private var supportsAXDemand = false
+    private var axDemandLocked: AXDemand {
+        AXDemand(negotiated: supportsAXDemand && supportsAXRevision, drive: currentMode == .drive)
+    }
+    let axActivity = AXActivity()
+    private let axPrivacy = AXPrivacyCoverage()
     private var supportsAXUnchanged = false
     private var supportsAXRevision = false
     private var axScanScheduled = false
@@ -483,6 +489,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         stopMicIfNeeded(commit: false)
         captureManager.stop()
         axObserverMonitor.stop()
+        axActivity.report()
         stateLock.withLock {
             axObservations.reset()
             axScheduledGeneration &+= 1
@@ -631,7 +638,25 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
         }
 
-        captureManager.secureRectsProvider = { [weak self] in self?.axBuilder.visibleSecureRects() ?? [] }
+        captureManager.secureRectsProvider = { [weak self] in
+            guard let self else { return [] }
+            return self.axBuilder.visibleSecureRects() + self.axPrivacy.rectangles
+        }
+        captureManager.prepareSecureRects = { [weak self] pid, access in
+            guard let self else { return nil }
+            guard self.stateLock.withLock({ self.axDemandLocked.active && self.shouldObserveAXLocked() }),
+                  pid != getpid() else { return { true } }
+            guard AXIsProcessTrusted(), access.allowsProcess(pid) else { return nil }
+            guard let token = self.axPrivacy.refresh(pid: pid, access: access, discover: {
+                self.axActivity.record { $0.privacyPasses += 1 }
+                return self.axBuilder.discoverSecureRects(pid: pid, access: access)
+            }) else { return nil }
+            return { [weak self] in
+                guard let self else { return false }
+                return AXIsProcessTrusted() &&
+                    self.axPrivacy.valid(token, pid: pid, access: self.captureManager.currentWindowAccess)
+            }
+        }
         captureManager.onDisplayInvalidated = { [weak self] in
             // Do not wait for a new JPEG. A detached display may never
             // produce one. The capture manager calls this outside its lock.
@@ -808,7 +833,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             )
         }
 
+        axObserverMonitor.onGeometryChange = { [weak self] pid in
+            self?.axPrivacy.invalidate(pid: pid)
+        }
         axObserverMonitor.onInvalidation = { [weak self] pid, kind in
+            self?.axPrivacy.invalidate(pid: pid, valueOnly: kind == .valueChanged)
             self?.invalidateAX(pid: pid, kind: kind)
         }
         axObserverMonitor.onEvent = { [weak self] event in
@@ -1441,6 +1470,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
         }
 
+        axPrivacy.invalidate()
         stateLock.withLock {
             if currentMode != .background { axObservations.reset(after: activatedAt) }
         }
@@ -2251,6 +2281,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             return true
         }()
 
+        axPrivacy.invalidate()
         axBuilder.clearTables()
         axBuilder.forceNextKeyframe()
         captureManager.retainPlanningFrame(nil)
@@ -2270,6 +2301,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let initialVisible = data["visible"]?.boolValue ?? (anchor != nil)
         stateLock.withLock {
             sessionId = sid
+            // Explicit opt-in by both peers. Old session.start payloads may
+            // include a list of all host features without a negotiation.
+            supportsAXDemand = data["negotiated_capabilities"]?.arrayValue?.contains(.string("ax_on_demand_v1")) == true
             supportsAXRevision = capabilities?.contains(.string("ax_revision_v1")) == true
             supportsAXUnchanged = capabilities?.contains(.string("ax.unchanged_v1")) == true
             hasSpeechHoldV2 = capabilities?.contains(.string("speech_hold_v2")) == true
@@ -2458,6 +2492,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let verification = payload.needsPostActionFrame ? self.captureManager.actionBaseline(cmdID: payload.cmdId) : nil
             defer { self.axObserverMonitor.setActionTargetElement(nil) }
             var waiter: ActionReceiptWaiter?
+            var probe: AXControlProbe?
             var newlyArmedPhysicalHID = false
             let outcome: CommandExecutionOutcome
             let requiresActuator = payload.requiresActuator
@@ -2478,6 +2513,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     status: .skipped, code: .leasePreempted, heldModifiers: self.modifierTracker.snapshotAIHeldModifiers())
             } else {
                 defer { if requiresActuator { self.modifierTracker.endActuation() } }
+                if payload.mode == .drive, payload.cmds.count == 1, let command = payload.cmds.first,
+                   command.element == nil, command.verb == "click" || command.verb == "scroll",
+                   let pid = verification?.pid, payload.inputCapturePID.map({ $0 == pid }) ?? true,
+                   self.stateLock.withLock({ self.axDemandLocked.active && !self.voicePrivacy.blocked }),
+                   !PrivacyPolicy.desktopUnavailable() {
+                    self.axActivity.record { $0.localChecks += 1 }
+                    probe = AXControlProbe.arm(command, pid: pid, builder: self.axBuilder)
+                }
                 // Arm before dispatch to retain synchronous AX changes. Key
                 // holds, live previews and label clicks have separate pacing.
                 if let command = payload.settlingCommand, command.verb != "open", let baseline = verification {
@@ -2496,7 +2539,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                             armedAtMs: SkydiveProtocolConstants.monotonicNowMs(),
                             timeoutMs: ActionSettlerStateMachine.recommendedTimeoutMs(verb: command.verb, isWebArea: web != nil))
                         waiter = ActionReceiptWaiter(frameGen: payload.frameGen, settler: arm, web: web)
-                        self.axObserverMonitor.setActionTargetElement(target?.element)
+                        self.axObserverMonitor.setActionTargetElement(target?.element ?? probe?.target)
                         self.stateLock.withLock { self.activeSettler = waiter }
                     }
                 }
@@ -2645,9 +2688,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     readingFrom: readNext ? payload.frameSeq : nil, owner: opened?.pid ?? payload.inputCapturePID,
                     verification: verification
                 )
-                if outcome.ok, let waiter {
-                    let decision = waiter.wait()
-                    var post = waiter.enrich(outcome.postState, decision: decision)
+                if outcome.ok && (waiter != nil || probe != nil) {
+                    var post = outcome.postState ?? CommandPostState()
+                    if let waiter { post = waiter.enrich(outcome.postState, decision: waiter.wait()) }
+                    if let probe, self.commandExecutor.currentCancellationGeneration() == enqueueGen,
+                       self.stateLock.withLock({ self.sessionId == originalSession && !self.voicePrivacy.blocked }),
+                       NSWorkspace.shared.frontmostApplication?.processIdentifier == verification?.pid,
+                       !PrivacyPolicy.desktopUnavailable(), probe.changed() == true {
+                        self.axActivity.record { $0.localChanges += 1 }
+                        post.valueChanged = true
+                    }
                     if let seq = post.settledFrameSeq.flatMap(UInt32.init(exactly:)) {
                         switch self.socketClient.resolveOrPinSettledVideoFrame(seq: seq) {
                         case .alreadyTransmitted, .promoted: break
@@ -2734,8 +2784,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     private func syncAXObserverForActivityState(frontmostPID: pid_t? = nil) {
-        let shouldObserve = stateLock.withLock { () -> Bool in
+        let (shouldObserve, wasObserving) = stateLock.withLock {
             let active = shouldObserveAXLocked()
+            let hadAnchor = axObservations.latest != nil
             if !active {
                 axObservations.reset()
                 axScheduledGeneration &+= 1
@@ -2744,14 +2795,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 axScheduledIsDelayed = false
                 axScanScheduled = false
             }
-            return active
+            return (active, hadAnchor)
         }
+        if wasObserving && !shouldObserve { axActivity.report() }
         if shouldObserve {
             let pid = frontmostPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
             if let pid, pid > 0, pid != getpid() {
                 axObserverMonitor.observe(pid: pid)
             }
         } else {
+            axPrivacy.invalidate()
             axObserverMonitor.detachObserver()
             axQueue.async { [weak self] in
                 self?.axBuilder.restoreActivatedAXAttributes()
@@ -2769,7 +2822,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if !force && takeover.isInQuietWait(tracker: inputTap.quietTracker, now: SkydiveProtocolConstants.monotonicNowMs()) {
             return
         }
-        scanAX(request, force: force)
+        scanAX(request, reason: force ? .inspect : .frame)
     }
 
     // The observer thread never walks AX. Collapse bursts into one outstanding
@@ -2801,7 +2854,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let elapsedMs = lastScanMs > 0 ? max(0.0, now - lastScanMs) : Self.minEventAXRescanIntervalMs
         let cooldownRemaining = max(0, Int(ceil(Self.minEventAXRescanIntervalMs - elapsedMs)))
         let delayMs = max(baseDelay, cooldownRemaining)
-        scanAX(request, force: false, delayMs: delayMs)
+        scanAX(request, reason: .event, delayMs: delayMs)
     }
 
     private func checkAXCoverage() {
@@ -2821,21 +2874,30 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let request = stateLock.withLock { () -> AXObservationQueue.Request? in
             guard isStarted, supportsAXRevision, !voicePrivacy.blocked,
                   (!Self.isTerminalTurnState(taskState) && taskState != .listening && taskState != .paused) || isMicStreaming,
-                  let request = axObservations.latest, !request.target.background else { return nil }
+                  let request = axObservations.latest, !request.target.background,
+                  !axDemandLocked.active else { return nil }
             let interval = axObserverMonitor.coverageComplete(for: request.target.pid) ? 2000.0 : 500.0
             guard now - axObservations.lastScanMs >= interval else { return nil }
             return request
         }
-        if let request { scanAX(request, force: false) }
+        if let request { scanAX(request, reason: .coverage) }
     }
 
-    private func scanAX(_ request: AXObservationQueue.Request, force: Bool, delayMs: Int = 0) {
+    private func scanAX(_ request: AXObservationQueue.Request, reason: AXDemand.Reason,
+                        delayMs: Int = 0, requestID: String? = nil) {
+        let force = reason == .inspect || reason == .explicit
         let itemToSchedule: DispatchWorkItem? = stateLock.withLock { () -> DispatchWorkItem? in
-            guard shouldObserveAXLocked() else { return nil }
+            guard shouldObserveAXLocked(),
+                  axDemandLocked.allows(reason, background: request.target.background) else { return nil }
+            axActivity.record { $0.requests[reason, default: 0] += 1 }
             if force && axObservations.shouldScan(request) { axForceSequence = request.frameSeq }
             if axScanScheduled {
                 // Allow an urgent forced scan (delay 0) to preempt a pending cooldown-delayed scan.
-                guard force && delayMs == 0 && axScheduledIsDelayed else { return nil }
+                guard force && delayMs == 0 && (axScheduledIsDelayed || axDemandLocked.active) else {
+                    axActivity.record { $0.coalesced += 1 }
+                    return nil
+                }
+                axActivity.record { $0.coalesced += 1 }
                 axScheduledWorkItem?.cancel()
                 axScheduledWorkItem = nil
                 axScheduledIsDelayed = false
@@ -2843,7 +2905,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             axScheduledGeneration &+= 1
             let expectedGeneration = axScheduledGeneration
             let item = DispatchWorkItem { [weak self] in
-                self?.runNextAXScan(expectedGeneration: expectedGeneration)
+                self?.runNextAXScan(expectedGeneration: expectedGeneration, requested: request,
+                                    reason: reason, requestID: requestID)
             }
             axScanScheduled = true
             axScheduledWorkItem = item
@@ -2858,7 +2921,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
-    private func runNextAXScan(expectedGeneration: UInt64) {
+    private func runNextAXScan(expectedGeneration: UInt64, requested: AXObservationQueue.Request? = nil,
+                               reason: AXDemand.Reason = .frame, requestID: String? = nil) {
         let started = SkydiveProtocolConstants.monotonicNowMs()
         let next = stateLock.withLock { () -> (AXObservationQueue.Request, Bool, Int64)? in
             guard axScheduledGeneration == expectedGeneration else { return nil }
@@ -2866,13 +2930,18 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             axScheduledWorkItem = nil
             axScheduledIsDelayed = false
             defer { axForceSequence = nil }
-            guard shouldObserveAXLocked(nowMs: started), let request = axObservations.beginScan(at: started) else { return nil }
+            guard shouldObserveAXLocked(nowMs: started), let current = axObservations.latest,
+                  axDemandLocked.allows(reason, background: current.target.background),
+                  axDemandLocked.accepts(current, requested: requested),
+                  let request = axObservations.beginScan(at: started) else { return nil }
             axScanID &+= 1
             return (request, axForceSequence == request.frameSeq, axScanID)
         }
         guard let (request, force, scanID) = next,
               captureManager.acceptsCapture(request.captureMs) else { return }
         let target = request.target
+        axActivity.record { $0.starts[reason, default: 0] += 1 }
+        var published = false
         var duplicate: AXSnapshotResult?
         let snapshot = axBuilder.captureFrontmostSnapshot(
             frameSeq: request.frameSeq,
@@ -2886,6 +2955,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
         )
         let finished = SkydiveProtocolConstants.monotonicNowMs()
+        defer {
+            axActivity.record {
+                $0.wallMs += finished - started
+                $0.elements += (snapshot ?? duplicate)?.elements.count ?? 0
+                if duplicate != nil { $0.duplicates += 1 }
+                else if published { $0.published += 1 }
+                else { $0.discarded += 1 }
+            }
+        }
         guard snapshot != nil || duplicate != nil, !PrivacyPolicy.desktopUnavailable() else { return }
         captureManager.publishAX(ifCurrent: target) {
             guard let table = snapshot ?? duplicate else { return }
@@ -2916,7 +2994,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
             var data = table.toJSONObject()
             data["scan"] = proof.1
-            if !self.socketClient.sendAXElements(data) {
+            if let requestID { data["request_id"] = .string(requestID) }
+            published = self.socketClient.sendAXElements(data)
+            if !published {
                 self.axBuilder.forceNextKeyframe()
             }
         }
@@ -3022,9 +3102,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let seq = payload.axFrameSeq, payload.tier == .standard, payload.readLabels != true,
            let request = stateLock.withLock({ currentMode == .drive ? axObservations.rescan(frameSeq: seq) : nil }),
            let id = UInt32(exactly: seq), captureManager.observationTarget(for: id) == request.target {
-            scanAX(request, force: true)
+            let demand = stateLock.withLock { axDemandLocked.active }
+            if demand && (payload.requestId.isEmpty || payload.requestId.utf8.count > 128) { return }
+            scanAX(request, reason: .explicit, requestID: demand ? payload.requestId : nil)
             return
         }
+        // A rejected structural request is not a request for another image.
+        if payload.axFrameSeq != nil && stateLock.withLock({ axDemandLocked.active }) { return }
         let rect: CGRect?
         if let arr = payload.rect, arr.count >= 4 {
             rect = CGRect(x: arr[0], y: arr[1], width: arr[2], height: arr[3])
@@ -3071,6 +3155,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             return true
         }
         guard changed else { return }
+        axPrivacy.invalidate()
         retireSpeechForTargetChange()
         cancelPendingConfirmIfAny()
         releaseHeldInputsAtTurnBoundary()

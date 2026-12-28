@@ -64,7 +64,11 @@ import {
   isControlText,
 } from "./exact-control.js";
 import { parseLiveCommand } from "./grammar.js";
-import { planExplicitScroll, sameScrollSurface } from "./explicit-scroll.js";
+import {
+  explicitScrollDirection,
+  planExplicitScroll,
+  sameScrollSurface,
+} from "./explicit-scroll.js";
 import type { LiveMetrics } from "./metrics.js";
 import { LIVE_PARAMS } from "./params.js";
 import type {
@@ -73,6 +77,7 @@ import type {
   LiveCommand,
   LiveExecutor,
   LiveFrame,
+  ObservationEvent,
 } from "./types.js";
 
 /**
@@ -376,6 +381,10 @@ export interface CompanionExecutorTransport {
 }
 
 export interface CompanionExecutorOptions {
+  readonly onDemandAx?: () => boolean;
+  readonly onAxObservation?: (
+    event: Extract<ObservationEvent, `ax${string}`>,
+  ) => void;
   /** Ephemeral evidence for progress replies. Never added to the action ledger. */
   readonly onVoiceReceipt?: (
     command: LiveCommand,
@@ -1048,6 +1057,24 @@ export class CompanionExecutor implements LiveExecutor {
 
   #latestMeta: MediaFrameMetaData | undefined;
   #latestAx: AxElementsData | undefined;
+  readonly #onDemandAx: () => boolean;
+  readonly #onAxObservation: CompanionExecutorOptions["onAxObservation"];
+  // Count a consulted/decision-bearing table once, regardless of how many
+  // hit tests or safety checks looked at it. Weak keys never retain AX data.
+  readonly #consulted = new WeakSet<AxElementsData>();
+  readonly #effective = new WeakSet<AxElementsData>();
+
+  #useAx(ax: AxElementsData, decision = false): void {
+    if (!this.#consulted.has(ax)) {
+      this.#consulted.add(ax);
+      this.#onAxObservation?.("axTablesConsulted");
+    }
+    if (decision && !this.#effective.has(ax)) {
+      this.#effective.add(ax);
+      this.#onAxObservation?.("axTablesEffective");
+    }
+  }
+
   #actionBasis: { frame: LiveFrame; ax: AxElementsData } | undefined;
   // One-use local binding. Any new observation invalidates the old reference,
   // even if its producer reused frame sequence, table id and element index.
@@ -1140,6 +1167,8 @@ export class CompanionExecutor implements LiveExecutor {
     this.#onCaption = options.onCaption;
     this.#onStatusLabel = options.onStatusLabel;
     this.#metrics = options.metrics;
+    this.#onDemandAx = options.onDemandAx ?? (() => false);
+    this.#onAxObservation = options.onAxObservation;
     this.#logger = options.logger ?? createNoopLogger();
     this.#clock = options.clock ?? Date.now;
     this.#randomId = options.randomId ?? randomUUID;
@@ -1199,6 +1228,83 @@ export class CompanionExecutor implements LiveExecutor {
     { pid: number; current: (frame: LiveFrame | undefined) => boolean }
   >();
 
+  #tableRequest?: { id: string; frame: MediaFrameMetaData; finish: () => void };
+
+  expectsTable(table: AxElementsData) {
+    const pending = this.#tableRequest;
+    return (
+      pending !== undefined &&
+      pending.frame === this.#latestMeta &&
+      pending.id === table.request_id &&
+      pending.frame.seq === table.frame_seq &&
+      pending.frame.capture_pid === table.target_pid &&
+      (pending.frame.capture_bundle_id ?? pending.frame.frontmost_bundle_id) ===
+        table.target_bundle_id
+    );
+  }
+
+  // Only a whole-utterance local shortcut needs structural discovery before
+  // planning. A miss, lost frame or unsupported peer leaves Fast untouched.
+  prepareLocalTable(goal: string, frame: LiveFrame, signal: AbortSignal) {
+    if (
+      !this.#onDemandAx() ||
+      (!explicitScrollDirection(goal) &&
+        !exactControlLabel(goal, this.#latestMeta?.frontmost_app))
+    )
+      return;
+    return this.#requestTable(frame, signal);
+  }
+
+  #requestTable(frame: LiveFrame, signal: AbortSignal) {
+    const meta = this.#latestMeta;
+    if (
+      !this.#onDemandAx() ||
+      this.#targetOs !== "macos" ||
+      this.#getMode() !== "drive" ||
+      signal.aborted ||
+      this.hasPendingConfirmation ||
+      this.hasHeldInput ||
+      !this.#transport.isClientConnected ||
+      this.#isSecureInputActive(frame) ||
+      this.#isScreenCaptureAvailable?.() === false ||
+      !meta?.capture_pid ||
+      isProtectedBundleId(meta.frontmost_bundle_id) ||
+      isProtectedBundleId(meta.capture_bundle_id) ||
+      meta.seq !== frame.companionSeq ||
+      meta.frame_gen !== frame.frameGen ||
+      this.#latestAx?.frame_seq === meta.seq
+    )
+      return;
+    if (this.#tableRequest) return;
+    const id = this.#randomId();
+    // Arm before sending: the in-memory companion can answer synchronously.
+    // Never let a late result become the next command's evidence.
+    return new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        if (this.#tableRequest?.finish === finish)
+          this.#tableRequest = undefined;
+        resolve();
+      };
+      const timer = setTimeout(finish, 80);
+      timer.unref?.();
+      signal.addEventListener("abort", finish, { once: true });
+      this.#tableRequest = { id, frame: meta, finish };
+      if (
+        !this.#transport.sendJson("computer.inspect.request", {
+          request_id: id,
+          tier: "standard",
+          ax_frame_seq: meta.seq,
+        })
+      ) {
+        finish();
+        return;
+      }
+      this.#onAxObservation?.("axTableRequests");
+    });
+  }
+
   prepareScroll(goal: string, frame: LiveFrame, permitted = () => true) {
     const meta = this.#latestMeta,
       ax = this.#latestAx;
@@ -1228,8 +1334,11 @@ export class CompanionExecutor implements LiveExecutor {
       );
     };
     if (!eligible()) return;
+    if (!explicitScrollDirection(goal)) return;
+    this.#useAx(ax);
     const plan = planExplicitScroll(goal, frame, this.#scrollMeta, ax, space);
     if (!plan) return;
+    this.#onAxObservation?.("axLocalPlans");
     this.#localScroll.set(plan.command, {
       pid: meta.capture_pid,
       current: (executionFrame) =>
@@ -1242,18 +1351,37 @@ export class CompanionExecutor implements LiveExecutor {
     });
     return {
       command: plan.command,
-      verified: (after: LiveFrame) =>
-        !!this.#latestMeta &&
-        !!this.#latestAx &&
-        !this.#isSecureInputActive(after) &&
-        this.#isScreenCaptureAvailable?.() !== false &&
-        permitted() &&
-        plan.verified(
-          after,
-          this.#latestMeta,
-          this.#latestAx,
-          this.#scrollMeta === this.#latestMeta,
-        ),
+      requestEvidence: (after: LiveFrame, signal: AbortSignal) =>
+        permitted() ? this.#requestTable(after, signal) : undefined,
+      verified: (after: LiveFrame) => {
+        // A luma shift cannot extend a pre-action window binding. In demand
+        // mode the only valid post-action geometry is the requested table.
+        if (
+          this.#onDemandAx() &&
+          (this.#latestAx === ax ||
+            this.#latestAx?.frame_seq !== after.companionSeq)
+        )
+          return false;
+        if (this.#latestAx) this.#useAx(this.#latestAx);
+        const ok =
+          !!this.#latestMeta &&
+          !!this.#latestAx &&
+          !this.#isSecureInputActive(after) &&
+          this.#isScreenCaptureAvailable?.() !== false &&
+          permitted() &&
+          plan.verified(
+            after,
+            this.#latestMeta,
+            this.#latestAx,
+            this.#scrollMeta === this.#latestMeta,
+          );
+        if (ok && this.#latestAx) {
+          this.#useAx(ax, true);
+          this.#useAx(this.#latestAx, true);
+          this.#onAxObservation?.("axLocalConfirmed");
+        }
+        return ok;
+      },
     };
   }
 
@@ -1410,6 +1538,10 @@ export class CompanionExecutor implements LiveExecutor {
     }
     if (this.#scrollMeta && !sameScrollSurface(this.#scrollMeta, meta))
       this.#scrollMeta = undefined;
+    this.#tableRequest?.finish();
+    // Retain the original basis only for a possible safety veto. Never map
+    // the old table onto a fresh (even pixel-identical) companion sequence.
+    if (this.#onDemandAx()) this.invalidateAx();
     this.#latestMeta = meta;
     if (
       this.#latestAx &&
@@ -1443,6 +1575,8 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onAxElements(ax: AxElementsData): void {
+    if (this.#onDemandAx() && !this.expectsTable(ax)) return;
+    this.#tableRequest?.finish();
     this.#controlBinding = undefined;
     if (isProtectedBundleId(ax.target_bundle_id)) return;
     const sanitized = sanitizeAxElements(ax);
@@ -1490,6 +1624,7 @@ export class CompanionExecutor implements LiveExecutor {
     const meta = this.#latestMeta,
       ax = this.captureCoalescedClickBaseline(frame)?.ax;
     if (!meta || !ax) return;
+    this.#useAx(ax);
     const control = exactControl(name, frame, meta, ax);
     if (!control) return;
     const [left, top, w, h] = control.bounds;
@@ -1524,6 +1659,7 @@ export class CompanionExecutor implements LiveExecutor {
       ? { ...parseLiveCommand("done")!, exactControl: binding }
       : boundClick;
     if (!alreadySelected) this.#controlBinding = binding;
+    this.#onAxObservation?.("axLocalPlans");
     // Only a still-bound, safe observation can be pending. A different
     // window, task epoch or permission state must never be retried.
     const evidence = (after: LiveFrame) => {
@@ -1557,6 +1693,7 @@ export class CompanionExecutor implements LiveExecutor {
         fresh.target_bundle_id !== ax.target_bundle_id
       )
         return "invalid";
+      this.#useAx(fresh);
       return controlEvidence(control, frame, ax, after, next, fresh);
     };
     return {
@@ -1565,6 +1702,14 @@ export class CompanionExecutor implements LiveExecutor {
         latest: () => LiveFrame | undefined,
         signal: AbortSignal,
       ) => {
+        if (this.#onDemandAx()) {
+          const after = latest();
+          if (after && evidence(after) === "waiting") {
+            const wait = this.#requestTable(after, signal);
+            if (wait) await wait;
+          }
+          return;
+        }
         // A burst of paint events must not exhaust the navigation budget
         // before the destination arrives. Read early, inspect only on timeout.
         const schedule =
@@ -1597,7 +1742,13 @@ export class CompanionExecutor implements LiveExecutor {
           }
         }
       },
-      verified: (after: LiveFrame) => evidence(after) === "confirmed",
+      verified: (after: LiveFrame) => {
+        if (evidence(after) !== "confirmed") return false;
+        this.#useAx(ax, true);
+        if (this.#latestAx) this.#useAx(this.#latestAx, true);
+        this.#onAxObservation?.("axLocalConfirmed");
+        return true;
+      },
     };
   }
 
@@ -2185,6 +2336,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   invalidateAx(): void {
+    this.#tableRequest?.finish();
     this.#controlBinding = undefined;
     this.#latestAx = undefined;
     this.#verifiedAxFrameSeq = undefined;
@@ -2756,6 +2908,10 @@ export class CompanionExecutor implements LiveExecutor {
         built.preDownTarget.gy,
       )
     ) {
+      this.#onAxObservation?.("axTargetSwaps");
+      if (frame && this.#actionBasis?.frame === frame)
+        this.#useAx(this.#actionBasis.ax, true);
+      if (this.#latestAx) this.#useAx(this.#latestAx, true);
       this.#logger.warn("skydive.live.target_swap_blocked", {
         verb: cmd.verb,
         frame_seq: frame?.companionSeq,
@@ -3180,6 +3336,7 @@ export class CompanionExecutor implements LiveExecutor {
         if (
           gotFresh &&
           !signal.aborted &&
+          !this.#onDemandAx() &&
           this.#everReceivedAx &&
           newBundleId &&
           newBundleId !== preOpenBundleId &&
@@ -4810,6 +4967,7 @@ export class CompanionExecutor implements LiveExecutor {
     if (!seqAligned) {
       return undefined;
     }
+    this.#useAx(ax);
     // Keep the native action bound to the control, not its text descendant.
     const owner = binding
       ? ax.elements.find(
@@ -5315,6 +5473,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   #flushAllMetaAndAxWaiters(): void {
+    this.#tableRequest?.finish();
     for (const waiter of this.#frameMetaWaiters) {
       clearTimeout(waiter.timer);
       waiter.cleanupAbort();
@@ -5658,9 +5817,12 @@ export class CompanionExecutor implements LiveExecutor {
     const hitObserved =
       pt !== undefined ? this.#resolveRawAxElementAt(pt[0], pt[1]) : undefined;
     const focusedEditable =
-      pt === undefined
+      pt === undefined &&
+      (!this.#onDemandAx() ||
+        this.#latestAx?.frame_seq === this.#latestMeta?.seq)
         ? this.#latestAx?.elements.find((e) => e.is_focused_editable === true)
         : undefined;
+    if (focusedEditable && this.#latestAx) this.#useAx(this.#latestAx);
     const targetElement = hitClickable ?? focusedEditable;
     const observedTargetElement = hitObserved ?? targetElement;
 
@@ -5706,6 +5868,7 @@ export class CompanionExecutor implements LiveExecutor {
     const meta = this.#latestMeta;
     if (!ax || this.#isSecureInputActive()) return undefined;
     if (meta && ax.frame_seq !== meta.seq) return undefined;
+    this.#useAx(ax);
     let best:
       | { readonly el: AxElementEntry; readonly area: number }
       | undefined;

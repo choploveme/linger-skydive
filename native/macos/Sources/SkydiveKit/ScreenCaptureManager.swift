@@ -1388,6 +1388,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var pendingPeek: (id: CGDirectDisplayID, request: String)?
     private var peekCursorDisplay: CGDirectDisplayID?
     var secureRectsProvider: (@Sendable () -> [CGRect])?
+    // Called only after privacy preflight, off the main thread and outside
+    // capture locks. The returned fence must still be valid after encoding.
+    var prepareSecureRects: (@Sendable (pid_t, AXWindowAccess) -> (@Sendable () -> Bool)?)?
     private var latestCGImage: CGImage?
     private var labelAnchor: LabelAnchor?
     private var preparationID: UUID?
@@ -4483,6 +4486,12 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         #if SKYDIVE_VOICE_LAB
         let rasterStarted = SkydiveProtocolConstants.monotonicNowMs()
         #endif
+        var maskFence: (@Sendable () -> Bool)?
+        if let pid = frontInfo.pid, let prepareSecureRects,
+           let access = stateLock.withLock({ captureMode == .drive ? snapshotSource?.windowAccess : nil }) {
+            guard let fence = prepareSecureRects(pid, access) else { return }
+            maskFence = fence
+        }
         let quality = Self.jpegQuality(tier)
         guard let original = frameImage(pixelBuffer),
               let rawImage = CaptureRedaction.masking(original, in: displayRect,
@@ -4561,6 +4570,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             guard front.pid == frontInfo.pid, captureAllowed(frontBundle: front.bundleID),
                   PermissionsManager.cachedScreenCaptureAccess() else { return }
         }
+        guard maskFence?() != false else { return }
         guard privacyPolicy.evaluate(frontmostBundleID: frontInfo.bundleID) == .allowed else {
             _ = captureAllowed(frontBundle: frontInfo.bundleID)
             return

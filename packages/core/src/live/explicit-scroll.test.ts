@@ -50,6 +50,7 @@ function harness(
     stop?: boolean;
     screen?: boolean;
     privacy?: boolean;
+    demand?: "full" | "no-post";
   } = {},
 ) {
   let now = 1700000000000;
@@ -57,17 +58,31 @@ function harness(
   const frames = new LiveFrameStore({ clock });
   const calls = { fast: 0, slow: 0 };
   const sent: ComputerCommandsData[] = [];
+  const lookups: number[] = [];
+  const events: string[] = [];
   const executor = new CompanionExecutor({
     targetOs: "macos",
     getCoordinateSpace: () => "norm1000",
     getMode: () => "drive",
     getSessionId: () => "scroll-test",
+    onDemandAx: () => !!options.demand,
+    onAxObservation: (event) => events.push(event),
     clock,
     isScreenCaptureAvailable: () => options.screen !== false,
     isSecureInputActive: () => !!options.privacy,
     transport: {
       isClientConnected: true,
       sendJson<T extends object>(type: string, data: T) {
+        if (type === "computer.inspect.request" && options.demand) {
+          const { ax_frame_seq: seq, request_id } = data as {
+            ax_frame_seq: number;
+            request_id: string;
+          };
+          lookups.push(seq);
+          if (seq > 1 && options.demand === "no-post") return false;
+          publishTable(seq, request_id);
+          return true;
+        }
         if (type !== "computer.commands") return true;
         const payload = data as unknown as ComputerCommandsData;
         const scroll = payload.cmds[0]?.verb === "scroll";
@@ -122,17 +137,7 @@ function harness(
       ...(seq > 1 ? options.after : {}),
     };
     executor.onFrameMeta(meta);
-    if (publish)
-      executor.onAxElements({
-        frame_seq: seq,
-        table_id: "t" + seq,
-        target_pid: 42,
-        target_bundle_id: bundle,
-        truncated: false,
-        elements,
-        ...options.ax,
-        ...(seq > 1 ? options.afterAx : {}),
-      });
+    if (publish && !options.demand) publishTable(seq);
     let image: Uint8Array = Uint8Array.of(1, seq, 3);
     if (options.textureShift !== undefined) {
       const width = meta.width,
@@ -148,6 +153,19 @@ function harness(
       image = jpegJs.encode({ width, height, data }, 85).data;
     }
     return frames.ingestCompanionFrame(meta, image).frame;
+  }
+  function publishTable(seq: number, request_id?: string) {
+    executor.onAxElements({
+      request_id,
+      frame_seq: seq,
+      table_id: "t" + seq,
+      target_pid: 42,
+      target_bundle_id: bundle,
+      truncated: false,
+      elements,
+      ...options.ax,
+      ...(seq > 1 ? options.afterAx : {}),
+    });
   }
   const first = present(1);
   const loop = new LiveLoop({
@@ -191,6 +209,8 @@ function harness(
     loop,
     calls,
     sent,
+    events,
+    lookups,
     advance: (ms: number) => {
       now += ms;
     },
@@ -202,6 +222,25 @@ function harness(
 }
 
 describe("explicit wheel gesture", () => {
+  it.each(["full", "no-post"] as const)(
+    "needs independent post-scroll evidence in demand mode (%s)",
+    async (demand) => {
+      const h = harness({ demand });
+      try {
+        const result = await h.loop.submitTask("scroll down", "voice");
+        expect(result.status).toBe(demand === "full" ? "completed" : "paused");
+        expect(h.lookups).toEqual([1, 2]);
+        expect(h.sent).toHaveLength(1);
+        expect(h.events.filter((e) => e === "axTablesEffective")).toHaveLength(
+          demand === "full" ? 2 : 0,
+        );
+        expect(h.events.includes("axLocalConfirmed")).toBe(demand === "full");
+      } finally {
+        await h.close();
+      }
+    },
+  );
+
   it.each([
     ["再往下滑。", 0, 9, 0, 144],
     ["向上滑动", 0, -9, 0, -144],

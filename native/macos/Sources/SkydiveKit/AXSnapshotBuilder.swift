@@ -1052,6 +1052,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     private let maxCachedTables = 12
     private var stableIDMapper = AXStableIDMapper()
     private var forceNextKeyframeFlag = false
+    private let activationLock = NSLock()
     private let attributeLifecycle: AXAttributeLifecycle
 
     public convenience init(privacyPolicy: PrivacyPolicy) {
@@ -1076,7 +1077,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     /// that Skydive itself flipped from `false` to `true`, leaving external
     /// screen-reader state (e.g. VoiceOver) untouched.
     public func restoreActivatedAXAttributes(exceptPID: pid_t? = nil) {
-        attributeLifecycle.restoreAll(exceptPID: exceptPID)
+        activationLock.withLock { attributeLifecycle.restoreAll(exceptPID: exceptPID) }
     }
 
     /// Forces the next AX snapshot to start a fresh keyframe chain (e.g. on thread rotation or app switch).
@@ -1084,6 +1085,94 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         lock.withLock {
             forceNextKeyframeFlag = true
         }
+    }
+
+    // Capture and the serial table queue share Chromium activation. Serialize
+    // only setup/restore, never an entire window walk or local control read.
+    private func prepareApplication(pid: pid_t, access: AXWindowAccess) -> AXUIElement {
+        activationLock.lock()
+        defer { activationLock.unlock() }
+        let restricted = access.requiresWindow(for: pid)
+        attributeLifecycle.restoreAll(exceptPID: pid)
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.15)
+        // Temporarily enable Chromium/Electron accessibility trees only when not
+        // already active; restore back to false once the task/observation ends so
+        // Electron renderers do not remain permanently in VoiceOver DOM-sync mode.
+        attributeLifecycle.activateIfNeeded(pid: pid, appElement: appElement)
+
+        // A window-only walk can leave Chromium's web area dormant. Read the
+        // application role first so its renderer can publish page controls.
+        _ = copyStringAttribute(appElement, kAXRoleAttribute as CFString)
+        // WebKit exposes only the window decorations until the first focus
+        // query. Discard the reference and never read the field's contents.
+        if !restricted { _ = copyElementAttribute(appElement, kAXFocusedUIElementAttribute as CFString) }
+
+        return appElement
+    }
+
+    private func permittedRoots(_ appElement: AXUIElement, pid: pid_t, access: AXWindowAccess) -> [AXUIElement] {
+        access.roots(
+            pid: pid, application: appElement,
+            focused: copyElementAttribute(appElement, kAXFocusedWindowAttribute as CFString),
+            main: copyElementAttribute(appElement, kAXMainWindowAttribute as CFString),
+            windows: copyElementArrayAttribute(appElement, kAXWindowsAttribute as CFString) ?? [],
+            windowID: { access.ownedWindowID(of: $0, pid: pid) }
+        )
+    }
+
+    /// Independent redaction pass. No names, values, selection, web content or
+    /// actionable handles leave this walk. Failure never clears an older mask.
+    func discoverSecureRects(pid: pid_t, access: AXWindowAccess) -> [CGRect]? {
+        guard access == currentWindowAccess, access.allowsProcess(pid), AXIsProcessTrusted(),
+              !PrivacyPolicy.desktopUnavailable() else { return nil }
+        let app = prepareApplication(pid: pid, access: access)
+        let roots = permittedRoots(app, pid: pid, access: access)
+        return secureRects(in: roots, pid: pid, access: access)
+    }
+
+    func secureRects(in roots: [AXUIElement], pid: pid_t, access: AXWindowAccess) -> [CGRect]? {
+        guard !roots.isEmpty, access == currentWindowAccess, access.allowsProcess(pid) else { return nil }
+        var rects: [CGRect] = []
+        var seen = Set<AXUIElement>()
+        for root in roots {
+            var pending = [(root, 0)]
+            var incomplete = false
+            while let (element, depth) = pending.popLast() {
+                guard currentWindowAccess == access else { return nil }
+                if seen.contains(element) { continue }
+                if seen.count >= 1200 || depth > AXTraversal.maxDepth { incomplete = true; break }
+                seen.insert(element)
+                var owner: pid_t = 0
+                guard AXUIElementGetPid(element, &owner) == .success, owner == pid,
+                      access.permits(element, pid: pid) else { incomplete = true; break }
+                AXUIElementSetMessagingTimeout(element, 0.08)
+                let fields = attributes(of: element, [kAXRoleAttribute, kAXSubroleAttribute, kAXChildrenAttribute])
+                guard let role = fields[0] as? String, !role.isEmpty else { incomplete = true; break }
+                if AXSecurityFilter.isSecureNode(role: role, subrole: fields[1] as? String) {
+                    let b = elementBounds(element)
+                    let rect = CGRect(x: b[0], y: b[1], width: b[2], height: b[3])
+                    if rect.isEmpty { incomplete = true; break }
+                    rects.append(rect)
+                    continue
+                }
+                if let children = fields[2] as? [AXUIElement] {
+                    guard children.count + pending.count <= 1200 else { incomplete = true; break }
+                    pending.append(contentsOf: children.map { ($0, depth + 1) })
+                } else if let error = fields[2], CFGetTypeID(error) == AXValueGetTypeID() {
+                    var code = AXError.failure
+                    guard AXValueGetValue(error as! AXValue, .axError, &code),
+                          code == .attributeUnsupported || code == .noValue else { incomplete = true; break }
+                } else { incomplete = true; break }
+            }
+            if incomplete {
+                let b = elementBounds(root)
+                let window = CGRect(x: b[0], y: b[1], width: b[2], height: b[3])
+                guard !window.isEmpty else { return nil }
+                rects.append(window)
+            }
+        }
+        return currentWindowAccess == access ? rects : nil
     }
 
     public func captureFrontmostSnapshot(
@@ -1116,28 +1205,8 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             return tableRevision
         }
         let restricted = access.requiresWindow(for: pid)
-        attributeLifecycle.restoreAll(exceptPID: pid)
-        let appElement = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appElement, 0.15)
-        // Temporarily enable Chromium/Electron accessibility trees only when not
-        // already active; restore back to false once the task/observation ends so
-        // Electron renderers do not remain permanently in VoiceOver DOM-sync mode.
-        attributeLifecycle.activateIfNeeded(pid: pid, appElement: appElement)
-
-        // A window-only walk can leave Chromium's web area dormant. Read the
-        // application role first so its renderer can publish page controls.
-        _ = copyStringAttribute(appElement, kAXRoleAttribute as CFString)
-        // WebKit exposes only the window decorations until the first focus
-        // query. Discard the reference and never read the field's contents.
-        if !restricted { _ = copyElementAttribute(appElement, kAXFocusedUIElementAttribute as CFString) }
-
-        let rootElements = access.roots(
-            pid: pid, application: appElement,
-            focused: copyElementAttribute(appElement, kAXFocusedWindowAttribute as CFString),
-            main: copyElementAttribute(appElement, kAXMainWindowAttribute as CFString),
-            windows: copyElementArrayAttribute(appElement, kAXWindowsAttribute as CFString) ?? [],
-            windowID: { access.ownedWindowID(of: $0, pid: pid) }
-        )
+        let appElement = prepareApplication(pid: pid, access: access)
+        let rootElements = permittedRoots(appElement, pid: pid, access: access)
         guard !rootElements.isEmpty else { return nil }
 
         var candidates: [CandidateNode] = []

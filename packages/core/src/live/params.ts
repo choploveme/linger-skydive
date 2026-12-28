@@ -6,6 +6,10 @@
 import { DEFAULT_FULL_DUPLEX_TUNING as T } from "../engine/full-duplex-tuning.js";
 
 export interface LiveParams {
+  /** Optional fixed AX labels in the Fast prompt, independent of actuation. */
+  readonly fastAxHints: boolean;
+  /** Negotiate demand-driven tables with macOS drive companions. */
+  readonly macosAxOnDemand: boolean;
   readonly fastMaxTokens: number;
   readonly fastTemperature: number;
   readonly slowMaxTokens: number;
@@ -123,6 +127,9 @@ export interface LiveParams {
 }
 
 export const LIVE_PARAMS: LiveParams = Object.freeze({
+  fastAxHints: false,
+  // Roll out only to pilots until native redaction and IPC cost are verified.
+  macosAxOnDemand: process.env.SKYDIVE_AX_ON_DEMAND === "1",
   fastMaxTokens: T.actionMaxTokens,
   fastTemperature: T.fastTemperature,
   slowMaxTokens: T.reflectMaxTokens,
