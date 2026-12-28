@@ -197,7 +197,12 @@ describe("admitted observations", () => {
       second = frame(2);
     store.record(first, meta(1));
     const original = table(1);
+    const elements = original.elements;
+    const readElements = vi.fn(() => elements);
+    Object.defineProperty(original, "elements", { get: readElements });
     store.recordAx(original);
+    expect(readElements).not.toHaveBeenCalled();
+    expect(store.hint(first, 0)).toContain("editable focused");
     store.record(second, meta(2));
     expect(store.hint(second, 0)).toBeUndefined();
     const proof = {
@@ -211,11 +216,38 @@ describe("admitted observations", () => {
     expect(store.verify(proof)).toBe(true);
     expect(store.hint(second, 0)).toContain("editable focused");
     expect(original.frame_seq).toBe(1);
+    expect(readElements).toHaveBeenCalledTimes(1);
+    // A newer scan id anchored to the old frame must not roll verification back.
+    expect(store.recordAx(table(3))).toBe(false);
+    expect(store.hint(second, 0)).toContain("editable focused");
     expect(store.verify(proof)).toBe(false);
     expect(store.invalidate({ ...proof, ax_generation: 2 })).toBe(true);
+    expect(store.hint(second, 0)).toBeUndefined();
     expect(store.verify({ ...proof, scan: { ...proof.scan, id: 3 } })).toBe(
       false,
     );
+  });
+  it("rejects AX scans crossing completion and accepts a verified repeat without rescanning", () => {
+    const store = new ObservationStore(() => 1100);
+    const repeat = { ...frame(2, 1), captureMonotonicMs: 120 };
+    store.record(frame(1), meta(1));
+    store.record(repeat, meta(2));
+    const original = table(1);
+    store.recordAx(original);
+    const boundary = { completedMonotonicMs: 115 };
+    expect(store.hint(repeat, 0, boundary)).toBeUndefined();
+    expect(
+      store.verify({
+        ...original,
+        frame_seq: 2,
+        scan: { ...original.scan!, id: 2, started_ms: 121, finished_ms: 125 },
+      }),
+    ).toBe(true);
+    expect(store.hint(repeat, 1200, boundary)).toContain("editable focused");
+    expect(
+      store.hint(repeat, 0, { ...boundary, settledFrameSeq: 3 }),
+    ).toBeUndefined();
+    expect(original.frame_seq).toBe(1);
   });
   it("freezes an admitted frame and bounded AX facts for a real Fast step, then runs without AX", async () => {
     const store = new ObservationStore(() => 1100);

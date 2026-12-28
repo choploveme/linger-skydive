@@ -5,7 +5,7 @@ export function hostMonotonicClock(clock: LiveClock = Date.now): LiveClock {
   return clock === Date.now ? () => performance.now() : clock;
 }
 
-type ActionBoundary = Pick<
+export type ActionBoundary = Pick<
   LiveActionResult,
   "completedMonotonicMs" | "settledFrameSeq"
 >;

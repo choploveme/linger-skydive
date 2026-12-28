@@ -9,7 +9,11 @@
  * prefill.
  */
 import type { ObservationStore } from "./observation-store.js";
-import { capturedAfterAction, hostMonotonicClock } from "./observation-time.js";
+import {
+  capturedAfterAction,
+  hostMonotonicClock,
+  type ActionBoundary,
+} from "./observation-time.js";
 import type { VisionCandidate } from "./vision-queue.js";
 import { randomUUID } from "node:crypto";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
@@ -146,11 +150,27 @@ export type LiveSampleMotionFn = (
   maxFrames?: number,
 ) => LiveFrame[] | Promise<LiveFrame[]>;
 
+// Optional hooks for consumers that compare observations across an action.
+// The default store keeps no model-input or dispatch history.
+type LoopObservations = ObservationStore & {
+  resetTask?(): void;
+  recordModelInput?(
+    frame: LiveFrame | undefined,
+    gear: "fast" | "slow",
+    afterActionMs: number,
+  ): number | undefined;
+  beginAction?(
+    basis: LiveFrame | undefined,
+    modelInputId?: number,
+  ): number | undefined;
+  finishAction?(id: number | undefined, result: LiveActionResult): void;
+};
+
 export interface LiveLoopOptions {
   readonly model: LiveModel;
   readonly executor: LiveExecutor;
   readonly frames: LiveFrameSource;
-  readonly observations?: ObservationStore;
+  readonly observations?: LoopObservations;
   readonly os?: LiveTargetOs;
   readonly customInstructions?: string;
   readonly systemPrompt?: string;
@@ -519,7 +539,7 @@ export class LiveLoop {
   #model: LiveModel;
   readonly #executor: LiveExecutor;
   readonly #frames: LiveFrameSource;
-  readonly #observations: ObservationStore | undefined;
+  readonly #observations: LoopObservations | undefined;
   readonly #params: LiveParams;
   readonly #ledger: LiveLedger;
   readonly #history: LiveHistory;
@@ -2054,7 +2074,7 @@ export class LiveLoop {
     this.#lastLiveSpeechCueAt = Number.NEGATIVE_INFINITY;
     this.#lastPassiveAudioCueAt = Number.NEGATIVE_INFINITY;
     this.#currentTaskStep = 0;
-    this.#observations?.resetTask();
+    this.#observations?.resetTask?.();
     this.#activeOnsetAnchor = undefined;
     this.#onsetAnchorTracker.clearCurrentAnchor();
     this.#hasPendingLiveSpeech = false;
@@ -2706,6 +2726,7 @@ export class LiveLoop {
       };
     };
     let prevStale = false;
+    let lastBoundary: ActionBoundary | undefined;
     let nextTurnWarnings: string[] = [];
 
     let taskHadAnyGuiAction = false;
@@ -2999,6 +3020,7 @@ export class LiveLoop {
         attachFrames: pendingFrames,
         appendOptions,
         executionFrame,
+        lastBoundary,
         ephemeral: false,
         speculative: false,
         targetGoal: effectiveGoal,
@@ -3256,7 +3278,8 @@ export class LiveLoop {
       }
 
       // Post-action settle + fresh-frame wait (§9.5).
-      if (hasGuiAction) {
+      const lastGui = guiResults.at(-1);
+      if (lastGui) {
         if (
           (succeededGuiResults.length > 0 || stepRes.sawDone) &&
           this.#activeOnsetAnchor !== undefined &&
@@ -3266,13 +3289,14 @@ export class LiveLoop {
           this.#onsetAnchorTracker.clearCurrentAnchor();
         }
         consecutiveWaitSteps = 0;
-        const lastGui = guiResults[guiResults.length - 1]!;
-        const actionEnd = lastGui.finishedAt;
-        const freshAfterTs = lastGui.completedMonotonicMs ?? actionEnd;
+        const { completedMonotonicMs, settledFrameSeq } = lastGui;
+        const freshAfterTs = completedMonotonicMs ?? lastGui.finishedAt;
         const nativeSettled =
-          (lastGui.settledFrameSeq !== undefined &&
-            lastGui.settledFrameSeq > 0) ||
-          lastGui.completedMonotonicMs !== undefined;
+          (settledFrameSeq ?? 0) > 0 || completedMonotonicMs !== undefined;
+        lastBoundary =
+          nativeSettled && lastGui.ok && !lastGui.preempted
+            ? { completedMonotonicMs, settledFrameSeq }
+            : undefined;
         const latestBeforeWait = this.#frames.latest();
         // Activation and display switches deliver the target view as part
         // of the command itself, before the host receives the receipt.
@@ -3752,7 +3776,6 @@ export class LiveLoop {
       // pre-action capture. Legacy frames arriving DURING a command can
       // beat its receipt: warn, but do not pause or replay the action.
       const rejected = prevStale && this.#observations?.latest();
-      const lastGui = guiResults.at(-1);
       if (
         rejected &&
         lastGui &&
@@ -4179,7 +4202,8 @@ export class LiveLoop {
           slowPostFrame !== undefined
             ? this.#frames.getVisionShm?.(slowPostFrame)
             : undefined;
-        this.#observations?.recordModelInput(
+        this.#observations?.beginReview(slowPostFrame);
+        this.#observations?.recordModelInput?.(
           slowPostFrame,
           "slow",
           this.#lastActionFinishedAt,
@@ -4517,6 +4541,7 @@ export class LiveLoop {
     readonly attachFrames: readonly LiveFrame[];
     readonly appendOptions?: LedgerAppendOptions;
     readonly executionFrame: LiveFrame | undefined;
+    readonly lastBoundary?: ActionBoundary;
     readonly localCommand?: LiveCommand;
     readonly ephemeral: boolean;
     readonly speculative: boolean;
@@ -4545,18 +4570,10 @@ export class LiveLoop {
         ? this.#observations?.hint(
             input.executionFrame,
             this.#lastActionFinishedAt,
+            input.lastBoundary,
           )
         : undefined;
     if (axHint) this.#metrics?.recordObservation?.("axHints");
-    // A local command or a crop does not establish a full-screen model input.
-    const observedFrame =
-      !input.localCommand &&
-      input.executionFrame &&
-      (safeFrames.at(-1) === input.executionFrame ||
-        (!input.attachFrames.length &&
-          this.#lastCommittedImageSeq() === input.executionFrame.seq))
-        ? input.executionFrame
-        : undefined;
     let modelInputId: number | undefined;
     const userText = axHint ? input.userText + "\n" + axHint : input.userText;
 
@@ -5113,16 +5130,20 @@ export class LiveLoop {
         )
           break;
 
-        const gui = isLiveGuiCommand(effectiveCmd);
+        const gui =
+          this.#observations?.beginAction && isLiveGuiCommand(effectiveCmd);
         const actionId = gui
-          ? this.#observations?.beginAction(input.executionFrame, modelInputId)
+          ? this.#observations?.beginAction?.(
+              input.executionFrame,
+              modelInputId,
+            )
           : undefined;
         const res = await this.#executor.execute(
           effectiveCmd,
           input.executionFrame,
           signal,
         );
-        if (gui) this.#observations?.finishAction(actionId, res);
+        if (gui) this.#observations?.finishAction?.(actionId, res);
         if (!res.preempted) {
           this.#recordActionFinished(res.finishedAt);
         }
@@ -5307,8 +5328,14 @@ export class LiveLoop {
           sentLedgerEstimate = this.#ledger.estimateTokens();
           sentLedgerEpoch = this.#ledger.prefixEpoch;
         }
-        modelInputId = this.#observations?.recordModelInput(
-          observedFrame,
+        modelInputId = this.#observations?.recordModelInput?.(
+          // A local command or a crop does not establish a full-screen input.
+          input.executionFrame &&
+            (safeFrames.at(-1) === input.executionFrame ||
+              (!input.attachFrames.length &&
+                this.#lastCommittedImageSeq() === input.executionFrame.seq))
+            ? input.executionFrame
+            : undefined,
           "fast",
           this.#lastActionFinishedAt,
         );
