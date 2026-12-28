@@ -128,10 +128,13 @@ limits and error backoff. A successful encode resets the backoff. There is
 no periodic upload of a stationary desktop.
 
 The existing reader owns embeddings. The host accepts a streaming pre-encode
-receipt only for `ready` and the exact image ID. A foreground request can
-join a running upload of the same bytes and session for up to 12 ms. It
-otherwise proceeds through normal image transport. The existing session
-blob cache, inline or SHM fallback and HTTP 409 recovery still apply.
+receipt only for `ready` and the exact image ID (or, on the zero-copy loopback
+`vision_shm://` fast path, a valid `ready` `image_id` without eager Base64
+re-encoding). A foreground request can join a running upload of the same bytes
+and session for up to `visionJoinMaxWaitMs` (default 85 ms, returning
+immediately when the encode completes). It otherwise proceeds through normal
+image transport. The existing session blob cache, inline or SHM fallback and
+HTTP 409 recovery still apply.
 
 The full-duplex runtime snapshot exposes `observations` counters for captures,
 AX publications, verification, invalidation, hints, vision offers, busy

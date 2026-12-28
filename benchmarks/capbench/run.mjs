@@ -941,6 +941,15 @@ async function runSingleTask(browser, task, ctx) {
     const finalCap = await page
       .evaluate(() => globalThis.__CAP)
       .catch(() => ({}));
+    const snap = host?.getFullDuplexRuntimeSnapshot?.();
+    const fastStages = snap?.fastTtft?.stages;
+    const fastStagesP50 = fastStages
+      ? Object.fromEntries(
+          Object.entries(fastStages)
+            .filter(([, v]) => v && typeof v.p50Ms === "number")
+            .map(([k, v]) => [k, v.p50Ms]),
+        )
+      : undefined;
     const wallS = Number(((performance.now() - t0) / 1000).toFixed(2));
     return {
       id: task.id,
@@ -951,6 +960,10 @@ async function runSingleTask(browser, task, ctx) {
       wall_clock_s: wallS,
       steps: stepsTaken,
       step_p50_ms: Number(median(stepLats).toFixed(1)),
+      fast_ttft_p50_ms: snap?.fastTtft?.all?.p50Ms ?? null,
+      ...(fastStagesP50 && Object.keys(fastStagesP50).length > 0
+        ? { fast_stages_p50_ms: fastStagesP50 }
+        : {}),
       ttfa_ms: ttfaMs,
       clicks: finalCap?.clicks ?? 0,
       actions_executed: actionsExecuted,
@@ -1085,6 +1098,24 @@ async function main() {
 
   const totalOk = perTask.filter((r) => r.passed).length;
   const msRows = perTask.filter((r) => r.category === "multi_step");
+  const fastTtftVals = perTask
+    .map((r) => r.fast_ttft_p50_ms)
+    .filter((x) => typeof x === "number" && Number.isFinite(x) && x >= 0);
+  const stageBuckets = Object.create(null);
+  for (const r of perTask) {
+    if (!r.fast_stages_p50_ms) continue;
+    for (const [k, v] of Object.entries(r.fast_stages_p50_ms)) {
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+        (stageBuckets[k] ??= []).push(v);
+      }
+    }
+  }
+  const fastStagesSummary = Object.fromEntries(
+    Object.entries(stageBuckets).map(([k, arr]) => [
+      k,
+      Number(median(arr).toFixed(1)),
+    ]),
+  );
   const report = {
     suite: "skydive_capbench_v0.1",
     runner: "Linger Skydive (LiveSkydiveHost + IPC)",
@@ -1102,6 +1133,12 @@ async function main() {
     step_p50_ms: Number(
       median(perTask.map((r) => r.step_p50_ms).filter((x) => x > 0)).toFixed(1),
     ),
+    ...(fastTtftVals.length > 0
+      ? { fast_ttft_p50_ms: Number(median(fastTtftVals).toFixed(1)) }
+      : {}),
+    ...(Object.keys(fastStagesSummary).length > 0
+      ? { fast_stages_p50_ms: fastStagesSummary }
+      : {}),
     total_input_tokens: perTask.reduce((s, r) => s + r.input_tokens, 0),
     total_output_tokens: perTask.reduce((s, r) => s + r.output_tokens, 0),
     total_parse_errors: perTask.reduce((s, r) => s + r.parse_errors, 0),

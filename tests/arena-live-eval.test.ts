@@ -27,12 +27,14 @@ import {
   buildChatCompletionsUrl,
   classifyCompletionFromSignals,
   computeUncachedTokens,
+  createLiveEvalFetchBridge,
   detectYinFundamentalHz,
   hzToMidiNoteLabel,
   isAllowedLoopbackUrl,
   mapNormalizedToViewport,
   normalizePlaywrightKeyCombo,
   parseModelActions,
+  probeHostFrameDedupCapability,
   resolveVlmEndpointConfig,
   runArenaLiveEval,
   scrubObjectSecrets,
@@ -1491,5 +1493,132 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       baseUrl: "https://api.openai.com/v1",
     });
     expect(overriddenUrl.coordinateSpace).toBeUndefined();
+  });
+
+  it("probes loopback/LAN frameDedup capability and forwards auxiliary gateway endpoints as raw JSON", async () => {
+    const seen: Array<{ method: string; url: string; auth?: string }> = [];
+    const baseFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const hdrs = new Headers(init?.headers);
+      seen.push({
+        method,
+        url,
+        ...(hdrs.get("authorization")
+          ? { auth: hdrs.get("authorization")! }
+          : {}),
+      });
+      if (url.endsWith("/health")) {
+        return new Response(
+          JSON.stringify({ status: "ok", linger_frame_dedup: true }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-linger-frame-dedup": "1",
+            },
+          },
+        );
+      }
+      if (url.endsWith("/v1/loads")) {
+        return new Response(JSON.stringify({ idle: true, in_flight: 0 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v1/vision/preencode")) {
+        return new Response(
+          JSON.stringify({
+            status: "ready",
+            image_id: "0123456789abcdef01234567",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      return new Response("secret-token-leak", { status: 500 });
+    };
+
+    // Public hosts must never be probed.
+    const pubResult = await probeHostFrameDedupCapability({
+      hostBaseUrl: "https://api.openai.com/v1",
+      apiKey: "secret-token-leak",
+      fetchImpl: baseFetch,
+    });
+    expect(pubResult).toBe(false);
+    expect(seen).toHaveLength(0);
+
+    // Private LAN gateway advertising linger_frame_dedup returns true.
+    const lanResult = await probeHostFrameDedupCapability({
+      hostBaseUrl: "http://192.168.10.118:18426/v1",
+      apiKey: "secret-token-leak",
+      fetchImpl: baseFetch,
+    });
+    expect(lanResult).toBe(true);
+    expect(seen[0]).toEqual({
+      method: "GET",
+      url: "http://192.168.10.118:18426/health",
+      auth: "Bearer secret-token-leak",
+    });
+
+    // Bridge forwards /v1/loads and /v1/vision/preencode as raw JSON without
+    // rewriting to /chat/completions or SSE-wrapping.
+    const bridge = createLiveEvalFetchBridge({
+      baseFetch,
+      vlm: {
+        endpointUrl: "http://192.168.10.118:18426/v1/chat/completions",
+        model: "qwen4-35b",
+        apiKey: "secret-token-leak",
+        source: "cli",
+      },
+      hostBaseUrl: "http://192.168.10.118:18426/v1",
+      stepTimeoutMs: 5_000,
+      taskTokenBudget: 100_000,
+      dailyTokenBudget: 1_000_000,
+      secrets: ["secret-token-leak"],
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        uncachedTaskTokensUsed: 0,
+        uncachedDailyTokensUsed: 0,
+        budgetError: null,
+      },
+      onBudgetExceeded: () => {},
+    });
+
+    const loadsRes = await bridge("http://192.168.10.118:18426/v1/loads", {
+      method: "GET",
+    });
+    expect(loadsRes.status).toBe(200);
+    expect(await loadsRes.json()).toEqual({ idle: true, in_flight: 0 });
+
+    const preRes = await bridge(
+      "http://192.168.10.118:18426/v1/vision/preencode",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "qwen4-35b", image_url: "data:..." }),
+      },
+    );
+    expect(preRes.status).toBe(200);
+    expect(await preRes.json()).toEqual({
+      status: "ready",
+      image_id: "0123456789abcdef01234567",
+    });
+
+    // Verify exact URLs were hit (never rewritten to /chat/completions).
+    expect(seen.map((s) => `${s.method} ${s.url}`)).toEqual([
+      "GET http://192.168.10.118:18426/health",
+      "GET http://192.168.10.118:18426/v1/loads",
+      "POST http://192.168.10.118:18426/v1/vision/preencode",
+    ]);
   });
 });

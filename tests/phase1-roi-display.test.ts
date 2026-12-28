@@ -731,6 +731,58 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
         taskGoal: "Check if button exists; do NOT click anything",
       }),
     ).toBe(false);
+    // Grounding wrapper prompts contain conditional refusal boilerplate ("do NOT click anything"),
+    // which must NOT suppress quadrant rescue when the extracted `Target request:` wants a click.
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+        mode: "drive",
+        taskGoal:
+          'Single-screen desktop grounding check: click the exact UI target requested below once, then stop with done. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent".\nTarget request: click the Extensions icon',
+      }),
+    ).toBe(true);
+    // Inner negative-click target, multi-line read-only directives, or live user amendment must still block quadrant rescue.
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+        mode: "drive",
+        taskGoal:
+          'Single-screen desktop grounding check: click once.\nTarget request: Inspect status bar; do NOT click anything',
+      }),
+    ).toBe(false);
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+        mode: "drive",
+        taskGoal:
+          "Read-only audit: do NOT click anything.\nTarget: Delete Production Database button",
+      }),
+    ).toBe(false);
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+        mode: "drive",
+        taskGoal:
+          "Target: Delete Account button\nDo NOT click anything — only check whether it is visible.",
+      }),
+    ).toBe(false);
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+        mode: "drive",
+        taskGoal:
+          "Objective: Inspect only; do not click any button\nTarget: Export icon",
+      }),
+    ).toBe(false);
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+        mode: "drive",
+        taskGoal:
+          'Single-screen desktop grounding check: click once. If absent, do NOT click anything.\nTarget request: Inspect status bar\nDo NOT click anything',
+      }),
+    ).toBe(false);
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
+        mode: "drive",
+        taskGoal:
+          'Single-screen desktop grounding check: click once.\nTarget request: click the Extensions icon | Live user updates: never click it',
+      }),
+    ).toBe(false);
     expect(
       shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
         mode: "drive",

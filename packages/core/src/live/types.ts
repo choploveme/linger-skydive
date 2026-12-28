@@ -219,7 +219,9 @@ export interface LiveModel {
     sessionId: string,
     jpeg: Uint8Array,
     signal: AbortSignal,
-  ): Promise<void>;
+  ): Promise<boolean | void>;
+  /** Optional zero-copy check whether `jpeg` already completed background pre-encoding for `sessionId`. */
+  isVisionFramePreencoded?(sessionId: string, jpeg: Uint8Array): boolean;
   streamFast(m: ChatMessage[], s: AbortSignal): AsyncIterable<string>;
   completeSlow(m: ChatMessage[], s: AbortSignal): Promise<LiveSlowCompletion>;
   prefill(m: ChatMessage[], s: AbortSignal): Promise<void>;
@@ -351,11 +353,24 @@ export type ObservationEvent =
   | "visionRejected"
   | "visionJoined";
 
+export interface FastStepTimingSample {
+  readonly ttftMs?: number;
+  readonly firstStep?: boolean;
+  readonly visionJoined?: boolean;
+  readonly visionJoinMs?: number;
+  readonly modelDecodeMs?: number;
+  readonly roiZoomMs?: number;
+  readonly actionExecMs?: number;
+  readonly settleWaitMs?: number;
+}
+
 export interface LiveMetricsSink {
   recordObservation?(event: ObservationEvent): void;
   increment(counter: LiveCounterName, by?: number): void;
   recordUsage?(usage: Usage): void;
   recordTtft?(ms: number): void;
+  recordFastStepTiming?(sample: FastStepTimingSample): void;
+  recordCaptureResize?(ms: number): void;
   recordTaskTotal?(ms: number): void;
 }
 
