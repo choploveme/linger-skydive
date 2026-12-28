@@ -3656,11 +3656,19 @@ export class LiveLoop {
         };
       }
 
-      // Neither the motion queue nor Slow may promote a rejected capture.
-      // A preempted batch must still review the interrupting change. With
-      // no new capture, keep the existing text-only stale warning.
-      const unconfirmed = prevStale && this.#observations?.latest();
-      if (unconfirmed && unconfirmed !== executionFrame && !stepHadPreempted) {
+      // Do not let queued motion or a later review promote an unseen
+      // pre-action capture. Legacy frames arriving DURING a command can
+      // beat its receipt: warn, but do not pause or replay the action.
+      const rejected = prevStale && this.#observations?.latest();
+      const lastGui = guiResults.at(-1);
+      if (
+        rejected &&
+        lastGui &&
+        rejected !== executionFrame &&
+        !stepHadPreempted &&
+        (capturedAfterAction(rejected, lastGui) === false ||
+          rejected.ts < lastGui.startedAt)
+      ) {
         return {
           steps: reportedSteps(),
           status: "paused",

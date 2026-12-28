@@ -454,11 +454,13 @@ describe("resuming the live loop", () => {
     "timeout",
     "before settlement",
     "legacy timeout",
+    "receipt race",
     "real waiter",
   ] as const)("does not promote pre-action pixels on %s", async (scenario) => {
     const { timeline, frames, capture, tick, clock } = scene();
     capture(1, 100);
     const inputs: Array<number | undefined> = [];
+    const legacy = scenario === "legacy timeout" || scenario === "receipt race";
     let waits = 0;
     const loop = new LiveLoop({
       observations: timeline,
@@ -475,7 +477,8 @@ describe("resuming the live loop", () => {
             capture(3, 205);
             return waiting;
           }
-          if (scenario === "legacy timeout") {
+          if (legacy) {
+            if (scenario === "receipt race") tick(29);
             const early = capture(2, 185, 130);
             tick(430);
             return { frame: early, fresh: false };
@@ -498,8 +501,9 @@ describe("resuming the live loop", () => {
         execute: async (command) => ({
           ...receipt,
           command,
-          completedMonotonicMs: scenario === "legacy timeout" ? undefined : 200,
-          settledFrameSeq: scenario === "legacy timeout" ? undefined : 3,
+          startedAt: receipt.startedAt + 1,
+          completedMonotonicMs: legacy ? undefined : 200,
+          settledFrameSeq: legacy ? undefined : 3,
         }),
       },
       model: {
@@ -524,6 +528,10 @@ describe("resuming the live loop", () => {
       if (scenario === "queued" || scenario === "real waiter") {
         expect(inputs).toEqual([1, 3]);
         expect(result.status).toBe("completed");
+      } else if (scenario === "receipt race") {
+        expect(inputs).toEqual([1, 1]);
+        expect(result.status).toBe("completed");
+        expect(timeline.afterAction(timeline.lastAction()!.id)).toBeUndefined();
       } else {
         expect(inputs).toEqual([1]);
         expect(result.status).toBe("paused");
