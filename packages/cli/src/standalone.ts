@@ -1329,6 +1329,7 @@ export async function runStandalone(
     }
     hostIpc = await startHostIpcServer(engine, {
       initialProvision: provision,
+      enableHybridHostBridge: false,
       onProvisionUpdated: (next) => {
         provision = next;
       },

@@ -655,6 +655,7 @@ export async function runServe(
 
   const engine = new LiveSkydiveHost({
     voiceIntent: hostVoiceIntentFromEnv(env),
+    allowPlaywrightPool: !opts.hostIpc,
     ...storageConfig,
     ...(stdioTransport ? { transport: stdioTransport } : {}),
     allowHardwareVerifiedSpeakerFullDuplex: Boolean(

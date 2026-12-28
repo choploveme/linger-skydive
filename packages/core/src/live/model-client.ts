@@ -80,6 +80,7 @@ export interface ResolvedLiveModelConfig {
   readonly baseUrl: string;
   readonly apiKey: string;
   readonly headers: Readonly<Record<string, string>>;
+  readonly sendPriorityHeader: boolean;
   readonly providerProfile: ProviderCapabilityProfile;
   readonly adapter?: ModelAdapter;
   readonly fetchFn?: FetchLike;
@@ -794,6 +795,8 @@ export function resolveLiveModelConfig(
       baseUrl: explicitBaseUrl,
       apiKey,
       headers,
+      sendPriorityHeader:
+        adapterCfg?.sendPriorityHeader ?? isLoopbackBaseUrl(explicitBaseUrl),
       providerProfile,
       ...(adapter ? { adapter } : {}),
       ...(fetchFn ? { fetchFn } : {}),
@@ -831,6 +834,8 @@ export function resolveLiveModelConfig(
     baseUrl: effectiveBaseUrl,
     apiKey,
     headers,
+    sendPriorityHeader:
+      adapterCfg?.sendPriorityHeader ?? isLoopbackBaseUrl(effectiveBaseUrl),
     providerProfile,
     ...(fetchFn ? { fetchFn } : {}),
   };
@@ -2839,7 +2844,9 @@ export class LiveModelClient implements LiveModel {
     const headers: Record<string, string> = {
       "content-type": "application/json",
       "x-linger-skydive-session-id": effectiveSessionId,
-      "x-skydive-priority": effectivePriority,
+      ...(cfg.sendPriorityHeader
+        ? { "x-skydive-priority": effectivePriority }
+        : {}),
       ...cfg.headers,
     };
     if (cfg.wireProtocol === "anthropic") {
