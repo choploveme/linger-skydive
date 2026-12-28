@@ -187,12 +187,14 @@ describe("admitted observations", () => {
   });
   it.each([
     "during-join",
+    "drag-with-speech-during-join",
     "before-review",
     "before-wait",
     "invalidated",
   ] as const)(
     "aligns observations and pointer evidence when frames change (%s)",
     async (timing) => {
+      const drag = timing === "drag-with-speech-during-join";
       const store = new ObservationStore(() => 1100);
       let now = 1001;
       let current = frame(1);
@@ -214,12 +216,20 @@ describe("admitted observations", () => {
       const model: LiveModel = {
         async joinVisionFrame(_session, jpeg) {
           joins.push(jpeg[0]!);
-          if (jpeg[0] === 2 && timing === "during-join") add(latest);
+          if (drag && jpeg[0] === 1) {
+            loop.pushLive({
+              speech: "Move this card",
+              onsetMs: now,
+              anchorCompanionSeq: 1,
+            });
+          }
+          if (jpeg[0] === 2 && (timing === "during-join" || drag)) add(latest);
           if (jpeg[0] === 2 && timing === "invalidated") store.clear();
         },
         async *streamFast(messages) {
           fast.push(JSON.stringify(messages.at(-1)));
-          if (fast.length === 1) yield "click 310 410\n";
+          if (fast.length === 1)
+            yield drag ? "drag 200 300 310 417\n" : "click 310 410\n";
           else {
             if (timing === "before-review") add(latest);
             yield 'done "clicked"\n';
@@ -268,7 +278,9 @@ describe("admitted observations", () => {
         },
       });
       try {
-        const result = await loop.submitTask("Click the tab");
+        const result = await loop.submitTask(
+          drag ? "Drag the card" : "Click the tab",
+        );
         if (timing === "invalidated") {
           expect(result.status).toBe("paused");
           expect(bases).toEqual([1]);
@@ -284,7 +296,15 @@ describe("admitted observations", () => {
         if (timing !== "before-review") {
           expect(fast[1]).toContain("frame seq=3");
           expect(fast[1]).toContain("base64,Aw==");
-          expect(fast[1]).toContain("Last pointer target: 300 400");
+          if (drag) {
+            // Keep the speech anchor, but use the drag receipt rather than the superseded marker.
+            expect(fast[1]).toContain("Speech-onset anchor (frame seq=1");
+            expect(fast[1]).toContain(
+              "Last drag grabbed at 200 300 and dropped at 310 417 (no matching crosshair",
+            );
+          } else {
+            expect(fast[1]).toContain("Last pointer target: 300 400");
+          }
           expect(fast[1]).not.toContain("Check the red crosshair");
           expect(slow[0]).not.toContain("base64,");
         } else {
@@ -292,7 +312,11 @@ describe("admitted observations", () => {
           expect(slow[0]).toContain("base64,Aw==");
         }
         expect(slow[0]).toContain("Post-action frame seq=3");
-        expect(slow[0]).toContain("Last pointer target: 300 400");
+        expect(slow[0]).toContain(
+          drag
+            ? "Last pointer target: 310 417"
+            : "Last pointer target: 300 400",
+        );
         expect(slow[0]).not.toContain("(red crosshair)");
       } finally {
         await loop.close();

@@ -287,7 +287,7 @@ describe("Spec §16.1 Case 1: Streaming execution & SSE usage/thinking flags", (
       model: "qwen-vl-live",
       stream: true,
       max_tokens: 768,
-      temperature: 0.1,
+      temperature: 0,
       stream_options: { include_usage: true },
       chat_template_kwargs: { enable_thinking: false },
     });

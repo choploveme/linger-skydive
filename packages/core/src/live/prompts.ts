@@ -74,7 +74,9 @@ export interface FrameDims {
   readonly otherDisplayWindows?: readonly OtherDisplayWindowInfo[];
 }
 
-export function formatMsSinceLastAction(ms: number | undefined): string | undefined {
+export function formatMsSinceLastAction(
+  ms: number | undefined,
+): string | undefined {
   if (ms === undefined || !Number.isFinite(ms)) return undefined;
   return `ms_since_last_action=${String(Math.max(0, Math.round(ms)))}`;
 }
@@ -143,7 +145,7 @@ const TARGET_ENVIRONMENT_PROFILES: Readonly<
     canvasDragNote:
       "real pointer-drag brush path inside an active canvas editor such as Freeform",
     environmentRules:
-      '- macOS navigation: launch applications via `open_app "App Name"` rather than `cmd+space` (which can toggle IME layouts) or Dock clicks; open web addresses directly via `open_url "https://..."`; trigger macOS shortcuts with `hotkey cmd+...` (for instance `hotkey cmd+n` in Calendar, or keyboard entry `press Escape` + `type "18+18="` in Calculator — never press `=` or `Return` again once the evaluated result appears below the expression, as Calculator repeats the last operation); resize, shrink, enlarge, nudge, or snap windows via the native `window` command (e.g., `window scale 0.5 "Google Chrome"`, `window snap right`, `window nudge right 15 "Calculator"`, `window snap left_half`) — it reads live window size and clamps strictly inside the current display\'s usable area without needing `osascript` or fragile border drags. Use brief `wait` intervals (300–1500 ms).',
+      '- macOS navigation: launch applications via `open_app "App Name"` rather than `cmd+space` (which can toggle IME layouts) or Dock clicks; open web addresses directly via `open_url "https://..."`; trigger macOS shortcuts with `hotkey cmd+...` (for instance `hotkey cmd+n` in Calendar, or keyboard entry `press Escape` + `type "18+18="` in Calculator — never press `=` or `Return` again once the evaluated result appears below the expression, as Calculator repeats the last operation); resize, shrink, enlarge, nudge, or snap windows via the native `window` command (e.g., `window scale 0.5 "Google Chrome"`, `window snap right "Google Chrome"` to move flush to the right edge keeping current size, `window snap right_half "Google Chrome"` only when asked to tile/split half-screen, `window nudge right 15 "Calculator"`) — it reads live window size and clamps strictly inside the current display\'s usable area without needing `osascript` or fragile border drags. Use brief `wait` intervals (300–1500 ms).',
     hudInkBoundary:
       "on the click-through Metal HUD layer without launching `Preview`, `Freeform`, or `Notes`,",
     requestedCanvasHint: '(such as `open_app "Freeform"`, never `Preview`)',
@@ -154,7 +156,7 @@ const TARGET_ENVIRONMENT_PROFILES: Readonly<
     canvasDragNote:
       "real pointer-drag brush path inside an active canvas editor such as Paint",
     environmentRules:
-      '- Windows navigation: launch programs via `open_app "App Name"` rather than opening Start search; trigger shortcuts with `ctrl+...` (use `win` for the Windows key, never `cmd+...`); open web addresses directly via `open_url "https://..."`; resize, shrink, enlarge, nudge, or snap windows via the native `window` command (e.g., `window scale 0.5 "Google Chrome"`, `window snap right`, `window nudge right 15 "Calculator"`, `window snap left_half`), which automatically clamps inside the current monitor\'s work area. Use brief `wait` intervals (300–1500 ms).',
+      '- Windows navigation: launch programs via `open_app "App Name"` rather than opening Start search; trigger shortcuts with `ctrl+...` (use `win` for the Windows key, never `cmd+...`); open web addresses directly via `open_url "https://..."`; resize, shrink, enlarge, nudge, or snap windows via the native `window` command (e.g., `window scale 0.5 "Google Chrome"`, `window snap right "Google Chrome"` to move flush to the right edge keeping current size, `window snap right_half "Google Chrome"` only when asked to tile/split half-screen, `window nudge right 15 "Calculator"`), which automatically clamps inside the current monitor\'s work area. Use brief `wait` intervals (300–1500 ms).',
     hudInkBoundary:
       "on the click-through screen HUD layer without launching `Paint`, `Notepad`, or external whiteboards,",
     requestedCanvasHint: '(such as `open_app "Paint"`)',
@@ -242,7 +244,7 @@ export function buildLiveSystemPrompt(options: {
     profile.environmentRules,
     '- Direct Q&A requiring no UI mutation: output `say "…"` (1–3 crisp sentences) followed on the next line by `done "answered"`. Never fabricate URLs, file paths, or identifiers.',
     '- Filesystem, git, logs, terminal tasks, or archived timeline lookup: never click around guessing — emit `escalate "exact shell probe or recall_history query"` right away.',
-    '- **Single-Action Closed-Loop GUI Rule**: Whenever performing a GUI mutation (`click`, `drag`, `type`, `press`, `hotkey`, `scroll`), emit **EXACTLY ONE** mutating GUI command **WITHOUT emitting `done`** so you inspect the resulting frame before choosing the next step (use `ms_since_last_action` in the frame header to avoid prematurely retrying an OS animation still settling) — EXCEPT on a static on-screen keypad or button grid (such as a calculator, dialer, or PIN pad where keyboard typing is unavailable), where you may coalesce up to **6** sequential `click X Y` lines in one turn, OR on a verified text input field where you may chunk a **2–4** step deterministic form sequence (`click X Y` → optional `hotkey ' +
+    "- **Single-Action Closed-Loop GUI Rule**: Whenever performing a GUI mutation (`click`, `drag`, `type`, `press`, `hotkey`, `scroll`), emit **EXACTLY ONE** mutating GUI command **WITHOUT emitting `done`** so you inspect the resulting frame before choosing the next step (use `ms_since_last_action` in the frame header to avoid prematurely retrying an OS animation still settling) — EXCEPT on a static on-screen keypad or button grid (such as a calculator, dialer, or PIN pad where keyboard typing is unavailable), where you may coalesce up to **6** sequential `click X Y` lines in one turn, OR on a verified text input field where you may chunk a **2–4** step deterministic form sequence (`click X Y` → optional `hotkey " +
       selectAllShortcut +
       '` → `type "…"` → optional `press Enter` / `press Tab`) (still omitting `done`; runtime AX/UIA geometry and focus guards abort remaining steps automatically if the window, focus, dialog, or layout shifts). Emit `done "summary"` (optionally paired with `say "…"`) only after the post-action frame visually confirms the goal.',
     `- **HUD Screen Annotation**: Unless the user explicitly asks to draw inside a canvas app, render annotations ${profile.hudInkBoundary} via zero-input HUD ink commands (use \`${hudEllipseCall}\` to frame wide or rectangular widgets). Precede each shape with \`# <target>\` after confirming a real visual target occupies \`(CX, CY)\` — NEVER extrapolate a row/grid or circle empty background; on any retry, re-read every coordinate fresh from the image. Stream multi-stroke HUD ink in a single turn ending with \`done\`.`,
@@ -443,6 +445,7 @@ export function fastContinuationTurn(
     readonly motionFrames?: readonly FrameDims[];
     readonly motionSummary?: string;
     readonly stale?: boolean;
+    readonly onsetAnchorNote?: string;
     readonly liveNotes?: readonly string[];
     readonly activePlan?: string;
     readonly warnings?: readonly string[];
@@ -493,6 +496,7 @@ export function fastContinuationTurn(
   if (motion) lines.push(motion);
   if (input.motionSummary) lines.push(input.motionSummary);
   if (input.stale) lines.push(STALE_FRAME_WARNING);
+  if (input.onsetAnchorNote) lines.push(input.onsetAnchorNote);
   for (const w of input.warnings ?? []) lines.push(`Warning: ${w}`);
   lines.push(...liveNotesBlock(input.liveNotes ?? []));
   if (input.activePlan) lines.push(`Active plan: ${input.activePlan}`);
@@ -517,6 +521,7 @@ export function afterSlowTurn(input: {
   readonly mouseHeld?: boolean;
   readonly heldPoint?: readonly [number, number];
   readonly motionSummary?: string;
+  readonly onsetAnchorNote?: string;
   readonly liveNotes?: readonly string[];
   readonly recalled?: string;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
@@ -546,6 +551,7 @@ export function afterSlowTurn(input: {
     if (motion) lines.push(motion);
   }
   if (input.motionSummary) lines.push(input.motionSummary);
+  if (input.onsetAnchorNote) lines.push(input.onsetAnchorNote);
   if (input.mouseHeld) {
     const at = input.heldPoint
       ? ` at ${String(input.heldPoint[0])} ${String(input.heldPoint[1])}`

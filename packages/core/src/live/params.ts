@@ -137,7 +137,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   activeStreamMinChangeRatio: T.activeStreamMinChangeRatio,
   thinkFrameIntervalMs: T.thinkFrameIntervalMs,
   thinkFrameMinIntervalMs: 180,
-  motionSampleMaxFrames: 5,
+  motionSampleMaxFrames: 3,
   liveFrameQueueCap: 24,
   liveNoteCap: 8,
 
@@ -154,7 +154,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   waitFrameCoalesceMs: 180,
   waitStreamingObserveMs: 550,
   maxConsecutiveWaitSteps: 8,
-  maxConsecutiveWaitStepsWithMotion: 16,
+  maxConsecutiveWaitStepsWithMotion: 8,
 
   finalVoiceFrameReuseMs: 2000,
   finalVoiceFrameReuseMaxDiff: 0.015,
