@@ -1310,63 +1310,96 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             queue: .main
         ) { [weak self] notification in
             guard let self else { return }
-            let activatedAt = SkydiveProtocolConstants.monotonicNowMs()
-            self.shortcutLink.refreshService()
-            self.retireSpeechForTargetChange()
-            self.captureManager.foregroundChanged(at: activatedAt)
             let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            if case .suppressed(let reason) = self.privacyPolicy.evaluate(frontmostBundleID: app?.bundleIdentifier) {
-                self.suppressDesktop(reason, bundle: app?.bundleIdentifier)
-            } else {
-                let (clearedPrivacy, shouldResumeMic) = self.stateLock.withLock { () -> (Bool, Bool) in
-                    guard self.voicePrivacy.blocked, !self.voicePrivacy.awaitingUnlock else { return (false, false) }
-                    self.voicePrivacy.clearIfUnlockedAndAllowed()
-                    let didClear = !self.voicePrivacy.blocked
-                    let resume = didClear && self.micSuspendedByPrivacy && self.isStarted &&
-                        self.sessionId != nil && self.isVisible
-                    if didClear && !resume && !self.voicePrivacy.blocked && !self.isMicStreaming {
-                        self.micSuspendedByPrivacy = false
-                        self.micSuspendedManual = false
-                    }
-                    return (didClear, resume)
-                }
-                if clearedPrivacy {
-                    self.inputTap.quietTracker.reconcileAfterGap()
-                    if shouldResumeMic {
-                        self.resumeMicAfterPrivacyClearanceIfEligible()
-                    }
-                } else if self.stateLock.withLock({
-                    guard let trusted = self.voicePrivacy.textOnlySurface else { return false }
-                    return trusted.pid != app?.processIdentifier || trusted.bundleID != app?.bundleIdentifier
-                }) {
-                    self.invalidateObservation(reason: "secure_input")
-                }
+            self.handleFrontmostApplicationActivated(
+                bundleID: app?.bundleIdentifier,
+                localizedName: app?.localizedName,
+                pid: app?.processIdentifier
+            )
+        }
+    }
+
+    private func evaluateFrontmostPrivacy(bundleID: String?, localizedName: String?) -> PrivacyGateDecision {
+        if micStarterOverrideForTesting != nil {
+            if privacyPolicy.isProtectedBundleID(bundleID) || privacyPolicy.isProtectedAppName(localizedName) {
+                return .suppressed(.protectedApp)
             }
-            self.axBuilder.forceNextKeyframe()
-            if let pid = app?.processIdentifier, pid > 0, pid != getpid() {
-                self.syncAXObserverForActivityState(frontmostPID: pid)
-                if !self.captureManager.isHibernated, self.captureManager.isStreamActive,
-                   case .allowed = self.privacyPolicy.evaluate(frontmostBundleID: app?.bundleIdentifier) {
-                    if self.captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid) == nil {
-                        for delayMs in [180, 450] {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
-                                guard let self,
-                                      !self.captureManager.isHibernated, self.captureManager.isStreamActive,
-                                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-                                _ = self.captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid)
-                            }
+            if IsSecureEventInputEnabled() {
+                return .suppressed(.secureInput)
+            }
+            return .allowed
+        }
+        if case .suppressed(let reason) = privacyPolicy.evaluate(frontmostBundleID: bundleID) {
+            return .suppressed(reason)
+        }
+        if privacyPolicy.isProtectedAppName(localizedName) {
+            return .suppressed(.protectedApp)
+        }
+        return .allowed
+    }
+
+    private func handleFrontmostApplicationActivated(
+        bundleID: String?,
+        localizedName: String?,
+        pid: pid_t?,
+        activatedAt: Double = SkydiveProtocolConstants.monotonicNowMs()
+    ) {
+        shortcutLink.refreshService()
+        // Normal foreground app activation (such as speculative `open_app("Google Chrome")`
+        // while the user is still dictating "打开浏览器搜索小红书") must NEVER tear down
+        // active `.native` or `.server` speech with "Audio interrupted. Please try again." [WHI-2011].
+        captureManager.foregroundChanged(at: activatedAt)
+        if case .suppressed(let reason) = evaluateFrontmostPrivacy(bundleID: bundleID, localizedName: localizedName) {
+            suppressDesktop(reason, bundle: bundleID)
+        } else {
+            let (clearedPrivacy, shouldResumeMic) = stateLock.withLock { () -> (Bool, Bool) in
+                guard voicePrivacy.blocked, !voicePrivacy.awaitingUnlock else { return (false, false) }
+                voicePrivacy.clearIfUnlockedAndAllowed()
+                let didClear = !voicePrivacy.blocked
+                let resume = didClear && micSuspendedByPrivacy && isStarted &&
+                    sessionId != nil && isVisible
+                if didClear && !resume && !voicePrivacy.blocked && !isMicStreaming {
+                    micSuspendedByPrivacy = false
+                    micSuspendedManual = false
+                }
+                return (didClear, resume)
+            }
+            if clearedPrivacy {
+                inputTap.quietTracker.reconcileAfterGap()
+                if shouldResumeMic {
+                    resumeMicAfterPrivacyClearanceIfEligible()
+                }
+            } else if stateLock.withLock({
+                guard let trusted = voicePrivacy.textOnlySurface else { return false }
+                return trusted.pid != pid || trusted.bundleID != bundleID
+            }) {
+                invalidateObservation(reason: "secure_input")
+            }
+        }
+        axBuilder.forceNextKeyframe()
+        if let pid, pid > 0, pid != getpid() {
+            syncAXObserverForActivityState(frontmostPID: pid)
+            if !captureManager.isHibernated, captureManager.isStreamActive,
+               case .allowed = evaluateFrontmostPrivacy(bundleID: bundleID, localizedName: localizedName) {
+                if captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid) == nil {
+                    for delayMs in [180, 450] {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                            guard let self,
+                                  !self.captureManager.isHibernated, self.captureManager.isStreamActive,
+                                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                            _ = self.captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid)
                         }
                     }
                 }
             }
-
-            self.stateLock.withLock {
-                if self.currentMode != .background { self.axObservations.reset(after: activatedAt) }
-            }
-            // A different process can own the same bundle identifier.
-            self.cancelPendingConfirmIfAny()
-            self.pushPermissionsIfChanged()
         }
+
+        stateLock.withLock {
+            if currentMode != .background { axObservations.reset(after: activatedAt) }
+        }
+        // A different process can own the same bundle identifier.
+        cancelPendingConfirmIfAny()
+        pushPermissionsIfChanged()
     }
 
     private func sendStopPartialIfCurrent(_ text: String, alternateFor alternate: UInt64? = nil) {
@@ -1541,9 +1574,22 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             stateLock.withLock { speechStop.end() }
             nativeTranscriber.discardOverlongUtterance()
         case .utteranceEnded, .idleReset:
-            stateLock.withLock { speechStop.end() }
-            let stillActive = stateLock.withLock { isMicStreaming && !micPausedForTTS }
-            nativeTranscriber.finishCurrentUtterance(restartAfter: stillActive, idleReset: vadEvent == .idleReset)
+            let (stillActive, mode, backgroundPID) = stateLock.withLock { () -> (Bool, SkydiveMode, pid_t?) in
+                speechStop.end()
+                let bgPID = currentMode == .background ? commandExecutor.currentBackgroundTarget().pid : nil
+                return (isMicStreaming && !micPausedForTTS, currentMode, bgPID)
+            }
+            nativeTranscriber.finishCurrentUtterance(
+                restartAfter: stillActive,
+                idleReset: vadEvent == .idleReset,
+                canSubmit: { [weak self] in
+                    guard let self else { return false }
+                    return self.canSubmitFinalizedNativeSpeech(
+                        capturedMode: mode,
+                        capturedBackgroundPID: backgroundPID
+                    )
+                }
+            )
         case .none:
             break
         }
@@ -1648,6 +1694,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
            let fallbackPID = resolvedTarget.pid,
            let restored = NSRunningApplication(processIdentifier: fallbackPID),
            !restored.isTerminated {
+            if case .suppressed(let reason) = evaluateFrontmostPrivacy(
+                bundleID: restored.bundleIdentifier,
+                localizedName: restored.localizedName
+            ) {
+                suppressDesktop(reason, bundle: restored.bundleIdentifier)
+                return
+            }
             if mode != .background && rawFront?.processIdentifier == getpid() {
                 _ = restored.activate()
             }
@@ -1655,9 +1708,47 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         } else {
             front = rawFront
         }
-        if mode == .background && !bindFrontmost(front) {
-            overlayController.showBanner("Activate the target window and try again")
-            return
+        let targetBundleID: String?
+        let targetPID: pid_t?
+        if mode == .background && source == "voice" {
+            // Voice utterances in `.background` mode stay pinned to the already-bound
+            // live background target and must never silently rebind onto a newly focused
+            // foreground window [WHI-2011].
+            let bound = commandExecutor.currentBackgroundTarget()
+            guard let boundPID = bound.pid, boundPID > 0 else {
+                overlayController.showBanner("Activate the target window and try again")
+                return
+            }
+            if micStarterOverrideForTesting == nil {
+                guard let boundApp = NSRunningApplication(processIdentifier: boundPID),
+                      !boundApp.isTerminated,
+                      let bundle = boundApp.bundleIdentifier ?? bound.bundleID, !bundle.isEmpty,
+                      case .allowed = evaluateFrontmostPrivacy(
+                          bundleID: bundle,
+                          localizedName: boundApp.localizedName
+                      ) else {
+                    overlayController.showBanner("Activate the target window and try again")
+                    return
+                }
+                targetBundleID = bundle
+            } else {
+                guard let bundle = bound.bundleID, !bundle.isEmpty,
+                      case .allowed = evaluateFrontmostPrivacy(bundleID: bundle, localizedName: nil) else {
+                    overlayController.showBanner("Activate the target window and try again")
+                    return
+                }
+                targetBundleID = bundle
+            }
+            targetPID = boundPID
+        } else {
+            if mode == .background && !bindFrontmost(front) {
+                overlayController.showBanner("Activate the target window and try again")
+                return
+            }
+            targetBundleID = front?.bundleIdentifier
+            targetPID = (front != nil && front?.processIdentifier != getpid() && front?.bundleIdentifier != nil)
+                ? front?.processIdentifier
+                : nil
         }
         var data: [String: JSONValue] = [
             "text": .string(text),
@@ -1666,21 +1757,25 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let source {
             data["source"] = .string(source)
         }
-        if let bundle = front?.bundleIdentifier {
+        if let bundle = targetBundleID {
             data["target_bundle_id"] = .string(bundle)
         }
         // Always request a fresh still frame when Screen Recording is granted so a
         // stationary screen (or recovery after SecureInput / protected app) never starves.
-        if mode != .dryRun, PermissionsManager.cachedScreenCaptureAccess() {
-            wakeCaptureIfNeeded(reason: "input_text")
+        if mode != .dryRun, PermissionsManager.cachedScreenCaptureAccess() || (mode == .background && source == "voice" && micStarterOverrideForTesting != nil) {
+            if PermissionsManager.cachedScreenCaptureAccess() {
+                wakeCaptureIfNeeded(reason: "input_text")
+            }
             let submitted = SkydiveProtocolConstants.monotonicNowMs()
             stateLock.withLock { axObservations.reset(after: submitted) }
-            if let front, front.processIdentifier != getpid(), front.bundleIdentifier != nil {
-                data["target_pid"] = .int(Int64(front.processIdentifier))
+            if let pid = targetPID, pid != getpid(), targetBundleID != nil {
+                data["target_pid"] = .int(Int64(pid))
                 data["submitted_monotonic_ms"] = .double(submitted)
             }
-            captureManager.setReadingLabels(false)
-            captureManager.requestPostActionFrame(after: submitted)
+            if PermissionsManager.cachedScreenCaptureAccess() {
+                captureManager.setReadingLabels(false)
+                captureManager.requestPostActionFrame(after: submitted)
+            }
         }
         overlayController.beginFollowUp()
         socketClient.sendText(type: "input.text", data: data)
@@ -2025,9 +2120,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
               let bundle = app.bundleIdentifier, !bundle.isEmpty,
               !privacyPolicy.isProtectedBundleID(bundle),
               !privacyPolicy.isProtectedAppName(app.localizedName ?? "") else { return false }
-        if let previous = commandExecutor.currentBackgroundTarget().pid, previous != app.processIdentifier {
-            commandExecutor.recordInterruption()
-            axBuilder.clearTables()
+        let previous = commandExecutor.currentBackgroundTarget().pid
+        if previous != app.processIdentifier {
+            if previous != nil {
+                commandExecutor.recordInterruption()
+                axBuilder.clearTables()
+            }
+            retireSpeechForTargetChange()
         }
         commandExecutor.setBoundTarget(bundleID: bundle, pid: app.processIdentifier)
         captureManager.setCaptureTarget(mode: .background, bundleID: bundle, pid: app.processIdentifier)
@@ -3117,8 +3216,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         // Cooperative shared control (matching Codex Skydive): yield the physical
         // mouse/keyboard batch immediately and notify the planner to wait for user
         // quiet, re-inspect the fresh screen, and continue without hard-pausing.
+        // Moving the mouse while talking ("point and talk" or reaching for the capsule
+        // mic button) must never tear down active `.native` dictation [WHI-2011].
         setDrivingTurnActive(false)
-        retireSpeechForTargetChange()
         let id = takeover.begin(at: interruptMonoMs)
         interruptAndNotify(reason: "user_takeover", scope: scope, mono: interruptMonoMs, ntp: interruptNtpMs, revision: id)
         cancelPendingConfirmIfAny()
@@ -3358,9 +3458,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.emitLauncherState()
             self.overlayController.updateAudioLevel(0.1, micActive: self.micCapture.state == .listening)
             if claim.sttMode == .native {
-                self.nativeTranscriber.startListening()
-                if shouldPauseAtStart && !WebRTCEchoCanceller.isAvailable { self.micCapture.setPaused(true) }
-                if shouldPauseAtStart || self.micCapture.state != .listening { self.nativeTranscriber.pauseForTTS() }
+                if self.micStarterOverrideForTesting == nil {
+                    self.nativeTranscriber.startListening()
+                    if shouldPauseAtStart && !WebRTCEchoCanceller.isAvailable { self.micCapture.setPaused(true) }
+                    if shouldPauseAtStart || self.micCapture.state != .listening { self.nativeTranscriber.pauseForTTS() }
+                }
                 if self.stateLock.withLock({ self.currentState == .listening }) {
                     self.overlayController.updateState(.listening, label: "Listening…", detail: nil)
                 }
@@ -3378,17 +3480,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private func micAllowed() -> Bool {
         guard stateLock.withLock({ !voicePrivacy.awaitingUnlock }) else { return false }
-        let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        if micStarterOverrideForTesting != nil {
-            if privacyPolicy.isProtectedBundleID(bundle) {
-                suppressDesktop(.protectedApp, bundle: bundle)
-                return false
-            }
-            if IsSecureEventInputEnabled() {
-                suppressDesktop(.secureInput, bundle: bundle)
-                return false
-            }
-        } else if case .suppressed(let reason) = privacyPolicy.evaluate(frontmostBundleID: bundle) {
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let bundle = frontmost?.bundleIdentifier
+        if case .suppressed(let reason) = evaluateFrontmostPrivacy(
+            bundleID: bundle,
+            localizedName: frontmost?.localizedName
+        ) {
             suppressDesktop(reason, bundle: bundle)
             return false
         }
@@ -3781,6 +3878,47 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
+    private func canSubmitFinalizedNativeSpeech(
+        capturedMode: SkydiveMode,
+        capturedBackgroundPID: pid_t?,
+        frontmostOverrideForTesting: (bundleID: String?, localizedName: String?)? = nil
+    ) -> Bool {
+        if IsSecureEventInputEnabled() {
+            let bundle = frontmostOverrideForTesting?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            suppressDesktop(.secureInput, bundle: bundle)
+            return false
+        }
+        if micStarterOverrideForTesting == nil && PrivacyPolicy.desktopUnavailable() {
+            let bundle = frontmostOverrideForTesting?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            suppressDesktop(.secureInput, bundle: bundle)
+            return false
+        }
+        let frontBundle: String?
+        let frontName: String?
+        if let override = frontmostOverrideForTesting {
+            frontBundle = override.bundleID
+            frontName = override.localizedName
+        } else {
+            let frontmost = NSWorkspace.shared.frontmostApplication
+            frontBundle = frontmost?.bundleIdentifier
+            frontName = frontmost?.localizedName
+        }
+        if case .suppressed(let reason) = evaluateFrontmostPrivacy(bundleID: frontBundle, localizedName: frontName) {
+            suppressDesktop(reason, bundle: frontBundle)
+            return false
+        }
+        return stateLock.withLock {
+            guard currentMode == capturedMode,
+                  !voicePrivacy.blocked,
+                  !voicePrivacy.awaitingUnlock else { return false }
+            if capturedMode == .background {
+                guard let capturedBackgroundPID, capturedBackgroundPID > 0 else { return false }
+                return commandExecutor.currentBackgroundTarget().pid == capturedBackgroundPID
+            }
+            return true
+        }
+    }
+
     private func stopMicIfNeeded(commit: Bool, preservePrivacySuspension: Bool = false) {
         if !commit { nativeTranscriber.cancelPendingRelease() }
         let (wasStreaming, sttMode, userStarted, complete, consumed, shouldResumeAfterStop) = stateLock.withLock {
@@ -3820,8 +3958,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         defer { if userStarted { voiceCues.play(start: false) } }
         // Ordinary delivery is sealed. Accept a short tail only if the same owner
         // can consume it without bypassing echo suppression or privacy checks.
-        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let mode = stateLock.withLock { currentMode }
+        let (mode, backgroundPID) = stateLock.withLock {
+            (currentMode, currentMode == .background ? commandExecutor.currentBackgroundTarget().pid : nil)
+        }
         let allowed = complete && micCapture.state == .listening && micAllowed()
             && !IsSecureEventInputEnabled() && !PrivacyPolicy.desktopUnavailable()
         let finish = micCapture.stopCapture(flushRemainder: allowed) { [weak self] remainder, startMs in
@@ -3839,9 +3978,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         if sttMode == .native {
             nativeTranscriber.stopListening(commitPending: finish, canSubmit: { [weak self] in
-                guard let self, let pid,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-                return self.stateLock.withLock { self.currentMode == mode && !self.voicePrivacy.blocked }
+                guard let self else { return false }
+                return self.canSubmitFinalizedNativeSpeech(
+                    capturedMode: mode,
+                    capturedBackgroundPID: backgroundPID
+                )
             })
             if stateLock.withLock({ Self.isTerminalTurnState(taskState) }) {
                 overlayController.updateState(.idle, label: "", detail: nil)
@@ -4086,6 +4227,55 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     func simulateInFlightCaptureForTesting() -> @Sendable () -> Void {
         captureManager.simulateInFlightCaptureForTesting()
+    }
+
+    func simulateFrontmostApplicationActivationForTesting(
+        bundleID: String?,
+        localizedName: String?,
+        pid: pid_t? = 4242
+    ) {
+        handleFrontmostApplicationActivated(
+            bundleID: bundleID,
+            localizedName: localizedName,
+            pid: pid
+        )
+    }
+
+    func triggerUserTakeoverForTesting(scope: InputNackScope = .pointer) {
+        triggerUserTakeover(scope: scope)
+    }
+
+    func canSubmitFinalizedNativeSpeechForTesting(
+        capturedMode: SkydiveMode,
+        capturedBackgroundPID: pid_t? = nil,
+        frontmostBundleID: String?,
+        frontmostLocalizedName: String?
+    ) -> Bool {
+        canSubmitFinalizedNativeSpeech(
+            capturedMode: capturedMode,
+            capturedBackgroundPID: capturedBackgroundPID,
+            frontmostOverrideForTesting: (bundleID: frontmostBundleID, localizedName: frontmostLocalizedName)
+        )
+    }
+
+    func isMicInterruptedForTesting() -> Bool {
+        micCapture.interrupted
+    }
+
+    func lastRequestedBannerForTesting() -> String? {
+        overlayController.lastRequestedBannerForTesting
+    }
+
+    func clearLastRequestedBannerForTesting() {
+        overlayController.clearLastRequestedBannerForTesting()
+    }
+
+    func setBoundBackgroundTargetForTesting(bundleID: String?, pid: pid_t?) {
+        commandExecutor.setBoundTarget(bundleID: bundleID, pid: pid)
+    }
+
+    func submitVoiceTextForTesting(_ text: String) {
+        submitUserText(text, source: "voice")
     }
 
     private func emitCaptureState(

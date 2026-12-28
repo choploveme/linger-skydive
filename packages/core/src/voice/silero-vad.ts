@@ -178,7 +178,7 @@ export function tryLoadSileroVadBinding(
 ): NeuralVadModel | undefined {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
-  const env = options.env;
+  const env = options.env ?? process.env;
   const includeDefaultUserHomes = options.includeDefaultUserHomes ?? true;
   const target = PLATFORM_BINDING_MAP[`${platform}-${arch}`];
 
@@ -248,35 +248,18 @@ export function tryLoadSileroVadBinding(
       }
     }
 
-    const envSimplexHome = env?.SIMPLEXAI_HOME?.trim();
-    if (envSimplexHome) {
-      const subpkgParts = target.subpkg.split("/");
-      const envModelsDir = path.join(
-        envSimplexHome,
-        "models",
-        "node_modules",
-        ...subpkgParts,
-      );
-      const envDesktopDir = path.join(
-        envSimplexHome,
-        "instances",
-        "desktop",
-        "data",
-        "agent",
-        "models",
-        "node_modules",
-        ...subpkgParts,
-      );
-      pushCandidate(envModelsDir);
-      pushCandidate(path.join(envModelsDir, target.nodeFile));
-      pushCandidate(envDesktopDir);
-      pushCandidate(path.join(envDesktopDir, target.nodeFile));
+    for (const rawEnvHome of [env?.LINGER_HOME, env?.SIMPLEXAI_HOME]) {
+      const envHome = rawEnvHome?.trim();
+      if (!envHome) continue;
+      for (const p of expandSimplexHomeCandidates(envHome, target)) {
+        pushCandidate(p);
+      }
     }
 
     if (includeDefaultUserHomes) {
       const userHome = resolveUserHomeDir(env);
       if (userHome) {
-        for (const folder of [".simplexai", ".linger-canary"]) {
+        for (const folder of [".linger", ".simplexai", ".linger-canary"]) {
           const base = path.join(userHome, folder);
           for (const p of expandSimplexHomeCandidates(base, target)) {
             pushCandidate(p);

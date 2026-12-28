@@ -1311,6 +1311,20 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     private var bannerView: NSVisualEffectView?
     private var bannerLabel: NSTextField?
     private var bannerHideWorkItem: DispatchWorkItem?
+    private let bannerTestLock = NSLock()
+    private var lastRequestedBannerForTestingStorage: String?
+
+    var lastRequestedBannerForTesting: String? {
+        bannerTestLock.lock()
+        defer { bannerTestLock.unlock() }
+        return lastRequestedBannerForTestingStorage
+    }
+
+    func clearLastRequestedBannerForTesting() {
+        bannerTestLock.lock()
+        lastRequestedBannerForTestingStorage = nil
+        bannerTestLock.unlock()
+    }
 
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
@@ -2372,6 +2386,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }
 
     public func showBanner(_ text: String, duration: TimeInterval = 2.8) {
+        bannerTestLock.lock()
+        lastRequestedBannerForTestingStorage = text
+        bannerTestLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isVisible else { return }
             self.buildPanelIfNeeded()

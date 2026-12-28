@@ -182,6 +182,10 @@ final class SkydiveKitTests: XCTestCase {
             .suppressed(.protectedApp)
         )
         XCTAssertEqual(
+            policy.evaluate(frontmostBundleID: "com.apple.Passwords", secureInputChecker: { false }),
+            .suppressed(.protectedApp)
+        )
+        XCTAssertEqual(
             policy.evaluate(frontmostBundleID: "com.1password.1password", secureInputChecker: { false }),
             .suppressed(.protectedApp)
         )

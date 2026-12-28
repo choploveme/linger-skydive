@@ -1,4 +1,10 @@
-import { existsSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -1178,6 +1184,73 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
       await controller.close();
       activeSocket?.destroy();
       await new Promise<void>((resolve) => wsServer.close(() => resolve()));
+    }
+  });
+
+  it("discovers Silero VAD binding from process.env.LINGER_HOME (options.env omitted) and ~/.linger default home", () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "silero-linger-home-"));
+    const prevLingerHome = process.env.LINGER_HOME;
+    try {
+      const lingerEnvHome = path.join(tmpRoot, "custom-linger-home");
+      const subpkgDir = path.join(
+        lingerEnvHome,
+        "models",
+        "node_modules",
+        "@livekit",
+        "local-inference-linux-arm64-gnu",
+      );
+      mkdirSync(subpkgDir, { recursive: true });
+      writeFileSync(
+        path.join(subpkgDir, "index.js"),
+        `module.exports = { VAD_WINDOW_SAMPLES: 512, createVad: () => ({ predict: () => 0.42, reset: () => {} }) };`,
+        "utf8",
+      );
+
+      // Verify production default (`options.env` omitted -> reads `process.env.LINGER_HOME`).
+      process.env.LINGER_HOME = lingerEnvHome;
+      const loadedFromProcessEnv = tryLoadSileroVadBinding({
+        platform: "linux",
+        arch: "arm64",
+        includeDefaultUserHomes: false,
+      });
+      expect(loadedFromProcessEnv).toBeDefined();
+      expect(loadedFromProcessEnv?.predict(new Int16Array(512))).toBe(0.42);
+
+      const fakeUserHome = path.join(tmpRoot, "fake-user");
+      const dotLingerPkgDir = path.join(
+        fakeUserHome,
+        ".linger",
+        "instances",
+        "desktop",
+        "data",
+        "agent",
+        "models",
+        "node_modules",
+        "@livekit",
+        "local-inference-linux-arm64-gnu",
+      );
+      mkdirSync(dotLingerPkgDir, { recursive: true });
+      writeFileSync(
+        path.join(dotLingerPkgDir, "index.js"),
+        `module.exports = { VAD_WINDOW_SAMPLES: 512, createVad: () => ({ predict: () => 0.77, reset: () => {} }) };`,
+        "utf8",
+      );
+
+      const loadedFromDotLinger = tryLoadSileroVadBinding({
+        platform: "linux",
+        arch: "arm64",
+        includeDefaultUserHomes: true,
+        env: { HOME: fakeUserHome, USERPROFILE: fakeUserHome },
+      });
+      expect(loadedFromDotLinger).toBeDefined();
+      expect(loadedFromDotLinger?.predict(new Int16Array(512))).toBe(0.77);
+    } finally {
+      if (prevLingerHome === undefined) {
+        delete process.env.LINGER_HOME;
+      } else {
+        process.env.LINGER_HOME = prevLingerHome;
+      }
+      rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });
