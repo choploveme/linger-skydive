@@ -775,6 +775,10 @@ export interface Conditional4KRoiGateInput {
 
 const ROI_POINT_CLICK_VERBS = new Set(["click", "double_click", "right_click"]);
 
+export function isRoiPointClick(command: LiveCommand): boolean {
+  return command.kind === "gui" && ROI_POINT_CLICK_VERBS.has(command.verb);
+}
+
 /**
  * Strictly gated ROI zoom trigger: returns `true` ONLY when ALL conditions hold:
  * (1) frame lost native resolution via downscaling (`downscaleRatio > 1.15`, e.g.
@@ -804,12 +808,7 @@ export function shouldTriggerConditional4KRoiZoom(
 
   const frame = input.frame;
   if (!frame || frame.secureInput === true) return false;
-  if (
-    input.command.kind !== "gui" ||
-    !ROI_POINT_CLICK_VERBS.has(input.command.verb)
-  ) {
-    return false;
-  }
+  if (!isRoiPointClick(input.command)) return false;
   const rawX = input.command.args.x;
   const rawY = input.command.args.y;
   if (
@@ -924,7 +923,12 @@ export function computeRoi512Plan(input: {
 
 export interface RoiConsistencyResult {
   readonly accepted: boolean;
-  readonly reason: "accepted" | "stage2_refused" | "out_of_bounds" | "diverged";
+  readonly reason:
+    | "accepted"
+    | "stage2_refused"
+    | "unexpected_action"
+    | "out_of_bounds"
+    | "diverged";
   readonly x: number;
   readonly y: number;
   /** Normalized Euclidean distance `||p2 - m||_2` in `[0, 1]` crop units. */

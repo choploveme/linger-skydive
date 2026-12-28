@@ -91,7 +91,11 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     );
   });
 
-  it("triggers 4K quadrant rescue end-to-end when taskGoal uses the grounding wrapper prompt", async () => {
+  async function runGrounding(
+    overview: string,
+    quadrant: string,
+    crop: string,
+  ) {
     const frame4k: LiveFrame = {
       seq: 1,
       companionSeq: 1,
@@ -120,21 +124,20 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
         const sys =
           typeof messages[0]?.content === "string" ? messages[0].content : "";
         if (fastCalls === 1) {
-          yield 'done "absent"\n';
+          yield overview + "\n";
           return;
         }
         if (sys.includes("quadrant")) {
-          // Only Quadrant 0 sees the tiny icon
-          yield fastCalls === 2 ? "click 500 500\n" : "noop\n";
+          yield fastCalls === 2 ? quadrant + "\n" : "noop\n";
           return;
         }
         if (sys.includes("zoomed screenshot crop")) {
-          // 512px Zoom Consistency confirms candidate near center
-          yield "click 505 495\n";
+          yield crop + "\n";
           return;
         }
-        // Final Fast step executes rescued click
-        yield 'click 276 274\ndone "clicked"\n';
+        yield overview.startsWith("done")
+          ? 'click 276 274\ndone "clicked"\n'
+          : 'done "clicked"\n';
       },
       async completeSlow() {
         return {
@@ -180,12 +183,47 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
       const groundingPrompt =
         'Single-screen desktop grounding check: click the exact UI target requested below once, then stop with done. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent".\nTarget request: click the tiny Extensions icon';
       await loop.submitTask(groundingPrompt);
-      // 4 quadrant passes + 1 512px consistency pass = 5 inspect calls
-      expect(inspectCalls).toBe(5);
-      expect(dispatched.some((c) => c.verb === "click")).toBe(true);
+      return {
+        inspectCalls,
+        clicks: dispatched.filter((c) => c.verb === "click"),
+      };
     } finally {
       await loop.close();
     }
+  }
+
+  it("triggers 4K quadrant rescue end-to-end when taskGoal uses the grounding wrapper prompt", async () => {
+    const result = await runGrounding(
+      'done "absent"',
+      "click 500 500",
+      "click 505 495",
+    );
+    expect(result.inspectCalls).toBe(5);
+    expect(result.clicks).toHaveLength(1);
+  });
+
+  it.each([
+    ["move 500 500", "click 505 495", 4],
+    ["click 500 500", "scroll 505 495 0 360", 5],
+  ] as const)(
+    "rejects a non-click rescue proposal (%s, %s)",
+    async (quadrant, crop, inspections) => {
+      const result = await runGrounding('done "absent"', quadrant, crop);
+      expect(result.clicks).toHaveLength(0);
+      expect(result.inspectCalls).toBe(inspections);
+    },
+  );
+
+  it("keeps the original point without retrying a non-click crop response", async () => {
+    const result = await runGrounding(
+      "click 400 600",
+      "noop",
+      "mouse_down 540 580",
+    );
+    expect(result.clicks.map((c) => [c.args.x, c.args.y])).toEqual([
+      [400, 600],
+    ]);
+    expect(result.inspectCalls).toBe(1);
   });
 
   it("records per-step Fast TTFT distribution and 7-stage profiling breakdown in LiveMetrics", async () => {

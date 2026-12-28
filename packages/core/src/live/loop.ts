@@ -53,6 +53,7 @@ import {
   downscaleJpegWithDimensions,
   extractRoiTargetObjective,
   formatMotionKinematicsNote,
+  isRoiPointClick,
   parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
   selectRoiZoomProfile,
@@ -6704,6 +6705,16 @@ export class LiveLoop {
       typeof stage2Cmd.args.x === "number" &&
       typeof stage2Cmd.args.y === "number"
     ) {
+      // A move or scroll also carries x/y. Those coordinates cannot refine
+      // a click or establish a new click target during quadrant rescue.
+      if (!isRoiPointClick(stage2Cmd)) {
+        return noopResult(
+          "unexpected_action",
+          true,
+          stage2BudgetExceeded,
+          true,
+        );
+      }
       stage2X = Number(stage2Cmd.args.x);
       stage2Y = Number(stage2Cmd.args.y);
     } else if (stage2Cmd) {
@@ -7061,6 +7072,9 @@ export class LiveLoop {
 
     if (!hop1.cropFound || signal.aborted) {
       reason = "crop_unavailable";
+    } else if (hop1.consistency.reason === "unexpected_action") {
+      // A different action gives no reason to widen the field of view.
+      reason = hop1.consistency.reason;
     } else if (!hop1.consistency.accepted) {
       // Hop 1 returned noop/invalid: zoom out once (up to 1024px) to re-acquire target.
       if (!totalBudgetExceeded && hops < profile.maxHops) {
