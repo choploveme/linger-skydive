@@ -3239,19 +3239,25 @@ export class LiveLoop {
             lastGui.settledFrameSeq > 0) ||
           lastGui.completedMonotonicMs !== undefined;
         const latestBeforeWait = this.#frames.latest();
-        const isOpenCommand =
+        // Activation and display switches deliver the target view as part
+        // of the command itself, before the host receives the receipt.
+        const activatesTarget =
+          lastGui.command.verb === "switch_display" ||
           lastGui.command.verb === "open_app" ||
           lastGui.command.verb === "open_url";
+        const isPostAction = (frame: LiveFrame): boolean =>
+          !frame.secureInput &&
+          (frame.seq > preStepLatestSeq ||
+            (!!currentFrame &&
+              frame.seq === currentFrame.seq &&
+              frame.companionSeq > currentFrame.companionSeq)) &&
+          (capturedAfterAction(frame, lastGui) ??
+            frame.ts >=
+              (activatesTarget ? lastGui.startedAt : lastGui.finishedAt));
         const companionAlreadyDeliveredFreshFrame =
           succeededGuiResults.length > 0 &&
           latestBeforeWait !== undefined &&
-          (latestBeforeWait.seq > preStepLatestSeq ||
-            (currentFrame &&
-              latestBeforeWait.seq === currentFrame.seq &&
-              latestBeforeWait.companionSeq > currentFrame.companionSeq)) &&
-          (capturedAfterAction(latestBeforeWait, lastGui) ??
-            latestBeforeWait.ts >=
-              (isOpenCommand ? lastGui.startedAt : lastGui.finishedAt));
+          isPostAction(latestBeforeWait);
         const hasAnyFrameSource =
           currentFrame !== undefined ||
           latestBeforeWait !== undefined ||
@@ -3341,23 +3347,36 @@ export class LiveLoop {
             }
           }
 
+          // A time-only waiter may wake before the native settled sequence.
+          // Use the same deadline for every arrival, including identical pixels.
           const freshRes = await this.#frames.waitFresh(
             freshAfterTs,
             this.#params.postActionFreshTimeoutMs,
             signal,
+            isPostAction,
           );
-          if (freshRes.frame) {
-            postFrame = freshRes.frame;
-            currentFrame = freshRes.frame;
-            this.#history.recordFrame(freshRes.frame, "post_action");
-          }
-          // A time-only waiter may return an image preceding the settled
-          // sequence. It can be shown as stale, never as action evidence.
+          if (signal.aborted) break;
           if (
-            !freshRes.fresh ||
-            (freshRes.frame &&
-              capturedAfterAction(freshRes.frame, lastGui) === false)
+            freshRes.fresh &&
+            freshRes.frame &&
+            !freshRes.frame.secureInput &&
+            ((!this.#observations && !nativeSettled) ||
+              isPostAction(freshRes.frame))
           ) {
+            postFrame = freshRes.frame;
+          } else {
+            // The timeout can run before already queued companion I/O.
+            // Yield one event-loop turn without starting another timer.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            if (signal.aborted) break;
+            const latest = this.#frames.latest();
+            if (latest && latest !== freshRes.frame && isPostAction(latest))
+              postFrame = latest;
+          }
+          if (postFrame) {
+            currentFrame = postFrame;
+            this.#history.recordFrame(postFrame, "post_action");
+          } else {
             prevStale = true;
             slowWarnings.push(
               "No fresh screenshot arrived within 400 ms after the last GUI action; the image may be stale.",
@@ -3634,6 +3653,18 @@ export class LiveLoop {
           steps: reportedSteps(),
           status: "failed",
           reason: guiResults[0]?.error ?? "control_effect_unconfirmed",
+        };
+      }
+
+      // Neither the motion queue nor Slow may promote a rejected capture.
+      // A preempted batch must still review the interrupting change. With
+      // no new capture, keep the existing text-only stale warning.
+      const unconfirmed = prevStale && this.#observations?.latest();
+      if (unconfirmed && unconfirmed !== executionFrame && !stepHadPreempted) {
+        return {
+          steps: reportedSteps(),
+          status: "paused",
+          reason: "stale_context",
         };
       }
 
@@ -4105,6 +4136,24 @@ export class LiveLoop {
             ? { reason: handle.interruptReason }
             : {}),
         };
+      }
+
+      // Diff sampling describes motion. It must not decide which screen
+      // Fast resumes on, even if Slow outlived the whole capture ring.
+      const resume = this.#observations?.latestAfterReview();
+      if (
+        resume &&
+        resume.companionSeq > (lastKeptThinkFrame?.companionSeq ?? 0)
+      ) {
+        if (thinkFrames.length) {
+          // Refresh the tail in place without growing the image budget.
+          thinkFrames[thinkFrames.length - 1] = resume;
+        } else if (resume.seq !== lastKeptThinkFrame?.seq) {
+          thinkFrames.push(resume);
+          this.#history.recordFrame(resume, "think");
+        } else {
+          currentFrame = resume;
+        }
       }
 
       if (!slowRes || reflection.signal.aborted) {

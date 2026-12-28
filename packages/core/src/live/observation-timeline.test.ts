@@ -357,3 +357,179 @@ describe("action-relative observations", () => {
     }
   });
 });
+
+describe("resuming the live loop", () => {
+  it("keeps only the capture cursor when a review starts on an expired image", () => {
+    const { timeline, capture, tick } = scene();
+    const start = capture(1, 100);
+    tick(1501);
+    expect(timeline.recordModelInput(start, "slow")).toBeUndefined();
+    expect(timeline.latestAfterReview()).toBeUndefined();
+    const newer = capture(2, 200);
+    expect(timeline.latestAfterReview()).toBe(newer);
+    timeline.resetTask();
+    expect(timeline.latestAfterReview()).toBeUndefined();
+  });
+
+  it.each([
+    "small change",
+    "evicted sample",
+    "new target",
+    "expired",
+    "same pixels",
+  ] as const)(
+    "rechecks the admitted image after review (%s)",
+    async (scenario) => {
+      const { timeline, frames, capture, tick, clock } = scene();
+      capture(1, 100);
+      const inputs: Array<number | undefined> = [];
+      const messages: string[] = [];
+      let reviews = 0;
+      const loop = new LiveLoop({
+        observations: timeline,
+        frames,
+        clock,
+        diffRatio: () => (scenario === "evicted sample" ? 1 : 0),
+        executor: {
+          beginTask() {},
+          endTask: async () => {},
+          releaseAll: async () => {},
+          execute: async (command) => ({ ...receipt, command }),
+        },
+        model: {
+          async *streamFast(prompt) {
+            messages.push(JSON.stringify(prompt.at(-1)));
+            inputs.push(timeline.lastModelObservation()?.point.companionSeq);
+            yield 'done "checked"\n';
+          },
+          async completeSlow() {
+            if (++reviews === 1) {
+              tick(2000);
+              const changed = capture(
+                2,
+                200,
+                scenario === "same pixels" ? 10 : 120,
+                scenario === "new target" ? 43 : 42,
+              );
+              if (scenario === "evicted sample") {
+                loop.pushLive({ frame: changed });
+                for (let n = 3; n <= 22; n++)
+                  capture(n, 100 + n * 100, 120 + n);
+              }
+              if (scenario === "expired") tick(1501);
+              return {
+                content:
+                  '{"goal_met":false,"keep_running":true,"next_plan":"Check again","user_reply":""}',
+                elapsedMs: 2000,
+              };
+            }
+            return {
+              content:
+                '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+              elapsedMs: 5,
+            };
+          },
+          prefill: async () => {},
+          detectMaxModelLen: async () => undefined,
+        },
+      });
+      try {
+        await loop.submitTask("Inspect the current screen");
+        if (scenario === "new target" || scenario === "expired") {
+          expect(messages[1]).not.toContain("image_url");
+        } else {
+          expect(inputs).toEqual([1, scenario === "evicted sample" ? 22 : 2]);
+          expect(messages[1]?.includes("image_url")).toBe(
+            scenario !== "same pixels",
+          );
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each([
+    "queued",
+    "timeout",
+    "before settlement",
+    "legacy timeout",
+    "real waiter",
+  ] as const)("does not promote pre-action pixels on %s", async (scenario) => {
+    const { timeline, frames, capture, tick, clock } = scene();
+    capture(1, 100);
+    const inputs: Array<number | undefined> = [];
+    let waits = 0;
+    const loop = new LiveLoop({
+      observations: timeline,
+      clock,
+      params: { postActionSettleMs: 0 },
+      frames: {
+        latest: () => frames.latest(),
+        capture: async () => frames.latest(),
+        async waitFresh(after, timeout, signal, accept) {
+          waits++;
+          if (scenario === "real waiter") {
+            const waiting = frames.waitFresh(after, timeout, signal, accept);
+            capture(2, 201);
+            capture(3, 205);
+            return waiting;
+          }
+          if (scenario === "legacy timeout") {
+            const early = capture(2, 185, 130);
+            tick(430);
+            return { frame: early, fresh: false };
+          }
+          tick(400);
+          const early = capture(
+            2,
+            scenario === "before settlement" ? 210 : 172,
+            110,
+          );
+          loop.pushLive({ frame: early });
+          if (scenario === "queued") setImmediate(() => capture(3, 225, 230));
+          return { frame: early, fresh: scenario === "before settlement" };
+        },
+      },
+      executor: {
+        beginTask() {},
+        endTask: async () => {},
+        releaseAll: async () => {},
+        execute: async (command) => ({
+          ...receipt,
+          command,
+          completedMonotonicMs: scenario === "legacy timeout" ? undefined : 200,
+          settledFrameSeq: scenario === "legacy timeout" ? undefined : 3,
+        }),
+      },
+      model: {
+        async *streamFast() {
+          inputs.push(timeline.lastModelObservation()?.point.companionSeq);
+          yield inputs.length === 1 ? "click 100 100\n" : 'done "ok"\n';
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+            elapsedMs: 2,
+          };
+        },
+        prefill: async () => {},
+        detectMaxModelLen: async () => undefined,
+      },
+    });
+    try {
+      const result = await loop.submitTask("Close this dialog");
+      expect(waits).toBe(1);
+      if (scenario === "queued" || scenario === "real waiter") {
+        expect(inputs).toEqual([1, 3]);
+        expect(result.status).toBe("completed");
+      } else {
+        expect(inputs).toEqual([1]);
+        expect(result.status).toBe("paused");
+      }
+    } finally {
+      await loop.close();
+    }
+  });
+});

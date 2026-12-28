@@ -311,6 +311,7 @@ export interface LiveFrameStoreOptions {
 interface FreshFrameWaiter {
   readonly afterTs: number;
   readonly wakeOnAnyArrival?: boolean;
+  readonly accept?: (frame: LiveFrame) => boolean;
   readonly changedFromSeq?: number;
   readonly resolve: (result: LiveFreshFrameResult) => void;
   readonly timer: ReturnType<typeof setTimeout>;
@@ -2733,8 +2734,9 @@ export class LiveFrameStore implements LiveFrameSource {
     afterTs: number,
     timeoutMs: number = this.#params.postActionFreshTimeoutMs,
     signal?: AbortSignal,
+    accept?: (frame: LiveFrame) => boolean,
   ): Promise<LiveFreshFrameResult> {
-    return this.#waitObservation(afterTs, timeoutMs, signal);
+    return this.#waitObservation(afterTs, timeoutMs, signal, undefined, accept);
   }
 
   /** A newer capture can contain identical bytes. Only wait for different
@@ -2753,13 +2755,14 @@ export class LiveFrameStore implements LiveFrameSource {
     timeoutMs: number,
     signal?: AbortSignal,
     changedFromSeq?: number,
+    accept?: (frame: LiveFrame) => boolean,
   ): Promise<LiveFreshFrameResult> {
     if (signal?.aborted) return Promise.resolve({ fresh: false });
     const current = this.#latestFrame;
     if (
       current &&
       current.seq !== changedFromSeq &&
-      isFrameFreshAfter(current, afterTs)
+      (accept?.(current) ?? isFrameFreshAfter(current, afterTs))
     ) {
       return Promise.resolve({ frame: current, fresh: true });
     }
@@ -2772,6 +2775,7 @@ export class LiveFrameStore implements LiveFrameSource {
       const waiter: FreshFrameWaiter = {
         afterTs,
         changedFromSeq,
+        accept,
         resolve: (result) => {
           signal?.removeEventListener("abort", cancel);
           resolve(result);
@@ -3468,7 +3472,7 @@ export class LiveFrameStore implements LiveFrameSource {
       if (
         waiter.wakeOnAnyArrival === true ||
         (frame.seq !== waiter.changedFromSeq &&
-          isFrameFreshAfter(frame, waiter.afterTs))
+          (waiter.accept?.(frame) ?? isFrameFreshAfter(frame, waiter.afterTs)))
       ) {
         clearTimeout(waiter.timer);
         this.#waiters.delete(waiter);

@@ -54,6 +54,7 @@ export class ObservationStore {
   #frames: Capture[] = [];
   #nextId = 0;
   #lastInput?: ModelInput;
+  #reviewSeq?: number;
   #action?: Action;
   #bytes = 0;
   #scope = "";
@@ -79,6 +80,7 @@ export class ObservationStore {
 
   resetTask(): void {
     this.#lastInput = undefined;
+    this.#reviewSeq = undefined;
     this.#action = undefined;
   }
 
@@ -213,6 +215,20 @@ export class ObservationStore {
       receivedAtMs: this.monotonic(),
     };
     return true;
+  }
+
+  // The review cursor survives ring eviction, but clear() drops it on any
+  // scope change. Never relax contains() for AX, actions or arbitrary frames.
+  latestAfterReview(): LiveFrame | undefined {
+    const latest = this.#frames.at(-1);
+    if (
+      this.#reviewSeq !== undefined &&
+      latest &&
+      latest.frame.companionSeq > this.#reviewSeq &&
+      this.monotonic() - latest.receivedAtMs <= MAX_AGE_MS
+    )
+      return latest.frame;
+    return undefined;
   }
 
   /** Only advance a normal, full-sized observation inside the current scope. */
@@ -359,6 +375,12 @@ export class ObservationStore {
     gear: ModelInput["gear"],
     afterActionMs = 0,
   ): number | undefined {
+    // Even an old review image can anchor a future refresh in its scope.
+    // It still cannot serve as fresh model/action evidence.
+    this.#reviewSeq =
+      gear === "slow" && frame && this.contains(frame)
+        ? frame.companionSeq
+        : undefined;
     const point = frame && this.#point(frame, afterActionMs);
     this.#lastInput = point
       ? { id: ++this.#nextId, gear, atMs: this.monotonic(), point }

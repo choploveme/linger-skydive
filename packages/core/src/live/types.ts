@@ -59,6 +59,7 @@ export interface LiveFrameSource {
     afterTs: number,
     timeoutMs: number,
     signal?: AbortSignal,
+    accept?: (frame: LiveFrame) => boolean,
   ): Promise<LiveFreshFrameResult>;
   capture(): Promise<LiveFrame | undefined>;
   /**
