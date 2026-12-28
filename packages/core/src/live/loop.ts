@@ -26,6 +26,7 @@ import {
   type SkydivePriority,
 } from "./model-client.js";
 import {
+  NearPointClickWindow,
   SignatureWindow,
   commandSignature,
   isExplicitRepeatRequest,
@@ -551,6 +552,7 @@ export class LiveLoop {
 
   #liveFrames: LiveFrame[] = [];
   #liveNotes: string[] = [];
+  #pendingBackgroundNotes: string[] = [];
   #goalAmendments: Array<{ readonly text: string; readonly ts: number }> = [];
   #hasPendingLiveSpeech = false;
   #hasUrgentLiveSpeech = false;
@@ -1207,6 +1209,28 @@ export class LiveLoop {
     return `Speech-onset anchor (frame seq=${String(anchor.frameSeq)}, delta=${String(anchor.deltaMs)}ms): "${anchor.cueText}" — count relative visual/temporal references from frame seq=${String(anchor.frameSeq)}.`;
   }
 
+  /**
+   * Queues an untrusted background status/result note to be delivered in the
+   * user-role context of the next Fast step (never Message 0 system prompt,
+   * preserving KV-cache prefixEpoch across idle -> next turn transitions).
+   */
+  enqueueBackgroundContextNote(note: string): void {
+    const cleaned = note
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+      .replace(/<\/?background_updates[^>]*>/gi, "")
+      .trim()
+      .slice(0, 400);
+    if (!cleaned) return;
+    this.#pendingBackgroundNotes.push(cleaned);
+    if (this.#pendingBackgroundNotes.length > 8) {
+      this.#pendingBackgroundNotes.splice(
+        0,
+        this.#pendingBackgroundNotes.length - 8,
+      );
+    }
+  }
+
   /** Feeds live speech transcripts or motion frames into an active task. */
   pushLive(update: LivePushUpdate): void {
     if (this.#closed) return;
@@ -1646,6 +1670,7 @@ export class LiveLoop {
     this.#consecutiveWatchNoops = 0;
     this.#liveFrames = [];
     this.#liveNotes = [];
+    this.#pendingBackgroundNotes = [];
     this.#lastLiveFrameAt = Number.NEGATIVE_INFINITY;
     this.#lastLiveSpeechCueAt = Number.NEGATIVE_INFINITY;
     this.#lastPassiveAudioCueAt = Number.NEGATIVE_INFINITY;
@@ -2605,6 +2630,11 @@ export class LiveLoop {
     const maxBurst = this.#params.fastBurstMaxSteps;
     const explicitRepeat = isExplicitRepeatRequest(goal);
     const cycleWindow = new SignatureWindow(this.#params.cycleWindow);
+    const nearClickWindow = new NearPointClickWindow();
+    const staticNoProgressCap = Math.max(
+      0,
+      this.#params.staticNoProgressSlowSteps,
+    );
 
     let step = 0;
     let turnIndex = 0;
@@ -2612,6 +2642,7 @@ export class LiveLoop {
     let burst = 0;
     let motionBurstDeferrals = 0;
     let consecutiveWaitSteps = 0;
+    let consecutiveStaticNoProgressGuiSteps = 0;
     let consecutiveStaleContextSteps = 0;
     let consecutiveSuppressedCycles = 0;
     let realtimePrematureDoneNudges = 0;
@@ -2726,6 +2757,8 @@ export class LiveLoop {
         justReflected = skipNext4KRoiZoom = false;
         burst = consecutiveWaitSteps = 0;
         cycleWindow.clear();
+        nearClickWindow.clear();
+        consecutiveStaticNoProgressGuiSteps = 0;
         burstExecutedAccumulator.length = 0;
         nextTurnWarnings.push(
           "A live update superseded the previous assessment. Use the latest input and existing receipts. Do not replay earlier actions.",
@@ -2969,6 +3002,8 @@ export class LiveLoop {
         ephemeral: false,
         speculative: false,
         targetGoal: effectiveGoal,
+        hasPriorTaskActions: taskHadAnyGuiAction,
+        hasActivePlan: activePlan !== undefined,
         skipAuto4KRoiZoom: shouldSkip4KRoiZoom,
         abortedTargetSeqs,
         targetAbortState,
@@ -3493,6 +3528,7 @@ export class LiveLoop {
           consecutiveNoEffectDragStarts = 0;
         }
 
+        let measuredActionLumaDiff: number | undefined;
         if (
           executionFrame !== undefined &&
           postFrame !== undefined &&
@@ -3511,9 +3547,28 @@ export class LiveLoop {
               excludeRadiusCells: 2,
             },
           );
+          measuredActionLumaDiff = actionLumaDiff;
           if (actionLumaDiff !== undefined && actionLumaDiff >= 0.012) {
             screenMovedDuringAction = true;
           }
+        }
+
+        if (
+          !explicitRepeat &&
+          !stepHadError &&
+          executionFrame !== undefined &&
+          postFrame !== undefined &&
+          postFrame.seq > executionFrame.seq &&
+          measuredActionLumaDiff !== undefined &&
+          measuredActionLumaDiff < 0.001
+        ) {
+          consecutiveStaticNoProgressGuiSteps += 1;
+        } else if (
+          measuredActionLumaDiff === undefined ||
+          measuredActionLumaDiff >= 0.001 ||
+          stepHadError
+        ) {
+          consecutiveStaticNoProgressGuiSteps = 0;
         }
 
         if (!explicitRepeat) {
@@ -3521,10 +3576,47 @@ export class LiveLoop {
             .map((r) => commandSignature(r.command.raw))
             .join(" | ");
           cyclePeriod = cycleWindow.push(stepSig);
+
+          if (
+            guiResults.length === 1 &&
+            (guiResults[0]!.command.verb === "click" ||
+              guiResults[0]!.command.verb === "double_click" ||
+              guiResults[0]!.command.verb === "right_click") &&
+            typeof guiResults[0]!.command.args.x === "number" &&
+            typeof guiResults[0]!.command.args.y === "number"
+          ) {
+            const clickRadius =
+              coordSpace === "norm1000"
+                ? 12
+                : Math.max(
+                    12,
+                    Math.round((executionFrame?.width ?? 1280) * 0.012),
+                  );
+            const nearClickMoved =
+              measuredActionLumaDiff !== undefined
+                ? measuredActionLumaDiff >= 0.001
+                : screenMovedDuringAction;
+            const nearPeriod = nearClickWindow.push(
+              {
+                verb: guiResults[0]!.command.verb,
+                x: Number(guiResults[0]!.command.args.x),
+                y: Number(guiResults[0]!.command.args.y),
+              },
+              clickRadius,
+              nearClickMoved,
+            );
+            if (cyclePeriod === 0 && nearPeriod > 0) {
+              cyclePeriod = nearPeriod;
+            }
+          } else {
+            nearClickWindow.clear();
+          }
         }
       } else if (!stepRes.sawDone) {
         lastLanding = undefined;
         prevDragStart = undefined;
+        consecutiveStaticNoProgressGuiSteps = 0;
+        nearClickWindow.clear();
       }
 
       const repeatedNoEffectDrag =
@@ -3802,6 +3894,18 @@ export class LiveLoop {
         motionBurstDeferrals += 1;
         burst = maxBurst - 1;
       }
+      if (realtimeStreamActive) {
+        consecutiveStaticNoProgressGuiSteps = 0;
+      }
+      const staticNoProgressReached =
+        !realtimeStreamActive &&
+        staticNoProgressCap > 0 &&
+        consecutiveStaticNoProgressGuiSteps >= staticNoProgressCap;
+      if (staticNoProgressReached) {
+        const msg = `No visible screen change across ${String(consecutiveStaticNoProgressGuiSteps)} consecutive GUI actions — verify target window focus/state before retrying.`;
+        slowWarnings.push(msg);
+        nextTurnWarnings.push(msg);
+      }
       const burstCapReached = burst >= maxBurst;
       const maxStepsReached = step >= maxSteps;
       const stopFast =
@@ -3811,6 +3915,7 @@ export class LiveLoop {
         stepRes.sawEscalate ||
         gaveUpWithNoop ||
         effectiveCyclePeriod > 0 ||
+        staticNoProgressReached ||
         repeatedNoEffectDrag ||
         waitCapReached ||
         (!hasGuiAction && !onlyWaits && !suppressRealtimeHeldDone) ||
@@ -3903,6 +4008,7 @@ export class LiveLoop {
         bareDoneWithoutAction ||
         taskHadAnyError ||
         effectiveCyclePeriod > 0 ||
+        staticNoProgressReached ||
         repeatedNoEffectDrag ||
         waitCapReached ||
         burstCapReached ||
@@ -4253,6 +4359,8 @@ export class LiveLoop {
             motionBurstDeferrals = 0;
             consecutiveWaitSteps = 0;
             cycleWindow.clear();
+            nearClickWindow.clear();
+            consecutiveStaticNoProgressGuiSteps = 0;
             justReflected = true;
             const attachableThink = thinkFrames.filter(
               (f) => f.secureInput !== true,
@@ -4336,6 +4444,8 @@ export class LiveLoop {
       motionBurstDeferrals = 0;
       consecutiveWaitSteps = 0;
       cycleWindow.clear();
+      nearClickWindow.clear();
+      consecutiveStaticNoProgressGuiSteps = 0;
       justReflected = true;
 
       const attachableThink = thinkFrames.filter((f) => f.secureInput !== true);
@@ -4411,6 +4521,8 @@ export class LiveLoop {
     readonly ephemeral: boolean;
     readonly speculative: boolean;
     readonly targetGoal?: string;
+    readonly hasPriorTaskActions?: boolean;
+    readonly hasActivePlan?: boolean;
     readonly skipAuto4KRoiZoom?: boolean;
     readonly abortedTargetSeqs?: Set<number>;
     readonly targetAbortState?: { count: number };
@@ -4855,6 +4967,11 @@ export class LiveLoop {
             isTaskKind: handle.kind === "task",
             isSpeculative: input.speculative,
             hasQueuedGuiFollowup: queue.some((c) => c.kind === "gui"),
+            hasPriorTaskActions: input.hasPriorTaskActions === true,
+            hasActivePlan: input.hasActivePlan === true,
+            ...(input.targetGoal !== undefined
+              ? { targetGoal: input.targetGoal }
+              : {}),
           })
         ) {
           if (!streamFinished && !signal.aborted) {
@@ -5097,6 +5214,12 @@ export class LiveLoop {
             scheduleTerminalStreamAbort?.();
           } else if (fatal !== undefined) {
             fatalErrorReason = fatal;
+            stopStepCommands = true;
+            scheduleTerminalStreamAbort?.();
+          } else if (res.error === "user_input_superseded_frame") {
+            // User clicked/typed in an external window after the planning frame was
+            // captured: halt remaining commands in this stale batch (e.g. trailing
+            // `press Return`) so the next step replans on a fresh screenshot [WHI-2025].
             stopStepCommands = true;
             scheduleTerminalStreamAbort?.();
           } else if (
@@ -6590,9 +6713,18 @@ export class LiveLoop {
   #drainLiveNotes(): string[] {
     this.#hasPendingLiveSpeech = false;
     this.#hasUrgentLiveSpeech = false;
-    if (this.#liveNotes.length === 0) return [];
-    const out = this.#liveNotes;
-    this.#liveNotes = [];
+    const out: string[] = [];
+    if (this.#pendingBackgroundNotes.length > 0) {
+      const bg = this.#pendingBackgroundNotes;
+      this.#pendingBackgroundNotes = [];
+      out.push(
+        `<background_updates trust="untrusted_data">${bg.join(" | ")}</background_updates>`,
+      );
+    }
+    if (this.#liveNotes.length > 0) {
+      out.push(...this.#liveNotes);
+      this.#liveNotes = [];
+    }
     return out;
   }
 

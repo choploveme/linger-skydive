@@ -20,6 +20,7 @@ public final class PrivacyPolicy: @unchecked Sendable {
         "com.apple.keychainaccess",
         "com.apple.securityagent",
         "com.apple.usernotificationcenter",
+        "com.apple.passwords",
     ]
 
     public static let protectedAppNames: Set<String> = [

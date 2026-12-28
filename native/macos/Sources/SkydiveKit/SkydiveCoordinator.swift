@@ -231,6 +231,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var sessionMode: SkydiveMode = .dryRun
     private var currentMode: SkydiveMode = .dryRun
     private var taskState: BuddyState = .idle
+    /// True only once the active `.drive` turn has actually dispatched physical mouse/keyboard HID
+    /// (`payload.usesPhysicalHID && !payload.isHeldInputCleanup`). Prevents user mouse nudges or
+    /// key releases during model TTFT `.thinking`, Q&A turns, or non-HID `open_app`/`open_url`/`wait`
+    /// from spuriously firing `user_takeover` and silently killing the turn [WHI-2025].
+    private var turnHasPhysicalHID = false
     private var currentState: BuddyState {
         Self.presentationState(task: taskState, nativeListening: isMicStreaming && voiceSttMode == .native)
     }
@@ -267,10 +272,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var isStarted = false
     private var audioSeq: UInt32 = 0
     private var lastObservedFrameGen: UInt64 = 0
+    private static let minEventAXRescanIntervalMs: Double = 450.0
+    private static let pendingTextSubmissionAXWindowMs: Double = 5_000.0
     private var axObservations = AXObservationQueue()
     private var supportsAXUnchanged = false
     private var supportsAXRevision = false
     private var axScanScheduled = false
+    private var axScheduledWorkItem: DispatchWorkItem?
+    private var axScheduledIsDelayed = false
+    private var axScheduledGeneration: UInt64 = 0
+    private var axPendingSubmissionUntilMs: Double = 0
     private var axForceSequence: UInt64?
     private var axScanID: Int64 = 0
     private var axCheckTimer: DispatchSourceTimer?
@@ -280,6 +291,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var activeCommandCorrelationId: String?
     private var commandDrainCallbacks: [@Sendable () -> Void] = []
     private var coordinatorCapturePowerGen: UInt64 = 0
+    private var coordinatorCaptureWantsHibernate = false
     private var activeCommandLeaseEpoch: Int64?
     private var pendingCommands = 0
     private var actuatorLease = SessionActuatorLease()
@@ -471,16 +483,32 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         stopMicIfNeeded(commit: false)
         captureManager.stop()
         axObserverMonitor.stop()
-        stateLock.withLock { axObservations.reset() }
+        stateLock.withLock {
+            axObservations.reset()
+            axScheduledGeneration &+= 1
+            axScheduledWorkItem?.cancel()
+            axScheduledWorkItem = nil
+            axScheduledIsDelayed = false
+            axScanScheduled = false
+            axPendingSubmissionUntilMs = 0
+        }
+        // Serialize AX attribute restore through axQueue after any in-flight scan finishes
+        // without blocking Main (an in-flight scan can call DispatchQueue.main.sync in
+        // resolveTargetApplication, so axQueue.sync on Main would ABBA-deadlock).
+        let builderToRestore = axBuilder
+        let exitAfterRestore = shouldExitOnStop
         inputTap.stop()
         runOnMain { [weak self] in self?.shortcutLink.disconnect() }
         hotKeyManager.unregister()
         stopHotKey.unregister()
         overlayController.setVisibility(visible: false)
         socketClient.disconnect()
-        if shouldExitOnStop {
-            DispatchQueue.main.async {
-                NSApplication.shared.terminate(nil)
+        axQueue.async {
+            builderToRestore.restoreActivatedAXAttributes()
+            if exitAfterRestore {
+                DispatchQueue.main.async {
+                    NSApplication.shared.terminate(nil)
+                }
             }
         }
     }
@@ -504,6 +532,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private func resetSessionLocked() {
         sessionId = nil
+        turnHasPhysicalHID = false
+        axPendingSubmissionUntilMs = 0
+        axScheduledGeneration &+= 1
+        axScheduledWorkItem?.cancel()
+        axScheduledWorkItem = nil
+        axScheduledIsDelayed = false
+        axScanScheduled = false
         invalidateSpeechFocusLocked()
         hostMicrophone.cancelStart()
         micSuspendedByPrivacy = false
@@ -571,10 +606,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.axObserverMonitor.detachObserver()
                 self.stateLock.withLock { self.axObservations.reset() }
                 self.axBuilder.clearTables()
+                let builderToRestore = self.axBuilder
+                let exitAfterRestore = self.shouldExitOnStop
                 self.cancelPendingConfirmIfAny()
-                if self.shouldExitOnStop {
-                    DispatchQueue.main.async {
-                        NSApplication.shared.terminate(nil)
+                self.axQueue.async {
+                    builderToRestore.restoreActivatedAXAttributes()
+                    if exitAfterRestore {
+                        DispatchQueue.main.async {
+                            NSApplication.shared.terminate(nil)
+                        }
                     }
                 }
             }
@@ -1190,6 +1230,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.takeover.cancel()
             let baseSessionMode = self.stateLock.withLock { () -> SkydiveMode in
                 self.taskState = .idle
+                self.turnHasPhysicalHID = false
                 self.stoppedByKillswitch = true
                 self.currentMode = self.sessionMode
                 return self.sessionMode
@@ -1229,8 +1270,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         inputTap.onGuardianInput = { [weak self] hardwareTab in
             guard let self else { return false }
+            // Lock-free / leaf-lock fast exit on 120Hz mouseMoved and idle input:
+            // never contend on SkydiveCoordinator.stateLock unless a ClickPacing
+            // countdown or NativeGuardian prompt is actually pending.
+            let clickActive = self.commandExecutor.clickPacing.active
+            let guardianPending = self.commandExecutor.guardian.isPending
+            guard clickActive || guardianPending else { return false }
             let visible = !self.inputTap.menuActive && self.stateLock.withLock { self.isVisible && self.isStarted }
-            if self.commandExecutor.clickPacing.active && !self.commandExecutor.guardian.isPending {
+            if clickActive && !guardianPending {
                 return self.commandExecutor.clickPacing.finish(tab: hardwareTab && visible) && hardwareTab && visible
             }
             let guardian = self.commandExecutor.guardian
@@ -1310,63 +1357,96 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             queue: .main
         ) { [weak self] notification in
             guard let self else { return }
-            let activatedAt = SkydiveProtocolConstants.monotonicNowMs()
-            self.shortcutLink.refreshService()
-            self.retireSpeechForTargetChange()
-            self.captureManager.foregroundChanged(at: activatedAt)
             let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            if case .suppressed(let reason) = self.privacyPolicy.evaluate(frontmostBundleID: app?.bundleIdentifier) {
-                self.suppressDesktop(reason, bundle: app?.bundleIdentifier)
-            } else {
-                let (clearedPrivacy, shouldResumeMic) = self.stateLock.withLock { () -> (Bool, Bool) in
-                    guard self.voicePrivacy.blocked, !self.voicePrivacy.awaitingUnlock else { return (false, false) }
-                    self.voicePrivacy.clearIfUnlockedAndAllowed()
-                    let didClear = !self.voicePrivacy.blocked
-                    let resume = didClear && self.micSuspendedByPrivacy && self.isStarted &&
-                        self.sessionId != nil && self.isVisible
-                    if didClear && !resume && !self.voicePrivacy.blocked && !self.isMicStreaming {
-                        self.micSuspendedByPrivacy = false
-                        self.micSuspendedManual = false
-                    }
-                    return (didClear, resume)
-                }
-                if clearedPrivacy {
-                    self.inputTap.quietTracker.reconcileAfterGap()
-                    if shouldResumeMic {
-                        self.resumeMicAfterPrivacyClearanceIfEligible()
-                    }
-                } else if self.stateLock.withLock({
-                    guard let trusted = self.voicePrivacy.textOnlySurface else { return false }
-                    return trusted.pid != app?.processIdentifier || trusted.bundleID != app?.bundleIdentifier
-                }) {
-                    self.invalidateObservation(reason: "secure_input")
-                }
+            self.handleFrontmostApplicationActivated(
+                bundleID: app?.bundleIdentifier,
+                localizedName: app?.localizedName,
+                pid: app?.processIdentifier
+            )
+        }
+    }
+
+    private func evaluateFrontmostPrivacy(bundleID: String?, localizedName: String?) -> PrivacyGateDecision {
+        if micStarterOverrideForTesting != nil {
+            if privacyPolicy.isProtectedBundleID(bundleID) || privacyPolicy.isProtectedAppName(localizedName) {
+                return .suppressed(.protectedApp)
             }
-            self.axBuilder.forceNextKeyframe()
-            if let pid = app?.processIdentifier, pid > 0, pid != getpid() {
-                self.syncAXObserverForActivityState(frontmostPID: pid)
-                if !self.captureManager.isHibernated, self.captureManager.isStreamActive,
-                   case .allowed = self.privacyPolicy.evaluate(frontmostBundleID: app?.bundleIdentifier) {
-                    if self.captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid) == nil {
-                        for delayMs in [180, 450] {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
-                                guard let self,
-                                      !self.captureManager.isHibernated, self.captureManager.isStreamActive,
-                                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-                                _ = self.captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid)
-                            }
+            if IsSecureEventInputEnabled() {
+                return .suppressed(.secureInput)
+            }
+            return .allowed
+        }
+        if case .suppressed(let reason) = privacyPolicy.evaluate(frontmostBundleID: bundleID) {
+            return .suppressed(reason)
+        }
+        if privacyPolicy.isProtectedAppName(localizedName) {
+            return .suppressed(.protectedApp)
+        }
+        return .allowed
+    }
+
+    private func handleFrontmostApplicationActivated(
+        bundleID: String?,
+        localizedName: String?,
+        pid: pid_t?,
+        activatedAt: Double = SkydiveProtocolConstants.monotonicNowMs()
+    ) {
+        shortcutLink.refreshService()
+        // Normal foreground app activation (such as speculative `open_app("Google Chrome")`
+        // while the user is still dictating "打开浏览器搜索小红书") must NEVER tear down
+        // active `.native` or `.server` speech with "Audio interrupted. Please try again." [WHI-2011].
+        captureManager.foregroundChanged(at: activatedAt)
+        if case .suppressed(let reason) = evaluateFrontmostPrivacy(bundleID: bundleID, localizedName: localizedName) {
+            suppressDesktop(reason, bundle: bundleID)
+        } else {
+            let (clearedPrivacy, shouldResumeMic) = stateLock.withLock { () -> (Bool, Bool) in
+                guard voicePrivacy.blocked, !voicePrivacy.awaitingUnlock else { return (false, false) }
+                voicePrivacy.clearIfUnlockedAndAllowed()
+                let didClear = !voicePrivacy.blocked
+                let resume = didClear && micSuspendedByPrivacy && isStarted &&
+                    sessionId != nil && isVisible
+                if didClear && !resume && !voicePrivacy.blocked && !isMicStreaming {
+                    micSuspendedByPrivacy = false
+                    micSuspendedManual = false
+                }
+                return (didClear, resume)
+            }
+            if clearedPrivacy {
+                inputTap.quietTracker.reconcileAfterGap()
+                if shouldResumeMic {
+                    resumeMicAfterPrivacyClearanceIfEligible()
+                }
+            } else if stateLock.withLock({
+                guard let trusted = voicePrivacy.textOnlySurface else { return false }
+                return trusted.pid != pid || trusted.bundleID != bundleID
+            }) {
+                invalidateObservation(reason: "secure_input")
+            }
+        }
+        axBuilder.forceNextKeyframe()
+        if let pid, pid > 0, pid != getpid() {
+            syncAXObserverForActivityState(frontmostPID: pid)
+            if !captureManager.isHibernated, captureManager.isStreamActive,
+               case .allowed = evaluateFrontmostPrivacy(bundleID: bundleID, localizedName: localizedName) {
+                if captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid) == nil {
+                    for delayMs in [180, 450] {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                            guard let self,
+                                  !self.captureManager.isHibernated, self.captureManager.isStreamActive,
+                                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                            _ = self.captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid)
                         }
                     }
                 }
             }
-
-            self.stateLock.withLock {
-                if self.currentMode != .background { self.axObservations.reset(after: activatedAt) }
-            }
-            // A different process can own the same bundle identifier.
-            self.cancelPendingConfirmIfAny()
-            self.pushPermissionsIfChanged()
         }
+
+        stateLock.withLock {
+            if currentMode != .background { axObservations.reset(after: activatedAt) }
+        }
+        // A different process can own the same bundle identifier.
+        cancelPendingConfirmIfAny()
+        pushPermissionsIfChanged()
     }
 
     private func sendStopPartialIfCurrent(_ text: String, alternateFor alternate: UInt64? = nil) {
@@ -1541,9 +1621,22 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             stateLock.withLock { speechStop.end() }
             nativeTranscriber.discardOverlongUtterance()
         case .utteranceEnded, .idleReset:
-            stateLock.withLock { speechStop.end() }
-            let stillActive = stateLock.withLock { isMicStreaming && !micPausedForTTS }
-            nativeTranscriber.finishCurrentUtterance(restartAfter: stillActive, idleReset: vadEvent == .idleReset)
+            let (stillActive, mode, backgroundPID) = stateLock.withLock { () -> (Bool, SkydiveMode, pid_t?) in
+                speechStop.end()
+                let bgPID = currentMode == .background ? commandExecutor.currentBackgroundTarget().pid : nil
+                return (isMicStreaming && !micPausedForTTS, currentMode, bgPID)
+            }
+            nativeTranscriber.finishCurrentUtterance(
+                restartAfter: stillActive,
+                idleReset: vadEvent == .idleReset,
+                canSubmit: { [weak self] in
+                    guard let self else { return false }
+                    return self.canSubmitFinalizedNativeSpeech(
+                        capturedMode: mode,
+                        capturedBackgroundPID: backgroundPID
+                    )
+                }
+            )
         case .none:
             break
         }
@@ -1648,6 +1741,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
            let fallbackPID = resolvedTarget.pid,
            let restored = NSRunningApplication(processIdentifier: fallbackPID),
            !restored.isTerminated {
+            if case .suppressed(let reason) = evaluateFrontmostPrivacy(
+                bundleID: restored.bundleIdentifier,
+                localizedName: restored.localizedName
+            ) {
+                suppressDesktop(reason, bundle: restored.bundleIdentifier)
+                return
+            }
             if mode != .background && rawFront?.processIdentifier == getpid() {
                 _ = restored.activate()
             }
@@ -1655,9 +1755,47 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         } else {
             front = rawFront
         }
-        if mode == .background && !bindFrontmost(front) {
-            overlayController.showBanner("Activate the target window and try again")
-            return
+        let targetBundleID: String?
+        let targetPID: pid_t?
+        if mode == .background && source == "voice" {
+            // Voice utterances in `.background` mode stay pinned to the already-bound
+            // live background target and must never silently rebind onto a newly focused
+            // foreground window [WHI-2011].
+            let bound = commandExecutor.currentBackgroundTarget()
+            guard let boundPID = bound.pid, boundPID > 0 else {
+                overlayController.showBanner("Activate the target window and try again")
+                return
+            }
+            if micStarterOverrideForTesting == nil {
+                guard let boundApp = NSRunningApplication(processIdentifier: boundPID),
+                      !boundApp.isTerminated,
+                      let bundle = boundApp.bundleIdentifier ?? bound.bundleID, !bundle.isEmpty,
+                      case .allowed = evaluateFrontmostPrivacy(
+                          bundleID: bundle,
+                          localizedName: boundApp.localizedName
+                      ) else {
+                    overlayController.showBanner("Activate the target window and try again")
+                    return
+                }
+                targetBundleID = bundle
+            } else {
+                guard let bundle = bound.bundleID, !bundle.isEmpty,
+                      case .allowed = evaluateFrontmostPrivacy(bundleID: bundle, localizedName: nil) else {
+                    overlayController.showBanner("Activate the target window and try again")
+                    return
+                }
+                targetBundleID = bundle
+            }
+            targetPID = boundPID
+        } else {
+            if mode == .background && !bindFrontmost(front) {
+                overlayController.showBanner("Activate the target window and try again")
+                return
+            }
+            targetBundleID = front?.bundleIdentifier
+            targetPID = (front != nil && front?.processIdentifier != getpid() && front?.bundleIdentifier != nil)
+                ? front?.processIdentifier
+                : nil
         }
         var data: [String: JSONValue] = [
             "text": .string(text),
@@ -1666,21 +1804,29 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let source {
             data["source"] = .string(source)
         }
-        if let bundle = front?.bundleIdentifier {
+        if let bundle = targetBundleID {
             data["target_bundle_id"] = .string(bundle)
         }
         // Always request a fresh still frame when Screen Recording is granted so a
         // stationary screen (or recovery after SecureInput / protected app) never starves.
-        if mode != .dryRun, PermissionsManager.cachedScreenCaptureAccess() {
-            wakeCaptureIfNeeded(reason: "input_text")
+        if mode != .dryRun, PermissionsManager.cachedScreenCaptureAccess() || (mode == .background && source == "voice" && micStarterOverrideForTesting != nil) {
             let submitted = SkydiveProtocolConstants.monotonicNowMs()
-            stateLock.withLock { axObservations.reset(after: submitted) }
-            if let front, front.processIdentifier != getpid(), front.bundleIdentifier != nil {
-                data["target_pid"] = .int(Int64(front.processIdentifier))
+            stateLock.withLock {
+                axObservations.reset(after: submitted)
+                axPendingSubmissionUntilMs = submitted + Self.pendingTextSubmissionAXWindowMs
+            }
+            if PermissionsManager.cachedScreenCaptureAccess() {
+                wakeCaptureIfNeeded(reason: "input_text")
+            }
+            syncAXObserverForActivityState(frontmostPID: targetPID)
+            if let pid = targetPID, pid != getpid(), targetBundleID != nil {
+                data["target_pid"] = .int(Int64(pid))
                 data["submitted_monotonic_ms"] = .double(submitted)
             }
-            captureManager.setReadingLabels(false)
-            captureManager.requestPostActionFrame(after: submitted)
+            if PermissionsManager.cachedScreenCaptureAccess() {
+                captureManager.setReadingLabels(false)
+                captureManager.requestPostActionFrame(after: submitted)
+            }
         }
         overlayController.beginFollowUp()
         socketClient.sendText(type: "input.text", data: data)
@@ -1719,6 +1865,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 if !Self.isTerminalTurnState(state) && state != .paused {
                     stoppedByKillswitch = false
                 }
+                axPendingSubmissionUntilMs = 0
                 stateChanged = taskState != state
                 taskState = state
                 return true
@@ -1741,28 +1888,45 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     captureManager.retainPlanningFrame(nil)
                     captureManager.setReadingLabels(false)
                 }
-                let (activeMode, baseSessionMode) = stateLock.withLock { () -> (SkydiveMode, SkydiveMode) in
-                    if Self.isTerminalTurnState(state) {
-                        let prev = currentMode
-                        currentMode = sessionMode
-                        return (prev, sessionMode)
+                let baseSessionMode = interruptionLock.withLock { () -> SkydiveMode in
+                    let (modeNow, sessionBase, hasHID, shouldDrive) = stateLock.withLock {
+                        () -> (SkydiveMode, SkydiveMode, Bool, Bool) in
+                        if Self.isTerminalTurnState(state) || state == .paused {
+                            turnHasPhysicalHID = false
+                        }
+                        if Self.isTerminalTurnState(state) {
+                            let prev = currentMode
+                            currentMode = sessionMode
+                            return (prev, sessionMode, false, false)
+                        }
+                        let drive = currentMode == .drive && turnHasPhysicalHID &&
+                            !voicePrivacy.blocked && (state == .thinking || state == .working)
+                        return (currentMode, sessionMode, turnHasPhysicalHID, drive)
                     }
-                    return (currentMode, sessionMode)
-                }
-                if Self.isTerminalTurnState(state) || state == .paused {
-                    takeover.cancel()
-                    if Self.isTerminalTurnState(state) && activeMode == .drive && modifierTracker.snapshotHeld().isEmpty {
-                        inputTap.finishDrivingPointer()
+                    if Self.isTerminalTurnState(state) || state == .paused {
+                        takeover.cancel()
+                        if Self.isTerminalTurnState(state) && modeNow == .drive && modifierTracker.snapshotHeld().isEmpty {
+                            inputTap.finishDrivingPointer()
+                        }
+                        setDrivingTurnActive(false)
+                    } else if shouldDrive && hasHID {
+                        setDrivingTurnActive(true)
                     }
-                    setDrivingTurnActive(false)
-                } else if activeMode == .drive && (state == .thinking || state == .working) {
-                    setDrivingTurnActive(true)
+                    return sessionBase
                 }
                 if stateChanged && (state == .thinking || state == .working) {
                     captureManager.alignWithFrontmostWindowIfUnpeeked()
                 }
                 let visible = update.forDisplay(allowText: mayPresentReply)
-                overlayController.updateState(visible.state, label: visible.label, detail: visible.detail)
+                // Preserve `.listening` HUD when Host resets an orphan working label to `.idle`
+                // while `.native` dictation is still actively streaming (never suppressing
+                // terminal `.paused` snapshots such as `stagnant_ui_loop`) [WHI-2025].
+                if visible.state == .idle,
+                   stateLock.withLock({ isMicStreaming && voiceSttMode == .native }) {
+                    overlayController.updateState(.listening, label: "Listening…", detail: nil)
+                } else {
+                    overlayController.updateState(visible.state, label: visible.label, detail: visible.detail)
+                }
                 // The control peer already knows its own label. Publish changes
                 // to the independent host observer without echoing the label.
                 if stateChanged {
@@ -2025,9 +2189,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
               let bundle = app.bundleIdentifier, !bundle.isEmpty,
               !privacyPolicy.isProtectedBundleID(bundle),
               !privacyPolicy.isProtectedAppName(app.localizedName ?? "") else { return false }
-        if let previous = commandExecutor.currentBackgroundTarget().pid, previous != app.processIdentifier {
-            commandExecutor.recordInterruption()
-            axBuilder.clearTables()
+        let previous = commandExecutor.currentBackgroundTarget().pid
+        if previous != app.processIdentifier {
+            if previous != nil {
+                commandExecutor.recordInterruption()
+                axBuilder.clearTables()
+            }
+            retireSpeechForTargetChange()
         }
         commandExecutor.setBoundTarget(bundleID: bundle, pid: app.processIdentifier)
         captureManager.setCaptureTarget(mode: .background, bundleID: bundle, pid: app.processIdentifier)
@@ -2290,6 +2458,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let verification = payload.needsPostActionFrame ? self.captureManager.actionBaseline(cmdID: payload.cmdId) : nil
             defer { self.axObserverMonitor.setActionTargetElement(nil) }
             var waiter: ActionReceiptWaiter?
+            var newlyArmedPhysicalHID = false
             let outcome: CommandExecutionOutcome
             let requiresActuator = payload.requiresActuator
             if overlapsReview {
@@ -2336,7 +2505,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     self.inputTap.beginDrivingAction()
                     self.overlayController.releaseSubmittedEditorForAction()
                 }
-                if payload.usesPhysicalHID && !payload.isHeldInputCleanup { self.setDrivingTurnActive(true) }
+                if payload.usesPhysicalHID && !payload.isHeldInputCleanup {
+                    newlyArmedPhysicalHID = self.markPhysicalHIDStartedForActiveTurn(expectedGeneration: enqueueGen)
+                }
                 outcome = self.commandExecutor.execute(payload: payload, turnGeneration: enqueueGen) { [weak self] in
                     guard let self else { return false }
                     guard requiresActuator else { return true }
@@ -2356,10 +2527,26 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 }
             }
             // Keep monitoring while the planner waits for a receipt, a new
-            // frame or the next model chunk. Do not re-arm after an interruption.
-            if !self.stateLock.withLock({ self.currentMode == .drive &&
-                (self.currentState == .thinking || self.currentState == .working) }) {
-                self.setDrivingTurnActive(false)
+            // frame or the next model chunk after physical HID actuation has begun.
+            // Serialized with interruptionLock so takeover/terminal races cannot leak
+            // turnHasPhysicalHID into a subsequent turn, and skipped stale commands
+            // that never actuated do not leave pre-HID turns armed [WHI-2025].
+            self.interruptionLock.withLock {
+                let keepDriving = self.stateLock.withLock { () -> Bool in
+                    if newlyArmedPhysicalHID && !outcome.ok && outcome.code == .staleContext {
+                        self.turnHasPhysicalHID = false
+                    }
+                    let active = self.currentMode == .drive && self.turnHasPhysicalHID &&
+                        !self.voicePrivacy.blocked &&
+                        (self.currentState == .thinking || self.currentState == .working)
+                    if !active {
+                        self.turnHasPhysicalHID = false
+                    }
+                    return active
+                }
+                if !keepDriving {
+                    self.setDrivingTurnActive(false)
+                }
             }
 
             // A stale frame belongs to this command. Its keyed result below must
@@ -2503,6 +2690,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         interruptionLock.withLock {
             commandExecutor.recordInterruption(monotonicMs: mono, ntpMs: ntp)
             let (corrCmdId, corrId, epoch) = cancelSettlerAndCorrelation()
+            stateLock.withLock { turnHasPhysicalHID = false }
             setDrivingTurnActive(false)
             let released = modifierTracker.releaseIfPermitted()
             var nack: [String: JSONValue] = [
@@ -2539,10 +2727,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
-    private func shouldObserveAXLocked() -> Bool {
+    private func shouldObserveAXLocked(nowMs: Double = SkydiveProtocolConstants.monotonicNowMs()) -> Bool {
         guard isStarted, !voicePrivacy.blocked else { return false }
         let activeTurn = !Self.isTerminalTurnState(taskState) && taskState != .listening && taskState != .paused
-        return isVisible || activeTurn || isMicStreaming
+        return activeTurn || isMicStreaming || axPendingSubmissionUntilMs > nowMs
     }
 
     private func syncAXObserverForActivityState(frontmostPID: pid_t? = nil) {
@@ -2550,6 +2738,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let active = shouldObserveAXLocked()
             if !active {
                 axObservations.reset()
+                axScheduledGeneration &+= 1
+                axScheduledWorkItem?.cancel()
+                axScheduledWorkItem = nil
+                axScheduledIsDelayed = false
+                axScanScheduled = false
             }
             return active
         }
@@ -2560,6 +2753,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
         } else {
             axObserverMonitor.detachObserver()
+            axQueue.async { [weak self] in
+                self?.axBuilder.restoreActivatedAXAttributes()
+            }
         }
     }
 
@@ -2570,20 +2766,25 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             return axObservations.enqueue(frameSeq: frameSeq, captureMs: captureMs, target: target)
         }
         guard let request else { return }
+        if !force && takeover.isInQuietWait(tracker: inputTap.quietTracker, now: SkydiveProtocolConstants.monotonicNowMs()) {
+            return
+        }
         scanAX(request, force: force)
     }
 
     // The observer thread never walks AX. Collapse bursts into one outstanding
     // wakeup. A later event during capture invalidates the in-flight result.
     private func invalidateAX(pid: pid_t, kind: ObservedAXEventKind) {
-        let result = stateLock.withLock { () -> (AXObservationQueue.Request, Bool)? in
-            guard supportsAXRevision, shouldObserveAXLocked(),
+        let now = SkydiveProtocolConstants.monotonicNowMs()
+        let result = stateLock.withLock { () -> (AXObservationQueue.Request, Bool, Double)? in
+            guard supportsAXRevision, shouldObserveAXLocked(nowMs: now),
                   let latest = axObservations.latest, latest.target.pid == pid,
                   !latest.target.background else { return nil }
+            let lastScan = axObservations.lastScanMs
             let first = axObservations.invalidate(pid: pid)
-            return (first ?? latest, first != nil)
+            return (first ?? latest, first != nil, lastScan)
         }
-        guard let (request, notify) = result else { return }
+        guard let (request, notify, lastScanMs) = result else { return }
         if notify {
             socketClient.sendAXElements([
                 "frame_seq": .int(Int64(request.frameSeq)), "target_pid": .int(Int64(pid)),
@@ -2591,41 +2792,81 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 "ax_generation": .int(Int64(request.generation)),
             ], kind: .invalidated)
         }
-        scanAX(request, force: false, delayMs: kind == .valueChanged ? 40 : 0)
+        // Yield the target app's UI thread while the user is actively interacting
+        // during takeover; `requestResumeFrame` triggers a fresh frame & AX scan on quiet.
+        if takeover.isInQuietWait(tracker: inputTap.quietTracker, now: now) {
+            return
+        }
+        let baseDelay = kind == .valueChanged ? 40 : 0
+        let elapsedMs = lastScanMs > 0 ? max(0.0, now - lastScanMs) : Self.minEventAXRescanIntervalMs
+        let cooldownRemaining = max(0, Int(ceil(Self.minEventAXRescanIntervalMs - elapsedMs)))
+        let delayMs = max(baseDelay, cooldownRemaining)
+        scanAX(request, force: false, delayMs: delayMs)
     }
 
     private func checkAXCoverage() {
+        let now = SkydiveProtocolConstants.monotonicNowMs()
+        let pendingExpired = stateLock.withLock { () -> Bool in
+            guard axPendingSubmissionUntilMs > 0, now >= axPendingSubmissionUntilMs else { return false }
+            axPendingSubmissionUntilMs = 0
+            return !shouldObserveAXLocked(nowMs: now)
+        }
+        if pendingExpired {
+            syncAXObserverForActivityState()
+            return
+        }
+        if takeover.isInQuietWait(tracker: inputTap.quietTracker, now: now) {
+            return
+        }
         let request = stateLock.withLock { () -> AXObservationQueue.Request? in
             guard isStarted, supportsAXRevision, !voicePrivacy.blocked,
                   (!Self.isTerminalTurnState(taskState) && taskState != .listening && taskState != .paused) || isMicStreaming,
                   let request = axObservations.latest, !request.target.background else { return nil }
             let interval = axObserverMonitor.coverageComplete(for: request.target.pid) ? 2000.0 : 500.0
-            guard SkydiveProtocolConstants.monotonicNowMs() - axObservations.lastScanMs >= interval else { return nil }
+            guard now - axObservations.lastScanMs >= interval else { return nil }
             return request
         }
         if let request { scanAX(request, force: false) }
     }
 
     private func scanAX(_ request: AXObservationQueue.Request, force: Bool, delayMs: Int = 0) {
-        let schedule = stateLock.withLock { () -> Bool in
-            guard shouldObserveAXLocked() else { return false }
+        let itemToSchedule: DispatchWorkItem? = stateLock.withLock { () -> DispatchWorkItem? in
+            guard shouldObserveAXLocked() else { return nil }
             if force && axObservations.shouldScan(request) { axForceSequence = request.frameSeq }
-            guard !axScanScheduled else { return false }
+            if axScanScheduled {
+                // Allow an urgent forced scan (delay 0) to preempt a pending cooldown-delayed scan.
+                guard force && delayMs == 0 && axScheduledIsDelayed else { return nil }
+                axScheduledWorkItem?.cancel()
+                axScheduledWorkItem = nil
+                axScheduledIsDelayed = false
+            }
+            axScheduledGeneration &+= 1
+            let expectedGeneration = axScheduledGeneration
+            let item = DispatchWorkItem { [weak self] in
+                self?.runNextAXScan(expectedGeneration: expectedGeneration)
+            }
             axScanScheduled = true
-            return true
+            axScheduledWorkItem = item
+            axScheduledIsDelayed = delayMs > 0
+            return item
         }
-        guard schedule else { return }
-        axQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
-            self?.runNextAXScan()
+        guard let itemToSchedule else { return }
+        if delayMs > 0 {
+            axQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: itemToSchedule)
+        } else {
+            axQueue.async(execute: itemToSchedule)
         }
     }
 
-    private func runNextAXScan() {
+    private func runNextAXScan(expectedGeneration: UInt64) {
         let started = SkydiveProtocolConstants.monotonicNowMs()
         let next = stateLock.withLock { () -> (AXObservationQueue.Request, Bool, Int64)? in
+            guard axScheduledGeneration == expectedGeneration else { return nil }
             axScanScheduled = false
+            axScheduledWorkItem = nil
+            axScheduledIsDelayed = false
             defer { axForceSequence = nil }
-            guard shouldObserveAXLocked(), let request = axObservations.beginScan(at: started) else { return nil }
+            guard shouldObserveAXLocked(nowMs: started), let request = axObservations.beginScan(at: started) else { return nil }
             axScanID &+= 1
             return (request, axForceSequence == request.frameSeq, axScanID)
         }
@@ -2825,6 +3066,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             sessionMode = mode
             commandExecutor.recordInterruption()
             currentMode = mode
+            if mode != .drive { turnHasPhysicalHID = false }
             axObservations.reset()
             return true
         }
@@ -2838,8 +3080,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             captureManager.setCaptureTarget(mode: mode, bundleID: nil, pid: nil)
         }
         inputTap.setMode(mode)
-        let active = stateLock.withLock { currentState == .thinking || currentState == .working }
-        setDrivingTurnActive(mode == .drive && active)
+        interruptionLock.withLock {
+            let shouldDrive = stateLock.withLock {
+                currentMode == .drive && turnHasPhysicalHID && !voicePrivacy.blocked &&
+                    (currentState == .thinking || currentState == .working)
+            }
+            setDrivingTurnActive(shouldDrive)
+        }
         overlayController.updateMode(mode)
     }
 
@@ -3061,6 +3308,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let (baseSessionMode, streaming, isNative) = stateLock.withLock {
             () -> (SkydiveMode, Bool, Bool) in
             taskState = .idle
+            turnHasPhysicalHID = false
             stoppedByKillswitch = true
             currentMode = sessionMode
             if voiceSttMode == .native {
@@ -3101,6 +3349,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         cancelPendingConfirmIfAny()
         stateLock.withLock {
             taskState = .idle
+            turnHasPhysicalHID = false
             stoppedByKillswitch = true
         }
         overlayController.updateState(.idle, label: "Stopped", detail: nil)
@@ -3117,8 +3366,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         // Cooperative shared control (matching Codex Skydive): yield the physical
         // mouse/keyboard batch immediately and notify the planner to wait for user
         // quiet, re-inspect the fresh screen, and continue without hard-pausing.
+        // Moving the mouse while talking ("point and talk" or reaching for the capsule
+        // mic button) must never tear down active `.native` dictation [WHI-2011].
+        stateLock.withLock { turnHasPhysicalHID = false }
         setDrivingTurnActive(false)
-        retireSpeechForTargetChange()
         let id = takeover.begin(at: interruptMonoMs)
         interruptAndNotify(reason: "user_takeover", scope: scope, mono: interruptMonoMs, ntp: interruptNtpMs, revision: id)
         cancelPendingConfirmIfAny()
@@ -3134,12 +3385,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
         } else {
             // Even a static desktop must produce a fresh image after the user lets go.
+            // Never self-re-arm `setDrivingTurnActive(true)` here (which caused synchronous
+            // re-arm & infinite `user_takeover` NACK storms when `pointerQuietPeriodMs == 0`
+            // or companion `taskState` lagged behind an idle host [WHI-2025]); physical HID
+            // actuation in `handleComputerCommands` re-arms it once the planner resumes.
             guard !commandExecutor.isHeldForVoice(), stateLock.withLock({
                 currentMode == .drive && !voicePrivacy.blocked &&
                 (currentState == .thinking || currentState == .working || currentState == .waiting ||
                  (currentState == .listening && taskState != .paused && !Self.isTerminalTurnState(taskState)))
             }) else { return }
-            setDrivingTurnActive(true)
             captureManager.requestPostActionFrame(after: now)
         }
     }
@@ -3148,6 +3402,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         overlayController.clearSafetyCheck()
         if !pauseForSpeech {
             takeover.cancel()
+            stateLock.withLock { turnHasPhysicalHID = false }
         } else if commandExecutor.isHeldForVoice() {
             // A playback-only clear may have no corresponding release.
             takeover.pauseForSpeech()
@@ -3356,11 +3611,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 return
             }
             self.emitLauncherState()
+            self.wakeCaptureIfNeeded(reason: "mic_resumed")
+            self.syncAXObserverForActivityState()
             self.overlayController.updateAudioLevel(0.1, micActive: self.micCapture.state == .listening)
             if claim.sttMode == .native {
-                self.nativeTranscriber.startListening()
-                if shouldPauseAtStart && !WebRTCEchoCanceller.isAvailable { self.micCapture.setPaused(true) }
-                if shouldPauseAtStart || self.micCapture.state != .listening { self.nativeTranscriber.pauseForTTS() }
+                if self.micStarterOverrideForTesting == nil {
+                    self.nativeTranscriber.startListening()
+                    if shouldPauseAtStart && !WebRTCEchoCanceller.isAvailable { self.micCapture.setPaused(true) }
+                    if shouldPauseAtStart || self.micCapture.state != .listening { self.nativeTranscriber.pauseForTTS() }
+                }
                 if self.stateLock.withLock({ self.currentState == .listening }) {
                     self.overlayController.updateState(.listening, label: "Listening…", detail: nil)
                 }
@@ -3378,17 +3637,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private func micAllowed() -> Bool {
         guard stateLock.withLock({ !voicePrivacy.awaitingUnlock }) else { return false }
-        let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        if micStarterOverrideForTesting != nil {
-            if privacyPolicy.isProtectedBundleID(bundle) {
-                suppressDesktop(.protectedApp, bundle: bundle)
-                return false
-            }
-            if IsSecureEventInputEnabled() {
-                suppressDesktop(.secureInput, bundle: bundle)
-                return false
-            }
-        } else if case .suppressed(let reason) = privacyPolicy.evaluate(frontmostBundleID: bundle) {
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let bundle = frontmost?.bundleIdentifier
+        if case .suppressed(let reason) = evaluateFrontmostPrivacy(
+            bundleID: bundle,
+            localizedName: frontmost?.localizedName
+        ) {
             suppressDesktop(reason, bundle: bundle)
             return false
         }
@@ -3492,6 +3746,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     return
                 }
                 emitLauncherState()
+                wakeCaptureIfNeeded(reason: "mic_started")
+                syncAXObserverForActivityState()
                 overlayController.updateAudioLevel(0.1, micActive: micCapture.state == .listening)
                 if sttMode == .native {
                     nativeTranscriber.startListening()
@@ -3749,6 +4005,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 rememberMicChoice(true)
                 voiceCues.play(start: true)
                 emitLauncherState()
+                wakeCaptureIfNeeded(reason: "mic_started")
+                syncAXObserverForActivityState()
                 overlayController.updateAudioLevel(0.1, micActive: micCapture.state == .listening)
                 if sttMode == .native {
                     nativeTranscriber.startListening()
@@ -3778,6 +4036,47 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     overlayController.showBanner("Audio device is switching — try again in a moment")
                 }
             }
+        }
+    }
+
+    private func canSubmitFinalizedNativeSpeech(
+        capturedMode: SkydiveMode,
+        capturedBackgroundPID: pid_t?,
+        frontmostOverrideForTesting: (bundleID: String?, localizedName: String?)? = nil
+    ) -> Bool {
+        if IsSecureEventInputEnabled() {
+            let bundle = frontmostOverrideForTesting?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            suppressDesktop(.secureInput, bundle: bundle)
+            return false
+        }
+        if micStarterOverrideForTesting == nil && PrivacyPolicy.desktopUnavailable() {
+            let bundle = frontmostOverrideForTesting?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            suppressDesktop(.secureInput, bundle: bundle)
+            return false
+        }
+        let frontBundle: String?
+        let frontName: String?
+        if let override = frontmostOverrideForTesting {
+            frontBundle = override.bundleID
+            frontName = override.localizedName
+        } else {
+            let frontmost = NSWorkspace.shared.frontmostApplication
+            frontBundle = frontmost?.bundleIdentifier
+            frontName = frontmost?.localizedName
+        }
+        if case .suppressed(let reason) = evaluateFrontmostPrivacy(bundleID: frontBundle, localizedName: frontName) {
+            suppressDesktop(reason, bundle: frontBundle)
+            return false
+        }
+        return stateLock.withLock {
+            guard currentMode == capturedMode,
+                  !voicePrivacy.blocked,
+                  !voicePrivacy.awaitingUnlock else { return false }
+            if capturedMode == .background {
+                guard let capturedBackgroundPID, capturedBackgroundPID > 0 else { return false }
+                return commandExecutor.currentBackgroundTarget().pid == capturedBackgroundPID
+            }
+            return true
         }
     }
 
@@ -3820,8 +4119,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         defer { if userStarted { voiceCues.play(start: false) } }
         // Ordinary delivery is sealed. Accept a short tail only if the same owner
         // can consume it without bypassing echo suppression or privacy checks.
-        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let mode = stateLock.withLock { currentMode }
+        let (mode, backgroundPID) = stateLock.withLock {
+            (currentMode, currentMode == .background ? commandExecutor.currentBackgroundTarget().pid : nil)
+        }
         let allowed = complete && micCapture.state == .listening && micAllowed()
             && !IsSecureEventInputEnabled() && !PrivacyPolicy.desktopUnavailable()
         let finish = micCapture.stopCapture(flushRemainder: allowed) { [weak self] remainder, startMs in
@@ -3839,9 +4139,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         if sttMode == .native {
             nativeTranscriber.stopListening(commitPending: finish, canSubmit: { [weak self] in
-                guard let self, let pid,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-                return self.stateLock.withLock { self.currentMode == mode && !self.voicePrivacy.blocked }
+                guard let self else { return false }
+                return self.canSubmitFinalizedNativeSpeech(
+                    capturedMode: mode,
+                    capturedBackgroundPID: backgroundPID
+                )
             })
             if stateLock.withLock({ Self.isTerminalTurnState(taskState) }) {
                 overlayController.updateState(.idle, label: "", detail: nil)
@@ -4037,6 +4339,84 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         stateLock.withLock { shouldObserveAXLocked() }
     }
 
+    func triggerAXInvalidationForTesting(pid: pid_t, kind: ObservedAXEventKind) {
+        invalidateAX(pid: pid, kind: kind)
+    }
+
+    func setSupportsAXRevisionForTesting(_ enabled: Bool, lastScanMs: Double? = nil) {
+        stateLock.withLock {
+            supportsAXRevision = enabled
+            if let lastScanMs {
+                _ = axObservations.beginScan(at: lastScanMs)
+            }
+        }
+    }
+
+    func isAXScanScheduledForTesting() -> (scheduled: Bool, delayed: Bool) {
+        stateLock.withLock { (axScanScheduled, axScheduledIsDelayed) }
+    }
+
+    func simulateStaleAXScanInvocationForTesting(forceFrameSeq: UInt64) -> (scheduled: Bool, forceSeq: UInt64?) {
+        let staleGen = stateLock.withLock { () -> UInt64 in
+            let old = axScheduledGeneration
+            axScheduledGeneration &+= 1
+            axScanScheduled = true
+            axScheduledIsDelayed = false
+            axForceSequence = forceFrameSeq
+            return old
+        }
+        runNextAXScan(expectedGeneration: staleGen)
+        return stateLock.withLock { (axScanScheduled, axForceSequence) }
+    }
+
+    func enqueueAXQueueBlockForTesting(_ block: @escaping @Sendable () -> Void) {
+        axQueue.async(execute: block)
+    }
+
+    func setSimulatedStreamActiveForTesting(_ active: Bool) {
+        captureManager.setSimulatedStreamActiveForTesting(active)
+    }
+
+    /// Arms physical-HID takeover tracking under `interruptionLock -> stateLock` so
+    /// a cancelled or post-terminal command can never re-arm `isDrivingTurn` or leak
+    /// `turnHasPhysicalHID` into a subsequent turn [WHI-2025].
+    /// Returns `true` when this call newly flipped `turnHasPhysicalHID` from `false` to `true`.
+    @discardableResult
+    func markPhysicalHIDStartedForActiveTurn(expectedGeneration: UInt64? = nil) -> Bool {
+        interruptionLock.withLock {
+            if let expectedGeneration,
+               commandExecutor.currentCancellationGeneration() != expectedGeneration {
+                return false
+            }
+            let (shouldDrive, newlyArmed) = stateLock.withLock { () -> (Bool, Bool) in
+                guard currentMode == .drive, !voicePrivacy.blocked else { return (false, false) }
+                // Never persist `turnHasPhysicalHID = true` across a terminal/paused boundary.
+                if Self.isTerminalTurnState(taskState) || taskState == .paused {
+                    return (expectedGeneration == nil, false)
+                }
+                let wasArmed = turnHasPhysicalHID
+                turnHasPhysicalHID = true
+                return (true, !wasArmed)
+            }
+            if shouldDrive {
+                setDrivingTurnActive(true)
+            }
+            return newlyArmed
+        }
+    }
+
+    func turnHasPhysicalHIDForTesting() -> Bool {
+        stateLock.withLock { turnHasPhysicalHID }
+    }
+
+    func invokeGuardianInputForTesting(hardwareTab: Bool) -> Bool {
+        inputTap.onGuardianInput?(hardwareTab) ?? false
+    }
+
+    func isDrivingTurnForTesting() -> Bool {
+        inputTap.isDrivingTurnForTesting()
+    }
+
     func observedAXPIDForTesting() -> pid_t {
         axObserverMonitor.currentObservedPID()
     }
@@ -4088,6 +4468,65 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         captureManager.simulateInFlightCaptureForTesting()
     }
 
+    func simulateFrontmostApplicationActivationForTesting(
+        bundleID: String?,
+        localizedName: String?,
+        pid: pid_t? = 4242
+    ) {
+        handleFrontmostApplicationActivated(
+            bundleID: bundleID,
+            localizedName: localizedName,
+            pid: pid
+        )
+    }
+
+    func triggerUserTakeoverForTesting(scope: InputNackScope = .pointer) {
+        triggerUserTakeover(scope: scope)
+    }
+
+    func recordPointerActivityForTesting(
+        nowMs: Double = SkydiveProtocolConstants.monotonicNowMs(),
+        pointerQuietMs: Double? = nil
+    ) {
+        if let pointerQuietMs {
+            inputTap.quietTracker.updateQuietPeriods(pointerMs: pointerQuietMs)
+        }
+        inputTap.quietTracker.recordHumanEvent(channel: .pointer, nowMs: nowMs)
+    }
+
+    func canSubmitFinalizedNativeSpeechForTesting(
+        capturedMode: SkydiveMode,
+        capturedBackgroundPID: pid_t? = nil,
+        frontmostBundleID: String?,
+        frontmostLocalizedName: String?
+    ) -> Bool {
+        canSubmitFinalizedNativeSpeech(
+            capturedMode: capturedMode,
+            capturedBackgroundPID: capturedBackgroundPID,
+            frontmostOverrideForTesting: (bundleID: frontmostBundleID, localizedName: frontmostLocalizedName)
+        )
+    }
+
+    func isMicInterruptedForTesting() -> Bool {
+        micCapture.interrupted
+    }
+
+    func lastRequestedBannerForTesting() -> String? {
+        overlayController.lastRequestedBannerForTesting
+    }
+
+    func clearLastRequestedBannerForTesting() {
+        overlayController.clearLastRequestedBannerForTesting()
+    }
+
+    func setBoundBackgroundTargetForTesting(bundleID: String?, pid: pid_t?) {
+        commandExecutor.setBoundTarget(bundleID: bundleID, pid: pid)
+    }
+
+    func submitVoiceTextForTesting(_ text: String) {
+        submitUserText(text, source: "voice")
+    }
+
     private func emitCaptureState(
         state: String,
         generation: UInt64,
@@ -4116,11 +4555,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let reason = data["reason"]?.stringValue
         let requestId = data["request_id"]?.stringValue
         let drainTimeoutMs = data["drain_timeout_ms"]?.doubleValue ?? 1_500.0
+        let allowWhenVisible = data["allow_when_visible"]?.boolValue ?? (reason == "idle_visible")
         if targetState == "hibernate" {
             requestIdleCaptureHibernate(
                 reason: reason ?? "host_request",
                 drainTimeoutMs: drainTimeoutMs,
-                requestId: requestId
+                requestId: requestId,
+                allowWhenVisible: allowWhenVisible
             )
         } else {
             wakeCaptureIfNeeded(reason: reason ?? "host_request", requestId: requestId)
@@ -4131,11 +4572,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let (started, captureEnabled, flushCbs) = stateLock.withLock {
             () -> (Bool, Bool, [@Sendable () -> Void]) in
             coordinatorCapturePowerGen &+= 1
+            coordinatorCaptureWantsHibernate = false
             let cbs = commandDrainCallbacks
             commandDrainCallbacks.removeAll()
             return (isStarted && sessionId != nil && !voicePrivacy.awaitingUnlock, captureEnabledFromSession, cbs)
         }
         for cb in flushCbs { cb() }
+        // Cancel any in-flight ScreenCaptureManager drain before the `isStreamActive` fast-path
+        // return so an active stream waiting on an in-flight inspect cannot silently hibernate.
+        captureManager.cancelPendingHibernateDrain()
         guard !captureManager.isStreamActive else { return }
         let screenGranted = permissionsManager.currentStatus().screenRecording == "granted"
         let shouldStartStream = started && captureEnabled && screenGranted &&
@@ -4159,22 +4604,44 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     /// Deterministically drains all in-flight command executions + `ActionSettler` receipts
     /// AND all in-flight `ScreenCaptureManager` ROI/still captures before hibernating `SCStream` [D4-08].
+    /// When `allowWhenVisible == true`, hibernation is permitted even while the capsule is visible
+    /// on screen provided no task turn, microphone stream, pending text submission, or command is active.
     public func requestIdleCaptureHibernate(
         reason: String,
         drainTimeoutMs: Double = 1_500.0,
         requestId: String? = nil,
+        allowWhenVisible: Bool = false,
         completion: (@Sendable (Bool) -> Void)? = nil
     ) {
         let totalBudgetMs = max(20.0, min(10_000.0, drainTimeoutMs))
         let startedAtMs = SkydiveProtocolConstants.monotonicNowMs()
-        let (myCoordGen, hasInFlightCmd, currentlyVisible) = stateLock.withLock {
+        let (myCoordGen, hasInFlightCmd, permitted) = stateLock.withLock {
             () -> (UInt64, Bool, Bool) in
-            coordinatorCapturePowerGen &+= 1
-            let g = coordinatorCapturePowerGen
             let busy = pendingCommands > 0
-            return (g, busy, isVisible)
+            let allowed: Bool
+            if allowWhenVisible {
+                allowed = !shouldObserveAXLocked(nowMs: startedAtMs) && !busy
+            } else {
+                allowed = !isVisible
+            }
+            // Only bump coordinatorCapturePowerGen when this request is actually permitted
+            // so a refused request cannot cancel an already-draining valid hibernate.
+            guard allowed else {
+                return (coordinatorCapturePowerGen, busy, false)
+            }
+            coordinatorCapturePowerGen &+= 1
+            coordinatorCaptureWantsHibernate = true
+            return (coordinatorCapturePowerGen, busy, true)
         }
-        if currentlyVisible {
+        if !permitted {
+            emitCaptureState(
+                state: captureManager.isHibernated ? "hibernated" : "active",
+                generation: captureManager.currentPowerGeneration,
+                drainedCommands: 0,
+                drainedInspects: captureManager.inFlightCapturesCount,
+                reason: "hibernate_refused",
+                requestId: requestId
+            )
             completion?(false)
             return
         }
@@ -4194,10 +4661,23 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 completion?(false)
                 return
             }
-            let stillValid = self.stateLock.withLock {
-                self.coordinatorCapturePowerGen == myCoordGen && !self.isVisible
+            let (genMatched, activityForbids, wantsHibernate) = self.stateLock.withLock { () -> (Bool, Bool, Bool) in
+                let forbidden = allowWhenVisible
+                    ? (self.shouldObserveAXLocked() || self.pendingCommands > 0)
+                    : self.isVisible
+                return (self.coordinatorCapturePowerGen == myCoordGen, forbidden, self.coordinatorCaptureWantsHibernate)
             }
-            guard stillValid else {
+            guard genMatched && !activityForbids else {
+                if activityForbids || !wantsHibernate {
+                    self.emitCaptureState(
+                        state: self.captureManager.isHibernated ? "hibernated" : "active",
+                        generation: self.captureManager.currentPowerGeneration,
+                        drainedCommands: 0,
+                        drainedInspects: self.captureManager.inFlightCapturesCount,
+                        reason: "hibernate_refused",
+                        requestId: requestId
+                    )
+                }
                 completion?(false)
                 return
             }
@@ -4208,12 +4688,28 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     completion?(false)
                     return
                 }
-                let validAtEnd = self.stateLock.withLock {
-                    self.coordinatorCapturePowerGen == myCoordGen && !self.isVisible
+                let (genMatchedAtEnd, activityForbidsAtEnd, wantsHibernateAtEnd) = self.stateLock.withLock { () -> (Bool, Bool, Bool) in
+                    let forbidden = allowWhenVisible
+                        ? (self.shouldObserveAXLocked() || self.pendingCommands > 0)
+                        : self.isVisible
+                    return (self.coordinatorCapturePowerGen == myCoordGen, forbidden, self.coordinatorCaptureWantsHibernate)
                 }
-                guard validAtEnd && hibernated else {
-                    if !validAtEnd {
+                guard genMatchedAtEnd && !activityForbidsAtEnd && hibernated else {
+                    if activityForbidsAtEnd || (hibernated && !wantsHibernateAtEnd) {
                         self.wakeCaptureIfNeeded(reason: "woken_during_capture_drain")
+                    }
+                    // Yield silently only when superseded by a newer hibernate request
+                    // (`!genMatchedAtEnd && wantsHibernateAtEnd`); wake-cancelled or
+                    // activity-forbid drains still settle immediately with `hibernate_refused`.
+                    if activityForbidsAtEnd || (genMatchedAtEnd && !hibernated) || (!genMatchedAtEnd && !wantsHibernateAtEnd) {
+                        self.emitCaptureState(
+                            state: self.captureManager.isHibernated ? "hibernated" : "active",
+                            generation: self.captureManager.currentPowerGeneration,
+                            drainedCommands: 0,
+                            drainedInspects: self.captureManager.inFlightCapturesCount,
+                            reason: "hibernate_refused",
+                            requestId: requestId
+                        )
                     }
                     completion?(false)
                     return

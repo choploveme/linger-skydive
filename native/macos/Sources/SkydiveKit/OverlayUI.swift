@@ -1311,6 +1311,20 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     private var bannerView: NSVisualEffectView?
     private var bannerLabel: NSTextField?
     private var bannerHideWorkItem: DispatchWorkItem?
+    private let bannerTestLock = NSLock()
+    private var lastRequestedBannerForTestingStorage: String?
+
+    var lastRequestedBannerForTesting: String? {
+        bannerTestLock.lock()
+        defer { bannerTestLock.unlock() }
+        return lastRequestedBannerForTestingStorage
+    }
+
+    func clearLastRequestedBannerForTesting() {
+        bannerTestLock.lock()
+        lastRequestedBannerForTestingStorage = nil
+        bannerTestLock.unlock()
+    }
 
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
@@ -2372,6 +2386,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }
 
     public func showBanner(_ text: String, duration: TimeInterval = 2.8) {
+        bannerTestLock.lock()
+        lastRequestedBannerForTestingStorage = text
+        bannerTestLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isVisible else { return }
             self.buildPanelIfNeeded()
@@ -4107,6 +4124,14 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] event in
             guard let self else { return }
+            if event.type == .mouseMoved &&
+                !self.isVisible &&
+                !self.isDraggingCapsule &&
+                self.workingPill == nil &&
+                self.replyReader == nil &&
+                self.activeConfirmId == nil {
+                return
+            }
             let pt = NSEvent.mouseLocation
             self.refreshMousePassthrough(screenPoint: pt)
             if event.type != .mouseMoved && self.isComposerOpen && self.editorFocused {
@@ -4167,7 +4192,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     func refreshMousePassthrough(screenPoint: NSPoint) {
         guard let panel else { return }
         if isDraggingCapsule {
-            panel.ignoresMouseEvents = false
+            if panel.ignoresMouseEvents {
+                panel.ignoresMouseEvents = false
+            }
             return
         }
         let localPt = NSPoint(
@@ -4189,7 +4216,10 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             // cursor here can immediately undo the hover and hide the close icon.
             layoutCapsuleContents(animated: false, refreshPointer: false)
         }
-        panel.ignoresMouseEvents = !interactive
+        let desiredIgnoresMouseEvents = !interactive
+        if panel.ignoresMouseEvents != desiredIgnoresMouseEvents {
+            panel.ignoresMouseEvents = desiredIgnoresMouseEvents
+        }
     }
 
     private func tickConfirmCountdown() {

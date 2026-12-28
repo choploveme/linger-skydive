@@ -20,7 +20,8 @@ export type SkydiveHostEventKind =
   | "safety.confirm_requested"
   | "safety.confirm_resolved"
   | "delegation.completed"
-  | "delegation.rejected";
+  | "delegation.rejected"
+  | "background.note";
 
 export type SkydiveSnapshotDropReason =
   | "consent_not_granted"

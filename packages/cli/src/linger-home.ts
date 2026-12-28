@@ -2,10 +2,11 @@ import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  SkydiveHostProvisionPayload,
-  SkydiveHostProvisionSpeech,
-  SkydiveHostProvisionVisionModel,
+import {
+  DEFAULT_IDLE_CAPTURE_HIBERNATE_MS,
+  type SkydiveHostProvisionPayload,
+  type SkydiveHostProvisionSpeech,
+  type SkydiveHostProvisionVisionModel,
 } from "@linger-skydive/core";
 
 const MAX_STATE_BYTES = 512 * 1024;
@@ -262,9 +263,15 @@ function discoverSileroVadPath(homeDir: string): string | undefined {
 }
 
 export function defaultLingerHomeDir(): string {
-  return (
-    process.env.SIMPLEXAI_HOME?.trim() || path.join(os.homedir(), ".simplexai")
-  );
+  const explicitEnv =
+    process.env.LINGER_HOME?.trim() || process.env.SIMPLEXAI_HOME?.trim();
+  if (explicitEnv) return explicitEnv;
+  const home = os.homedir();
+  const dotLinger = path.join(home, ".linger");
+  const dotSimplex = path.join(home, ".simplexai");
+  if (existsSync(dotLinger)) return dotLinger;
+  if (existsSync(dotSimplex)) return dotSimplex;
+  return dotSimplex;
 }
 
 export function discoverLingerHomeInventory(
@@ -625,7 +632,8 @@ export function buildProvisionFromLingerHome(options: {
         (process.platform === "darwin"
           ? "Command+Shift+Space"
           : "Ctrl+Shift+Space"),
-      idleCaptureHibernateMs: 0,
+      proactiveWatch: false,
+      idleCaptureHibernateMs: DEFAULT_IDLE_CAPTURE_HIBERNATE_MS,
     },
   };
 }

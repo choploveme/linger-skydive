@@ -33,6 +33,7 @@ import {
   type AxElementEntry,
   type AxElementsData,
   type AxUnchangedData,
+  type AxVerifiedData,
   type ComputerCommandItem,
   type ComputerCommandResultsData,
   type ComputerCommandTargetPoint,
@@ -414,6 +415,21 @@ export interface CompanionExecutorOptions {
    */
   readonly enableHostDirectOpen?: boolean;
   readonly onRequestWakeCapture?: (reason: string) => void;
+  /**
+   * Optional async pre-dispatch barrier invoked immediately before any
+   * physical desktop input (`drive` mode) is written to the companion. Used in
+   * thin-host mode to acquire/confirm the external foreground lease when
+   * background CUA/Browser-Use tasks are active.
+   */
+  readonly onBeforePhysicalInput?: (info: {
+    readonly cmdId: string;
+    readonly summary: string;
+    readonly mode: SkydiveMode;
+    readonly signal: AbortSignal;
+  }) =>
+    | Promise<{ readonly allowed: boolean; readonly reason?: string } | void>
+    | { readonly allowed: boolean; readonly reason?: string }
+    | void;
   readonly onBeforeDispatch?: (cmdId: string, summary: string) => void;
   readonly onAbortDispatch?: (cmdId: string) => void;
   readonly onSay?: (text: string) => void | Promise<void>;
@@ -1005,6 +1021,9 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #isScreenCaptureAvailable: (() => boolean) | undefined;
   readonly #enableHostDirectOpen: boolean;
   readonly #onRequestWakeCapture: ((reason: string) => void) | undefined;
+  readonly #onBeforePhysicalInput:
+    | CompanionExecutorOptions["onBeforePhysicalInput"]
+    | undefined;
   readonly #onBeforeDispatch:
     | ((cmdId: string, summary: string) => void)
     | undefined;
@@ -1038,6 +1057,7 @@ export class CompanionExecutor implements LiveExecutor {
   #secureInputFlag = false;
 
   #taskActive = false;
+  #taskSurfaceRefreshedCaptureMs: number | undefined;
   #displayLocked = false;
   #lockedDisplayId: number | undefined;
   #switchingDisplayToId: number | undefined;
@@ -1113,6 +1133,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#isScreenCaptureAvailable = options.isScreenCaptureAvailable;
     this.#enableHostDirectOpen = options.enableHostDirectOpen ?? false;
     this.#onRequestWakeCapture = options.onRequestWakeCapture;
+    this.#onBeforePhysicalInput = options.onBeforePhysicalInput;
     this.#onBeforeDispatch = options.onBeforeDispatch;
     this.#onAbortDispatch = options.onAbortDispatch;
     this.#onSay = options.onSay;
@@ -1131,6 +1152,26 @@ export class CompanionExecutor implements LiveExecutor {
   // A duplicate scan confirms a frame only for the scroll shortcut. Never
   // relabel the original table or grant freshness to AX presses / typing.
   #scrollMeta?: MediaFrameMetaData;
+  // Extends read-only hint freshness for `hasHighConfidenceAxHit` (never native AX actuation).
+  #verifiedAxFrameSeq?: number;
+
+  onAxVerified(proof: AxVerifiedData): void {
+    const ax = this.#latestAx;
+    if (
+      !ax ||
+      ax.table_id !== proof.table_id ||
+      ax.target_pid !== proof.target_pid ||
+      ax.target_bundle_id !== proof.target_bundle_id
+    ) {
+      return;
+    }
+    if (
+      this.#verifiedAxFrameSeq === undefined ||
+      proof.frame_seq > this.#verifiedAxFrameSeq
+    ) {
+      this.#verifiedAxFrameSeq = proof.frame_seq;
+    }
+  }
 
   onAxUnchanged(proof: AxUnchangedData): void {
     const meta = this.#latestMeta,
@@ -1407,6 +1448,7 @@ export class CompanionExecutor implements LiveExecutor {
     const sanitized = sanitizeAxElements(ax);
     this.#everReceivedAx = true;
     this.#latestAx = sanitized;
+    this.#verifiedAxFrameSeq = sanitized.frame_seq;
     this.#scrollMeta =
       this.#latestMeta?.seq === sanitized.frame_seq
         ? this.#latestMeta
@@ -2145,18 +2187,21 @@ export class CompanionExecutor implements LiveExecutor {
   invalidateAx(): void {
     this.#controlBinding = undefined;
     this.#latestAx = undefined;
+    this.#verifiedAxFrameSeq = undefined;
     this.#scrollMeta = undefined;
     // Keep historical AX evidence for pre-click target-swap checks.
   }
 
   invalidateCapture(): void {
     this.#actionBasis = undefined;
+    this.#taskSurfaceRefreshedCaptureMs = undefined;
     this.#cancelPendingConfirm("confirm_stale_context");
     this.#flushAllMetaAndAxWaiters();
     this.#lastSecondaryPeekMeta = undefined;
     this.#latestMeta = undefined;
     this.#scrollMeta = undefined;
     this.#latestAx = undefined;
+    this.#verifiedAxFrameSeq = undefined;
     this.#axByCompanionSeq.clear();
   }
 
@@ -2188,6 +2233,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#releaseTaskLease("completed");
     }
     this.#taskActive = true;
+    this.#taskSurfaceRefreshedCaptureMs = undefined;
     this.#displayLocked = true;
     this.#lockedDisplayId = this.#latestMeta?.display_id;
     this.#switchingDisplayToId = undefined;
@@ -2215,6 +2261,7 @@ export class CompanionExecutor implements LiveExecutor {
     } finally {
       const hadDisplayLock = this.#displayLocked;
       this.#taskActive = false;
+      this.#taskSurfaceRefreshedCaptureMs = undefined;
       this.#displayLocked = false;
       this.#lockedDisplayId = undefined;
       this.#switchingDisplayToId = undefined;
@@ -2914,6 +2961,30 @@ export class CompanionExecutor implements LiveExecutor {
       }
       if (binding) this.#controlBinding = undefined;
       const summary = cmdsToSend.map((c) => c.line).join("; ") || cmd.raw;
+
+      if (needsLease && mode === "drive" && this.#onBeforePhysicalInput) {
+        const barrier = await this.#onBeforePhysicalInput({
+          cmdId,
+          summary,
+          mode,
+          signal,
+        });
+        if (signal.aborted) {
+          return this.#finishResult(cmd, startedAt, false, "aborted");
+        }
+        if (this.#getMode() !== "drive") {
+          return this.#finishResult(cmd, startedAt, false, "mode_changed");
+        }
+        if (barrier && barrier.allowed === false) {
+          return this.#finishResult(
+            cmd,
+            startedAt,
+            false,
+            barrier.reason ?? "foreground_lease_denied",
+          );
+        }
+      }
+
       const frameSeq =
         approvedGrant?.frameSeq ??
         this.#latestMeta?.seq ??
@@ -2924,8 +2995,12 @@ export class CompanionExecutor implements LiveExecutor {
         this.#latestMeta?.frame_gen ??
         frame?.frameGen ??
         0;
-      const captureMonotonicMs =
-        this.#latestMeta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
+      const captureMonotonicMs = this.#resolveDispatchCaptureMonotonicMs(
+        frame,
+        retriedContext,
+      );
+      const preDispatchLatestMono =
+        this.#latestMeta?.capture_monotonic_ms ?? captureMonotonicMs;
       const captureNtpMs = this.#latestMeta?.capture_ntp_ms;
       const preOpenBundleId = this.#latestMeta?.frontmost_bundle_id;
       const payload: ComputerCommandsData = {
@@ -3036,6 +3111,7 @@ export class CompanionExecutor implements LiveExecutor {
         !localScroll &&
         !retriedContext &&
         !signal.aborted &&
+        receipt.error !== "user_input_superseded_frame" &&
         (code === "stale_context" ||
           receipt.error === "stale_context" ||
           code === "stale_display_frame")
@@ -3053,7 +3129,7 @@ export class CompanionExecutor implements LiveExecutor {
         await this.#waitForFreshFrameMeta(
           frameSeq,
           frameGen,
-          captureMonotonicMs,
+          preDispatchLatestMono,
           this.#staleContextFreshMetaTimeoutMs,
           signal,
           code === "stale_display_frame"
@@ -3095,7 +3171,7 @@ export class CompanionExecutor implements LiveExecutor {
         const gotFresh = await this.#waitForFreshFrameMeta(
           frameSeq,
           frameGen,
-          captureMonotonicMs,
+          preDispatchLatestMono,
           this.#postOpenFreshMetaTimeoutMs,
           signal,
           "post_open_activation",
@@ -3522,8 +3598,11 @@ export class CompanionExecutor implements LiveExecutor {
         "switch_display",
         targetDisplayId,
       );
-      if (switched && this.#displayLocked) {
-        this.#lockedDisplayId = targetDisplayId;
+      if (switched) {
+        this.#recordTaskSurfaceRefresh();
+        if (this.#displayLocked) {
+          this.#lockedDisplayId = targetDisplayId;
+        }
       }
       return switched;
     } finally {
@@ -3736,6 +3815,29 @@ export class CompanionExecutor implements LiveExecutor {
 
       const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
+
+      if (needsLease && mode === "drive" && this.#onBeforePhysicalInput) {
+        const barrier = await this.#onBeforePhysicalInput({
+          cmdId,
+          summary,
+          mode,
+          signal,
+        });
+        if (signal.aborted) {
+          return { sent: false, ok: false, error: "aborted" };
+        }
+        if (this.#getMode() !== "drive") {
+          return { sent: false, ok: false, error: "mode_changed" };
+        }
+        if (barrier && barrier.allowed === false) {
+          return {
+            sent: false,
+            ok: false,
+            error: barrier.reason ?? "foreground_lease_denied",
+          };
+        }
+      }
+
       const frameSeq =
         approvedGrant?.frameSeq ??
         this.#latestMeta?.seq ??
@@ -3746,8 +3848,12 @@ export class CompanionExecutor implements LiveExecutor {
         this.#latestMeta?.frame_gen ??
         frame?.frameGen ??
         0;
-      const captureMonotonicMs =
-        this.#latestMeta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
+      const captureMonotonicMs = this.#resolveDispatchCaptureMonotonicMs(
+        frame,
+        retriedContext,
+      );
+      const preDispatchLatestMono =
+        this.#latestMeta?.capture_monotonic_ms ?? captureMonotonicMs;
       const captureNtpMs = this.#latestMeta?.capture_ntp_ms;
       const payload: ComputerCommandsData = {
         cmd_id: cmdId,
@@ -3822,6 +3928,7 @@ export class CompanionExecutor implements LiveExecutor {
         !receipt.ok &&
         !retriedContext &&
         !signal.aborted &&
+        receipt.error !== "user_input_superseded_frame" &&
         (code === "stale_context" ||
           receipt.error === "stale_context" ||
           code === "stale_display_frame")
@@ -3833,7 +3940,7 @@ export class CompanionExecutor implements LiveExecutor {
         await this.#waitForFreshFrameMeta(
           frameSeq,
           frameGen,
-          captureMonotonicMs,
+          preDispatchLatestMono,
           this.#staleContextFreshMetaTimeoutMs,
           signal,
           code === "stale_display_frame"
@@ -4658,7 +4765,9 @@ export class CompanionExecutor implements LiveExecutor {
       return false;
     }
     const pt = this.#projectPoint(rawX, rawY, frame);
-    const hit = this.#resolveAxHit(pt.gx, pt.gy);
+    const hit = this.#resolveAxHit(pt.gx, pt.gy, undefined, {
+      allowVerifiedHintFreshness: true,
+    });
     return (
       hit !== undefined &&
       hit.element.enabled !== false &&
@@ -4671,6 +4780,7 @@ export class CompanionExecutor implements LiveExecutor {
     gx: number,
     gy: number,
     binding?: LiveCommand["exactControl"],
+    options?: { readonly allowVerifiedHintFreshness?: boolean },
   ):
     | { readonly tableId: string; readonly element: AxElementEntry }
     | undefined {
@@ -4691,7 +4801,13 @@ export class CompanionExecutor implements LiveExecutor {
     if (expectedBundle && ax.target_bundle_id !== expectedBundle) {
       return undefined;
     }
-    if (meta && ax.frame_seq !== meta.seq) {
+    const seqAligned =
+      !meta ||
+      ax.frame_seq === meta.seq ||
+      (options?.allowVerifiedHintFreshness === true &&
+        binding === undefined &&
+        this.#verifiedAxFrameSeq === meta.seq);
+    if (!seqAligned) {
       return undefined;
     }
     // Keep the native action bound to the control, not its text descendant.
@@ -5048,6 +5164,45 @@ export class CompanionExecutor implements LiveExecutor {
     return false;
   }
 
+  #recordTaskSurfaceRefresh(): void {
+    const mono = this.#latestMeta?.capture_monotonic_ms;
+    if (mono !== undefined && Number.isFinite(mono)) {
+      this.#taskSurfaceRefreshedCaptureMs =
+        this.#taskSurfaceRefreshedCaptureMs !== undefined
+          ? Math.max(this.#taskSurfaceRefreshedCaptureMs, mono)
+          : mono;
+    }
+  }
+
+  /**
+   * Resolves `input_capture_monotonic_ms` for outgoing `computer.commands`:
+   * on initial dispatch (`!retriedContext`), preserves the observed planning
+   * frame's timestamp (`frame.captureMonotonicMs`) so background SCStream frames
+   * emitted after a user's external click/keystroke during TTFT cannot bypass
+   * Swift's `hasExternalMutatingInputAfter` guard, while still honoring explicit
+   * task-local surface refreshes (`open_app`/`open_url`/`switch_display`) [WHI-2025].
+   */
+  #resolveDispatchCaptureMonotonicMs(
+    frame: LiveFrame | undefined,
+    retriedContext: boolean,
+  ): number | undefined {
+    const latestMono = this.#latestMeta?.capture_monotonic_ms;
+    if (retriedContext) {
+      return latestMono ?? frame?.captureMonotonicMs;
+    }
+    const observedMono = frame?.captureMonotonicMs;
+    if (observedMono !== undefined && Number.isFinite(observedMono)) {
+      if (
+        this.#taskSurfaceRefreshedCaptureMs !== undefined &&
+        this.#taskSurfaceRefreshedCaptureMs > observedMono
+      ) {
+        return this.#taskSurfaceRefreshedCaptureMs;
+      }
+      return observedMono;
+    }
+    return latestMono;
+  }
+
   #waitForFreshFrameMeta(
     prevSeq: number,
     prevGen: number,
@@ -5060,6 +5215,15 @@ export class CompanionExecutor implements LiveExecutor {
     if (signal.aborted || !this.#transport.isClientConnected) {
       return Promise.resolve(false);
     }
+    const onFresh = (): void => {
+      if (
+        reason === "post_open_activation" ||
+        reason === "stale_context_retry" ||
+        reason === "stale_display_frame_retry"
+      ) {
+        this.#recordTaskSurfaceRefresh();
+      }
+    };
     const matchesDisplay = (m: MediaFrameMetaData): boolean =>
       requiredDisplayId === undefined || m.display_id === requiredDisplayId;
     if (
@@ -5067,6 +5231,7 @@ export class CompanionExecutor implements LiveExecutor {
       matchesDisplay(this.#latestMeta) &&
       this.#isMetaNewer(this.#latestMeta, prevSeq, prevGen, prevMono)
     ) {
+      onFresh();
       return Promise.resolve(true);
     }
     const bounded = Math.max(0, Math.round(timeoutMs));
@@ -5079,18 +5244,23 @@ export class CompanionExecutor implements LiveExecutor {
       matchesDisplay(this.#latestMeta) &&
       this.#isMetaNewer(this.#latestMeta, prevSeq, prevGen, prevMono)
     ) {
+      onFresh();
       return Promise.resolve(true);
     }
     return new Promise<boolean>((resolve) => {
+      const finish = (ok: boolean): void => {
+        if (ok) onFresh();
+        resolve(ok);
+      };
       const onAbort = (): void => {
         if (!this.#frameMetaWaiters.delete(waiter)) return;
         clearTimeout(timer);
-        resolve(false);
+        finish(false);
       };
       const timer = setTimeout(() => {
         if (!this.#frameMetaWaiters.delete(waiter)) return;
         signal.removeEventListener("abort", onAbort);
-        resolve(false);
+        finish(false);
       }, bounded);
       timer.unref?.();
 
@@ -5099,7 +5269,7 @@ export class CompanionExecutor implements LiveExecutor {
         prevGen,
         prevMono,
         ...(requiredDisplayId !== undefined ? { requiredDisplayId } : {}),
-        resolve,
+        resolve: finish,
         timer,
         cleanupAbort: () => signal.removeEventListener("abort", onAbort),
       };

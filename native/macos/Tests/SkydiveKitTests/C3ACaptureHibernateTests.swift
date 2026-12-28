@@ -11,6 +11,7 @@ final class C3ACaptureHibernateTests: XCTestCase {
         let manager = ScreenCaptureManager(privacyPolicy: privacy, frameFence: fence)
 
         XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("capture.idle_hibernate"))
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("capture.idle_visible_v1"))
 
         manager.setFrameRate(12)
         manager.setShowsCursor(false)
@@ -150,6 +151,107 @@ final class C3ACaptureHibernateTests: XCTestCase {
         wait(for: [visibleRefused], timeout: 1.0)
         XCTAssertFalse(visibleHibBox.withLock { $0 })
         XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
+
+        // With `allowWhenVisible: true` (idle_visible), a visible capsule with no active turn and mic off
+        // MUST hibernate cleanly, while an active turn or streaming mic refuses immediately (WHI-2014).
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "visible-idle-session",
+            visible: true,
+            streaming: false,
+            micState: .off
+        )
+        let visibleIdleAllowed = expectation(description: "visible idle capsule hibernates when allowWhenVisible=true")
+        let visibleIdleOk = OSAllocatedUnfairLock(initialState: false)
+        coordinator.requestIdleCaptureHibernate(
+            reason: "idle_visible",
+            drainTimeoutMs: 500.0,
+            requestId: "hib-visible-1",
+            allowWhenVisible: true
+        ) { ok in
+            visibleIdleOk.withLock { $0 = ok }
+            visibleIdleAllowed.fulfill()
+        }
+        wait(for: [visibleIdleAllowed], timeout: 1.0)
+        XCTAssertTrue(visibleIdleOk.withLock { $0 })
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
+
+        // Wake via capture.power(active), start mic, and verify visible hibernate refuses while mic is active.
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "capture.power",
+                id: "wake-1",
+                seq: 2,
+                ts: 2_000,
+                data: ["state": .string("active"), "reason": .string("mic_listening")]
+            )
+        )
+        XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "visible-idle-session",
+            visible: true,
+            streaming: true,
+            micState: .listening
+        )
+        let micRefused = expectation(description: "visible hibernate refused while mic is streaming")
+        let micRefusedBox = OSAllocatedUnfairLock(initialState: true)
+        coordinator.requestIdleCaptureHibernate(
+            reason: "idle_visible",
+            drainTimeoutMs: 300.0,
+            requestId: "hib-visible-mic",
+            allowWhenVisible: true
+        ) { ok in
+            micRefusedBox.withLock { $0 = ok }
+            micRefused.fulfill()
+        }
+        wait(for: [micRefused], timeout: 1.0)
+        XCTAssertFalse(micRefusedBox.withLock { $0 })
+        XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
+
+        // Overlapping hibernate drains (idle_visible -> capsule hidden) must NOT wake the hidden capsule.
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "visible-idle-session",
+            visible: true,
+            streaming: false,
+            micState: .off
+        )
+        let releaseOverlap = coordinator.simulateInFlightCaptureForTesting()
+        let firstDone = expectation(description: "superseded idle_visible drain yields cleanly")
+        let secondDone = expectation(description: "subsequent hidden drain completes hibernated")
+        let firstOk = OSAllocatedUnfairLock(initialState: true)
+        let secondOk = OSAllocatedUnfairLock(initialState: false)
+        coordinator.requestIdleCaptureHibernate(
+            reason: "idle_visible",
+            drainTimeoutMs: 1_000.0,
+            requestId: "hib-overlap-1",
+            allowWhenVisible: true
+        ) { ok in
+            firstOk.withLock { $0 = ok }
+            firstDone.fulfill()
+        }
+        // User hides capsule while first drain is still waiting on in-flight capture.
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "ui.visibility",
+                id: "vis-hide-overlap",
+                seq: 3,
+                ts: 3_000,
+                data: ["visible": .bool(false), "open_composer": .bool(false)]
+            )
+        )
+        coordinator.requestIdleCaptureHibernate(
+            reason: "companion_capsule_hidden",
+            drainTimeoutMs: 1_000.0,
+            requestId: "hib-overlap-2",
+            allowWhenVisible: false
+        ) { ok in
+            secondOk.withLock { $0 = ok }
+            secondDone.fulfill()
+        }
+        releaseOverlap()
+        wait(for: [firstDone, secondDone], timeout: 1.5)
+        XCTAssertFalse(firstOk.withLock { $0 })
+        XCTAssertTrue(secondOk.withLock { $0 })
+        XCTAssertTrue(coordinator.isCaptureHibernatedForTesting(), "Superseded drain must never wake the hidden capsule")
     }
 
     func testIdleCoordinatorSkipsAXObservationAndPermissionsRefreshDoesNotWakeHibernatedCapture() {
@@ -177,7 +279,7 @@ final class C3ACaptureHibernateTests: XCTestCase {
             )
         )
 
-        // Becoming visible enables AX observation immediately.
+        // Becoming visible while idle (no active turn, mic off) must NOT enable AX observation (WHI-2014).
         coordinator.handleEnvelopeForTesting(
             WireEnvelope(
                 type: "ui.visibility",
@@ -186,6 +288,22 @@ final class C3ACaptureHibernateTests: XCTestCase {
                 ts: 1_000,
                 data: ["visible": .bool(true), "open_composer": .bool(false)]
             )
+        )
+        XCTAssertFalse(coordinator.shouldObserveAXForTesting())
+        XCTAssertFalse(
+            coordinator.enqueueAXObservationForTesting(
+                frameSeq: 2,
+                pid: 4242,
+                bundleID: "com.google.Chrome"
+            )
+        )
+
+        // Starting mic while visible immediately enables AX observation.
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "idle-ax-session",
+            visible: true,
+            streaming: true,
+            micState: .listening
         )
         XCTAssertTrue(coordinator.shouldObserveAXForTesting())
         XCTAssertTrue(
@@ -291,5 +409,60 @@ final class C3ACaptureHibernateTests: XCTestCase {
         probeValue.withLock { $0 = true }
         XCTAssertTrue(PermissionsManager.cachedScreenCaptureAccess(maxAgeMs: 5_000, forceRefresh: true, nowMs: 6_050))
         XCTAssertEqual(probeCalls.withLock { $0 }, 3)
+    }
+
+    func testWakeCaptureCancelsPendingHibernateDrainOnActiveStream() {
+        let sockPath = "/tmp/skydive-live-wake-drain-\(UUID().uuidString.prefix(8)).sock"
+        let coordinator = SkydiveCoordinator(
+            socketPath: sockPath,
+            authToken: String(repeating: "w", count: 64),
+            shouldExitOnStop: false,
+            allowDemoCapture: false
+        )
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "live-wake-session",
+            visible: true,
+            streaming: false,
+            micState: .off
+        )
+        coordinator.setSimulatedStreamActiveForTesting(true)
+        let releaseCapture = coordinator.simulateInFlightCaptureForTesting()
+
+        let hibExp = expectation(description: "visible-idle drain aborts when wakeCaptureIfNeeded cancels active stream drain")
+        let hibOk = OSAllocatedUnfairLock(initialState: true)
+        coordinator.requestIdleCaptureHibernate(
+            reason: "idle_visible",
+            drainTimeoutMs: 1_000.0,
+            requestId: "hib-live-wake-1",
+            allowWhenVisible: true
+        ) { ok in
+            hibOk.withLock { $0 = ok }
+            hibExp.fulfill()
+        }
+
+        // Wait briefly so drainAndHibernate is waiting on the in-flight capture while isStreamActive == true.
+        Thread.sleep(forTimeInterval: 0.03)
+        // Host requests active capture (e.g. voice_speech_onset / inspect_request) while still visible+idle
+        // (shouldObserveAXLocked() remains false, pendingCommands == 0).
+        coordinator.handleEnvelopeForTesting(
+            WireEnvelope(
+                type: "capture.power",
+                id: "wake-mid-drain",
+                seq: 90,
+                ts: 90_000,
+                data: [
+                    "state": .string("active"),
+                    "reason": .string("voice_speech_onset"),
+                ]
+            )
+        )
+        releaseCapture()
+
+        wait(for: [hibExp], timeout: 1.5)
+        XCTAssertFalse(hibOk.withLock { $0 }, "Mid-drain wake must abort hibernation")
+        XCTAssertFalse(
+            coordinator.isCaptureHibernatedForTesting(),
+            "Active SCStream must never be silently hibernated after wakeCaptureIfNeeded cancels a pending drain"
+        )
     }
 }

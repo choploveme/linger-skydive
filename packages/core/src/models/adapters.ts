@@ -4319,6 +4319,11 @@ export interface ModelAdapterConfig {
   readonly apiKey?: string;
   readonly baseUrl?: string;
   readonly supportsVision?: boolean;
+  /**
+   * Whether to attach the opt-in `X-Skydive-Priority` HTTP header on managed
+   * local/remote Kit endpoints. Explicitly disabled for BYOK / public clouds.
+   */
+  readonly sendPriorityHeader?: boolean;
   readonly maxTokens?: number;
   readonly enableThinking?: boolean;
   readonly binaryPath?: string;

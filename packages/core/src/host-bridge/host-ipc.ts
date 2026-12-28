@@ -1,4 +1,5 @@
 import { createServer, type Socket } from "node:net";
+import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, rmSync, statSync } from "node:fs";
 import { once } from "node:events";
 import path from "node:path";
@@ -21,6 +22,25 @@ import { tryLoadSileroVadBinding } from "../voice/silero-vad.js";
 import { OpenAiCompatibleSttAdapter } from "../voice/stt-adapter.js";
 import { OpenAiCompatibleTtsAdapter } from "../voice/tts-adapter.js";
 import type { SkydiveVoiceRuntimeConfig } from "../voice/voice-session.js";
+import {
+  DEFAULT_FOREGROUND_LEASE_BARRIER_TIMEOUT_MS,
+  HOST_IPC_FEATURES,
+  HOST_IPC_PROTOCOL_VERSION,
+  parseHandoffPacketV1,
+  parseHostBackgroundNotePayload,
+  parseHostBackgroundStateUpdate,
+  sanitizeSingleLine,
+  type BackgroundDelegationTier,
+  type HostBackgroundStateUpdate,
+  type HostDelegateBackgroundResolution,
+  type HostDelegateBackgroundTaskEvent,
+  type HostForegroundLeaseRequestEvent,
+  type HostForegroundLeaseResolution,
+  type HostGlobalBrakeEvent,
+  type HostIpcFeature,
+} from "./hybrid-protocol.js";
+
+export * from "./hybrid-protocol.js";
 
 export type HostVisionModelSource = "byok" | "local-downloaded";
 export type HostVisionWireProtocol =
@@ -64,6 +84,8 @@ export interface SkydiveHostProvisionSpeech {
   };
 }
 
+export const DEFAULT_IDLE_CAPTURE_HIBERNATE_MS = 15_000;
+
 export interface SkydiveHostProvisionPreferences {
   readonly mode: "drive" | "guide" | "dry-run";
   readonly launcherShortcut: string;
@@ -71,8 +93,14 @@ export interface SkydiveHostProvisionPreferences {
   readonly customInstructions?: string;
   readonly sendSystemAudio?: boolean;
   /**
+   * Optional proactive idle screen watch toggle. Defaults to `false` so idle
+   * desktop sessions do not run background VLM watch inferences unless opted in.
+   */
+  readonly proactiveWatch?: boolean;
+  /**
    * Optional idle capture hibernation timeout in ms.
-   * Defaults to `0` (disabled) so live hot frames remain resident without cold wake-up delay.
+   * Defaults to `DEFAULT_IDLE_CAPTURE_HIBERNATE_MS` (15_000ms) so idle sessions
+   * hibernate capture automatically; pass `0` to disable hibernation explicitly.
    */
   readonly idleCaptureHibernateMs?: number;
 }
@@ -86,6 +114,8 @@ export interface SkydiveHostProvisionPayload {
 }
 
 export interface HostIpcStatusSnapshot {
+  readonly hostIpcProtocolVersion: typeof HOST_IPC_PROTOCOL_VERSION;
+  readonly hostIpcFeatures: readonly HostIpcFeature[];
   readonly state: string;
   readonly buddyState: string;
   readonly enabled: boolean;
@@ -105,6 +135,7 @@ export interface HostIpcStatusSnapshot {
   readonly speechReady: boolean;
   readonly permissions: SkydivePermissionsStatus;
   readonly capabilities?: readonly string[];
+  readonly backgroundState?: HostBackgroundStateUpdate;
   readonly activeTaskSummary?: string;
   readonly lastError?: string;
 }
@@ -320,7 +351,11 @@ export function parseHostProvisionPayload(
     Number.isFinite(rawPrefs.idleCaptureHibernateMs) &&
     rawPrefs.idleCaptureHibernateMs >= 0
       ? Math.floor(rawPrefs.idleCaptureHibernateMs)
-      : 0;
+      : DEFAULT_IDLE_CAPTURE_HIBERNATE_MS;
+  const proactiveWatch =
+    typeof rawPrefs.proactiveWatch === "boolean"
+      ? rawPrefs.proactiveWatch
+      : undefined;
 
   return {
     schemaVersion: 1,
@@ -335,6 +370,7 @@ export function parseHostProvisionPayload(
       ...(typeof rawPrefs.sendSystemAudio === "boolean"
         ? { sendSystemAudio: rawPrefs.sendSystemAudio }
         : {}),
+      ...(proactiveWatch !== undefined ? { proactiveWatch } : {}),
       idleCaptureHibernateMs,
     },
   };
@@ -366,6 +402,7 @@ export function buildProvisionModelConfig(
       ? { apiKey: payload.visionModel.apiKey }
       : {}),
     supportsVision: payload.visionModel.supportsVision,
+    sendPriorityHeader: payload.visionModel.source === "local-downloaded",
   };
 }
 
@@ -514,6 +551,12 @@ export async function applyHostProvisionPayload(
       payload.preferences.idleCaptureHibernateMs,
     );
   }
+  if (
+    payload.preferences.proactiveWatch !== undefined &&
+    typeof engine.setProactiveWatchEnabled === "function"
+  ) {
+    engine.setProactiveWatchEnabled(payload.preferences.proactiveWatch);
+  }
   if (payload.visionModel) {
     engine.updateSetting("provider", payload.visionModel.provider);
     engine.updateSetting("modelName", payload.visionModel.model);
@@ -537,7 +580,10 @@ export function buildHostIpcStatusSnapshot(
 ): HostIpcStatusSnapshot {
   const status = engine.getStatus();
   const settings = engine.getSettingsState();
+  const backgroundState = engine.getBackgroundState();
   return {
+    hostIpcProtocolVersion: HOST_IPC_PROTOCOL_VERSION,
+    hostIpcFeatures: HOST_IPC_FEATURES,
     state: status.state,
     buddyState: engine.getBuddyState(),
     enabled: status.enabled,
@@ -565,6 +611,7 @@ export function buildHostIpcStatusSnapshot(
       Boolean(provision.speech.stt || provision.speech.realtime),
     permissions: engine.getPermissions(),
     capabilities: engine.getCompanionCapabilities(),
+    backgroundState,
     ...(status.error ? { lastError: status.error } : {}),
   };
 }
@@ -575,7 +622,42 @@ export interface StartHostIpcOptions {
   readonly onOpenLauncher?: () => void;
   readonly onShutdownRequested?: () => void;
   readonly authToken?: string;
+  /**
+   * Whether to attach hybrid foreground-lease barrier and background delegation
+   * bridges on `engine`. Defaults to `true` (for thin-host Desktop control);
+   * pass `false` in standalone CLI mode so no bridge intercepts local runs.
+   */
+  readonly enableHybridHostBridge?: boolean;
+  readonly leaseBarrierTimeoutMs?: number;
+  readonly delegationAckTimeoutMs?: number;
 }
+
+// Four-lane host-ipc dispatch:
+// 1. Emergency OOB (immediate, bypasses turn and control chains):
+//    brake/shutdown, confirmations, and host-bridge callbacks so nothing can
+//    deadlock or stall behind a slow turn or provision reload.
+// 2. Concurrent delegation lane (`session.delegate_background`, bounded to 8
+//    in-flight): never blocks behind long-running `session.run_turn`.
+// 3. Turn lane (`turnChain`): long-running `session.run_turn` and interactive
+//    OS `permissions.request` prompts (10-90s), completely isolated from control.
+// 4. Control lane (`controlChain`): fast metadata/state/provision/background
+//    sync requests (including `host.client_hello`) that preserve strict FIFO
+//    ordering relative to each other while never blocking behind `session.run_turn`.
+const EMERGENCY_OOB_HOST_IPC_METHODS = new Set<string>([
+  "session.stop",
+  "host.shutdown",
+  "confirm.respond",
+  "host.resolve_delegation",
+  "host.resolve_foreground_lease",
+]);
+
+const LONG_TURN_HOST_IPC_METHODS = new Set<string>([
+  "session.run_turn",
+  "permissions.request",
+]);
+
+const MAX_INFLIGHT_DELEGATION_RPCS = 8;
+const MAX_CACHED_LEASE_TTL_MS = 60_000;
 
 /**
  * Starts the thin-host control plane over UDS (macOS/Linux `0700` dir) or
@@ -595,6 +677,58 @@ export async function startHostIpcServer(
 
   const clients = new Set<Socket>();
   let active: Socket | undefined;
+  let activeClientProtocolVersion = 1;
+  const activeClientFeatures = new Set<string>();
+  const enableHybridHostBridge = options.enableHybridHostBridge !== false;
+  const leaseBarrierTimeoutMs = Math.max(
+    50,
+    options.leaseBarrierTimeoutMs ??
+      DEFAULT_FOREGROUND_LEASE_BARRIER_TIMEOUT_MS,
+  );
+  const delegationAckTimeoutMs = Math.max(
+    250,
+    options.delegationAckTimeoutMs ?? 15_000,
+  );
+  let cachedLeaseExpiresAtMs = 0;
+
+  const pendingDelegations = new Map<
+    string,
+    {
+      readonly resolve: (res: HostDelegateBackgroundResolution) => void;
+      readonly timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  const pendingLeaseRequests = new Map<
+    string,
+    {
+      readonly resolve: (res: HostForegroundLeaseResolution) => void;
+      readonly timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+
+  const failPendingBridgeWaiters = (reason: string): void => {
+    cachedLeaseExpiresAtMs = 0;
+    for (const [reqId, waiter] of pendingDelegations) {
+      clearTimeout(waiter.timer);
+      pendingDelegations.delete(reqId);
+      waiter.resolve({
+        requestId: reqId,
+        ok: false,
+        accepted: false,
+        rejectionCode: "HOST_DISCONNECTED",
+        error: reason,
+      });
+    }
+    for (const [reqId, waiter] of pendingLeaseRequests) {
+      clearTimeout(waiter.timer);
+      pendingLeaseRequests.delete(reqId);
+      waiter.resolve({
+        requestId: reqId,
+        granted: false,
+        error: reason,
+      });
+    }
+  };
 
   const sendLine = (sock: Socket | undefined, payload: object): boolean => {
     if (!sock || sock.destroyed || sock.writableLength > 1_048_576) {
@@ -612,7 +746,13 @@ export async function startHostIpcServer(
     });
   };
 
-  const unsubscribeStatus = engine.onStatus(() => {
+  const unsubscribeStatus = engine.onStatus((status) => {
+    if (
+      status.mode !== "drive" ||
+      (engine.getBuddyState() === "idle" && status.state !== "working")
+    ) {
+      cachedLeaseExpiresAtMs = 0;
+    }
     pushStatus();
   });
   const onConfirmRequested = (data: unknown): void => {
@@ -629,32 +769,209 @@ export async function startHostIpcServer(
       data,
     });
   };
+  const onGlobalBrake = (data: HostGlobalBrakeEvent): void => {
+    cachedLeaseExpiresAtMs = 0;
+    if (!active || active.destroyed) return;
+    sendLine(active, {
+      event: "event.global_brake",
+      data,
+    });
+  };
   engine.on("confirmRequested", onConfirmRequested);
   engine.on("confirmResolved", onConfirmResolved);
+  engine.on("globalBrake", onGlobalBrake);
 
-  const handleRequest = async (
+  if (enableHybridHostBridge) {
+    engine.setBeforePhysicalInputHook(async ({ summary, signal }) => {
+      if (signal.aborted) return { allowed: false, reason: "aborted" };
+      if (!active || active.destroyed) return { allowed: true };
+      if (!activeClientFeatures.has("foreground_lease_barrier_v1")) {
+        return { allowed: true };
+      }
+      const bg = engine.getBackgroundState();
+      if (bg.activeCount <= 0) return { allowed: true };
+      if (Date.now() < cachedLeaseExpiresAtMs - 1_000) {
+        return { allowed: true };
+      }
+
+      const requestId = `lease_${randomUUID()}`;
+      const leaseReq: HostForegroundLeaseRequestEvent = {
+        requestId,
+        mode: "drive",
+        reason: summary,
+        timestampMs: Date.now(),
+      };
+      const res = await new Promise<HostForegroundLeaseResolution>(
+        (resolve) => {
+          let settled = false;
+          const finish = (outcome: HostForegroundLeaseResolution): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            signal.removeEventListener("abort", onAbort);
+            pendingLeaseRequests.delete(requestId);
+            resolve(outcome);
+          };
+          const onAbort = (): void => {
+            finish({ requestId, granted: false, error: "aborted" });
+          };
+          const timer = setTimeout(() => {
+            finish({
+              requestId,
+              granted: false,
+              error: "lease_barrier_timeout",
+            });
+          }, leaseBarrierTimeoutMs);
+          timer.unref?.();
+          signal.addEventListener("abort", onAbort, { once: true });
+          pendingLeaseRequests.set(requestId, { resolve: finish, timer });
+          if (
+            !sendLine(active, {
+              event: "event.request_foreground_lease",
+              data: leaseReq,
+            })
+          ) {
+            finish({ requestId, granted: false, error: "ipc_send_failed" });
+          }
+        },
+      );
+      if (res.granted) {
+        const now = Date.now();
+        const capped = Math.min(
+          now + MAX_CACHED_LEASE_TTL_MS,
+          Math.max(now, res.expiresAtMs ?? now + 10_000),
+        );
+        cachedLeaseExpiresAtMs = Math.max(cachedLeaseExpiresAtMs, capped);
+        return { allowed: true };
+      }
+      if (res.error === "lease_barrier_timeout") {
+        // Bounded Fail-Safe on timeout so a hung host never bricks foreground input.
+        return { allowed: true };
+      }
+      cachedLeaseExpiresAtMs = 0;
+      return {
+        allowed: false,
+        reason: res.error ?? "foreground_lease_denied",
+      };
+    });
+
+    engine.setBackgroundDelegationBridge(
+      async (
+        event: HostDelegateBackgroundTaskEvent,
+      ): Promise<HostDelegateBackgroundResolution> => {
+        if (!active || active.destroyed) {
+          return {
+            requestId: event.requestId,
+            ok: false,
+            accepted: false,
+            handoffId: event.packet.handoffId,
+            rejectionCode: "HOST_DISCONNECTED",
+            error: "Host IPC peer is not connected",
+          };
+        }
+        if (!activeClientFeatures.has("delegate_background_v1")) {
+          return {
+            requestId: event.requestId,
+            ok: false,
+            accepted: false,
+            handoffId: event.packet.handoffId,
+            rejectionCode: "HOST_CAPABILITY_UNSUPPORTED",
+            error:
+              "Connected Host IPC peer has not opted into delegate_background_v1",
+          };
+        }
+        const rawTimeout = event.timeoutMs;
+        const timeoutMs =
+          typeof rawTimeout === "number" && Number.isFinite(rawTimeout)
+            ? Math.max(250, Math.min(60_000, Math.floor(rawTimeout)))
+            : delegationAckTimeoutMs;
+        return await new Promise<HostDelegateBackgroundResolution>(
+          (resolve) => {
+            const timer = setTimeout(() => {
+              pendingDelegations.delete(event.requestId);
+              resolve({
+                requestId: event.requestId,
+                ok: false,
+                accepted: false,
+                handoffId: event.packet.handoffId,
+                rejectionCode: "DELEGATION_ACK_TIMEOUT",
+                error: `Timed out waiting ${String(timeoutMs)}ms for host delegation acknowledgement`,
+              });
+            }, timeoutMs);
+            timer.unref?.();
+            pendingDelegations.set(event.requestId, { resolve, timer });
+            if (
+              !sendLine(active, {
+                event: "event.delegate_background_task",
+                data: event,
+              })
+            ) {
+              clearTimeout(timer);
+              pendingDelegations.delete(event.requestId);
+              resolve({
+                requestId: event.requestId,
+                ok: false,
+                accepted: false,
+                handoffId: event.packet.handoffId,
+                rejectionCode: "HOST_SEND_FAILED",
+                error: "Failed to push delegation event over Host IPC",
+              });
+            }
+          },
+        );
+      },
+      () =>
+        Boolean(
+          active &&
+          !active.destroyed &&
+          activeClientFeatures.has("delegate_background_v1"),
+        ),
+    );
+  }
+
+  const handleParsedRequest = async (
     sock: Socket,
-    rawLine: string,
+    parsed: Record<string, unknown>,
   ): Promise<void> => {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawLine);
-    } catch {
-      sendLine(sock, { id: null, ok: false, error: "invalid_json" });
-      return;
-    }
-    if (!isRecord(parsed) || typeof parsed.method !== "string") {
-      sendLine(sock, { id: null, ok: false, error: "invalid_request" });
-      return;
-    }
+    if (sock !== active || sock.destroyed) return;
     const id =
       typeof parsed.id === "string" || typeof parsed.id === "number"
         ? parsed.id
         : null;
+    const method = parsed.method as string;
     const params = isRecord(parsed.params) ? parsed.params : {};
 
     try {
-      switch (parsed.method) {
+      switch (method) {
+        case "host.client_hello": {
+          const requestedVersion =
+            typeof params.protocolVersion === "number" &&
+            Number.isInteger(params.protocolVersion) &&
+            params.protocolVersion >= 1
+              ? Math.min(HOST_IPC_PROTOCOL_VERSION, params.protocolVersion)
+              : 1;
+          activeClientProtocolVersion = requestedVersion;
+          activeClientFeatures.clear();
+          const supported = new Set<string>(HOST_IPC_FEATURES);
+          if (Array.isArray(params.features)) {
+            for (const item of params.features.slice(0, 32)) {
+              if (typeof item === "string" && supported.has(item)) {
+                activeClientFeatures.add(item);
+              }
+            }
+          }
+          sendLine(sock, {
+            id,
+            ok: true,
+            result: {
+              protocolVersion: HOST_IPC_PROTOCOL_VERSION,
+              negotiatedProtocolVersion: activeClientProtocolVersion,
+              features: HOST_IPC_FEATURES,
+              negotiatedFeatures: [...activeClientFeatures],
+            },
+          });
+          return;
+        }
         case "host.get_status": {
           sendLine(sock, {
             id,
@@ -683,6 +1000,104 @@ export async function startHostIpcServer(
           });
           return;
         }
+        case "host.update_background_state": {
+          const prevActiveCount = engine.getBackgroundState().activeCount;
+          const nextState = parseHostBackgroundStateUpdate(params);
+          if (prevActiveCount === 0 && nextState.activeCount > 0) {
+            cachedLeaseExpiresAtMs = 0;
+          }
+          engine.updateBackgroundState(nextState);
+          sendLine(sock, {
+            id,
+            ok: true,
+            result: { backgroundState: engine.getBackgroundState() },
+          });
+          return;
+        }
+        case "session.inject_background_note": {
+          const note = parseHostBackgroundNotePayload(params);
+          const outcome = engine.injectBackgroundNote(note);
+          sendLine(sock, { id, ok: true, result: outcome });
+          return;
+        }
+        case "host.resolve_delegation": {
+          const requestId = sanitizeSingleLine(params.requestId, 128);
+          if (!requestId) {
+            sendLine(sock, { id, ok: false, error: "request_id_required" });
+            return;
+          }
+          const waiter = pendingDelegations.get(requestId);
+          if (!waiter) {
+            sendLine(sock, { id, ok: true, result: { applied: false } });
+            return;
+          }
+          clearTimeout(waiter.timer);
+          pendingDelegations.delete(requestId);
+          const handoffId = sanitizeSingleLine(params.handoffId, 128);
+          const rejectionCode = sanitizeSingleLine(params.rejectionCode, 64);
+          const errorMsg = sanitizeSingleLine(params.error, 500);
+          const output =
+            typeof params.output === "string"
+              ? params.output.trim().slice(0, 4_000)
+              : undefined;
+          waiter.resolve({
+            requestId,
+            ok: params.ok === true,
+            ...(typeof params.accepted === "boolean"
+              ? { accepted: params.accepted }
+              : {}),
+            ...(handoffId ? { handoffId } : {}),
+            ...(rejectionCode ? { rejectionCode } : {}),
+            ...(errorMsg ? { error: errorMsg } : {}),
+            ...(output ? { output } : {}),
+          });
+          sendLine(sock, { id, ok: true, result: { applied: true } });
+          return;
+        }
+        case "host.resolve_foreground_lease": {
+          const requestId = sanitizeSingleLine(params.requestId, 128);
+          if (!requestId) {
+            sendLine(sock, { id, ok: false, error: "request_id_required" });
+            return;
+          }
+          const waiter = pendingLeaseRequests.get(requestId);
+          if (!waiter) {
+            sendLine(sock, { id, ok: true, result: { applied: false } });
+            return;
+          }
+          const granted = params.granted === true;
+          const now = Date.now();
+          const expiresAtMs = granted
+            ? typeof params.expiresAtMs === "number" &&
+              Number.isFinite(params.expiresAtMs)
+              ? Math.min(
+                  now + MAX_CACHED_LEASE_TTL_MS,
+                  Math.max(now, Math.floor(params.expiresAtMs)),
+                )
+              : now + 10_000
+            : undefined;
+          if (granted && expiresAtMs !== undefined) {
+            cachedLeaseExpiresAtMs = Math.max(
+              cachedLeaseExpiresAtMs,
+              expiresAtMs,
+            );
+          } else {
+            cachedLeaseExpiresAtMs = 0;
+          }
+          clearTimeout(waiter.timer);
+          pendingLeaseRequests.delete(requestId);
+          const holderId = sanitizeSingleLine(params.holderId, 128);
+          const errorMsg = sanitizeSingleLine(params.error, 500);
+          waiter.resolve({
+            requestId,
+            granted,
+            ...(holderId ? { holderId } : {}),
+            ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+            ...(errorMsg ? { error: errorMsg } : {}),
+          });
+          sendLine(sock, { id, ok: true, result: { applied: true } });
+          return;
+        }
         case "session.open_launcher": {
           engine.open(undefined, true);
           options.onOpenLauncher?.();
@@ -703,7 +1118,13 @@ export async function startHostIpcServer(
           return;
         }
         case "session.stop": {
-          engine.stopSession("user_stop");
+          cachedLeaseExpiresAtMs = 0;
+          // `session.stop` arrives from the Desktop Host IPC peer; default to
+          // `desktop_brake` so we never echo `event.global_brake` back to the
+          // peer that initiated the stop (even for v0.3.5 callers omitting origin).
+          const origin =
+            params.origin === "skydive" ? "skydive" : "desktop_brake";
+          engine.stopSession("user_stop", { origin });
           sendLine(sock, {
             id,
             ok: true,
@@ -716,6 +1137,54 @@ export async function startHostIpcServer(
           const snap = buildHostIpcStatusSnapshot(engine, currentProvision);
           sendLine(sock, { id, ok: true, result: snap });
           pushStatus();
+          return;
+        }
+        case "session.delegate_background": {
+          const goal =
+            typeof params.goal === "string"
+              ? params.goal.trim().slice(0, 4_000)
+              : "";
+          if (!goal) {
+            sendLine(sock, { id, ok: false, error: "goal_required" });
+            return;
+          }
+          const tier: BackgroundDelegationTier =
+            params.tier === "browser" ||
+            params.tier === "cua" ||
+            params.tier === "pi"
+              ? params.tier
+              : "browser";
+          const targetAppOrUrl = sanitizeSingleLine(
+            params.targetAppOrUrl,
+            1_024,
+          );
+          const timeoutMs =
+            typeof params.timeoutMs === "number" &&
+            Number.isFinite(params.timeoutMs)
+              ? Math.max(250, Math.min(60_000, Math.floor(params.timeoutMs)))
+              : undefined;
+          const res = await engine.delegateBackgroundTask({
+            goal,
+            tier,
+            ...(targetAppOrUrl ? { targetAppOrUrl } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          });
+          sendLine(sock, { id, ok: true, result: res });
+          return;
+        }
+        case "session.accept_handoff": {
+          const packet = parseHandoffPacketV1(params.packet ?? params);
+          const accepted = engine.acceptHandoff(packet);
+          if (accepted.accepted) {
+            sendLine(sock, { id, ok: true, result: accepted });
+          } else {
+            sendLine(sock, {
+              id,
+              ok: false,
+              error: accepted.error ?? "handoff_rejected",
+              result: accepted,
+            });
+          }
           return;
         }
         case "session.run_turn": {
@@ -821,7 +1290,7 @@ export async function startHostIpcServer(
           sendLine(sock, {
             id,
             ok: false,
-            error: `unknown_method:${parsed.method}`,
+            error: `unknown_method:${method}`,
           });
         }
       }
@@ -843,11 +1312,42 @@ export async function startHostIpcServer(
       clients.delete(socket);
       if (active === socket) {
         active = undefined;
+        activeClientProtocolVersion = 1;
+        activeClientFeatures.clear();
+        failPendingBridgeWaiters("Host IPC socket closed");
       }
     });
 
     let pending = "";
-    let requestChain: Promise<void> = Promise.resolve();
+    let controlChain: Promise<void> = Promise.resolve();
+    let controlBusy = 0;
+    let turnChain: Promise<void> = Promise.resolve();
+    let inFlightDelegations = 0;
+    const enqueueControl = (req: Record<string, unknown>): void => {
+      if (controlBusy === 0) {
+        controlBusy += 1;
+        let done: Promise<void>;
+        try {
+          done = handleParsedRequest(socket, req);
+        } catch {
+          controlBusy -= 1;
+          return;
+        }
+        controlChain = done
+          .catch(() => undefined)
+          .finally(() => {
+            controlBusy -= 1;
+          });
+      } else {
+        controlBusy += 1;
+        controlChain = controlChain
+          .then(() => handleParsedRequest(socket, req))
+          .catch(() => undefined)
+          .finally(() => {
+            controlBusy -= 1;
+          });
+      }
+    };
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
       pending += chunk;
@@ -867,14 +1367,58 @@ export async function startHostIpcServer(
             return;
           }
           clearTimeout(authTimer);
-          active?.destroy();
+          const previousActive = active;
           active = socket;
+          activeClientProtocolVersion = 1;
+          activeClientFeatures.clear();
+          if (previousActive) {
+            failPendingBridgeWaiters("Host IPC client replaced");
+            previousActive.destroy();
+          }
           pushStatus();
         } else {
-          const capturedLine = line;
-          requestChain = requestChain.then(() =>
-            handleRequest(socket, capturedLine),
-          );
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(line);
+          } catch {
+            sendLine(socket, { id: null, ok: false, error: "invalid_json" });
+            continue;
+          }
+          if (!isRecord(parsed) || typeof parsed.method !== "string") {
+            sendLine(socket, { id: null, ok: false, error: "invalid_request" });
+            continue;
+          }
+          const captured = parsed;
+          const methodName = captured.method as string;
+          if (EMERGENCY_OOB_HOST_IPC_METHODS.has(methodName)) {
+            void handleParsedRequest(socket, captured).catch(() => undefined);
+          } else if (methodName === "session.delegate_background") {
+            if (inFlightDelegations >= MAX_INFLIGHT_DELEGATION_RPCS) {
+              const reqId =
+                typeof captured.id === "string" ||
+                typeof captured.id === "number"
+                  ? captured.id
+                  : null;
+              sendLine(socket, {
+                id: reqId,
+                ok: false,
+                error: "too_many_inflight_delegations",
+              });
+            } else {
+              inFlightDelegations += 1;
+              void handleParsedRequest(socket, captured)
+                .catch(() => undefined)
+                .finally(() => {
+                  inFlightDelegations -= 1;
+                });
+            }
+          } else if (LONG_TURN_HOST_IPC_METHODS.has(methodName)) {
+            turnChain = turnChain
+              .then(() => handleParsedRequest(socket, captured))
+              .catch(() => undefined);
+          } else {
+            enqueueControl(captured);
+          }
         }
       }
     });
@@ -894,6 +1438,12 @@ export async function startHostIpcServer(
     unsubscribeStatus();
     engine.off("confirmRequested", onConfirmRequested);
     engine.off("confirmResolved", onConfirmResolved);
+    engine.off("globalBrake", onGlobalBrake);
+    if (enableHybridHostBridge) {
+      engine.setBeforePhysicalInputHook(undefined);
+      engine.setBackgroundDelegationBridge(undefined);
+    }
+    failPendingBridgeWaiters("Host IPC server failed to listen");
     server.close();
     rmSync(location.dirPath, { recursive: true, force: true });
     throw error;
@@ -914,6 +1464,12 @@ export async function startHostIpcServer(
       unsubscribeStatus();
       engine.off("confirmRequested", onConfirmRequested);
       engine.off("confirmResolved", onConfirmResolved);
+      engine.off("globalBrake", onGlobalBrake);
+      if (enableHybridHostBridge) {
+        engine.setBeforePhysicalInputHook(undefined);
+        engine.setBackgroundDelegationBridge(undefined);
+      }
+      failPendingBridgeWaiters("Host IPC server closed");
       for (const client of clients) client.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(location.dirPath, { recursive: true, force: true });

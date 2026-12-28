@@ -872,6 +872,7 @@ public final class UserInputTap: @unchecked Sendable {
     private var lastSyntheticCursor: CGPoint?
     private var returnPosition = SharedPointer.ReturnPosition()
     private var lastHumanPointerPoint: CGPoint?
+    private var lastExternalMutatingInputMs: Double = 0
     private var recentMoves: [(time: TimeInterval, point: CGPoint)] = []
     private let pointerMoveTolerancePx: CGFloat = 12.0
     private let pointerMoveImmediatePx: CGFloat = 28.0
@@ -1035,19 +1036,72 @@ public final class UserInputTap: @unchecked Sendable {
     }
 
     private func finishPointerReturn(expected: UInt64?) {
-        lock.withLock {
+        _ = performPointerReturn(
+            expected: expected,
+            readCursor: { CGEvent(source: nil)?.location },
+            displayActive: { point in
+                var display: CGDirectDisplayID = 0
+                var count: UInt32 = 0
+                return CGGetDisplaysWithPoint(point, 1, &display, &count) == .success
+                    && count == 1
+                    && CGDisplayIsActive(display) != 0
+            },
+            warp: { CGWarpMouseCursorPosition($0) == .success }
+        )
+    }
+
+    @discardableResult
+    func performPointerReturn(
+        expected: UInt64?,
+        readCursor: () -> CGPoint?,
+        displayActive: (CGPoint) -> Bool,
+        warp: (CGPoint) -> Bool
+    ) -> Bool {
+        let currentCursor = readCursor()
+        let taken: (point: CGPoint, revision: UInt64)? = lock.withLock {
             guard isDrivingTurn, activeMode == .drive,
-                  let point = returnPosition.take(current: CGEvent(source: nil)?.location, expected: expected) else { return }
-            var display: CGDirectDisplayID = 0
-            var count: UInt32 = 0
-            guard CGGetDisplaysWithPoint(point, 1, &display, &count) == .success,
-                  count == 1, CGDisplayIsActive(display) != 0 else { return }
-            // Warp without a hover event. An extra mouseMoved here would be
-            // interpreted as a new takeover on the next task.
-            if CGWarpMouseCursorPosition(point) == .success {
-                lastSyntheticCursor = point
-                if expected != nil { returnPosition.begin(at: point) }
-            }
+                  let point = returnPosition.take(current: currentCursor, expected: expected) else { return nil }
+            return (point, returnPosition.revision)
+        }
+        guard let taken, displayActive(taken.point) else { return false }
+        // Re-validate state and live cursor proximity right before warping so a
+        // concurrent user takeover, turn end, or new driving action is never clobbered.
+        let stillValidBeforeWarp = lock.withLock {
+            isDrivingTurn && activeMode == .drive && returnPosition.revision == taken.revision
+        }
+        guard stillValidBeforeWarp else { return false }
+        if let liveCursor = readCursor(), let before = currentCursor,
+           hypot(liveCursor.x - before.x, liveCursor.y - before.y) > 2.0 {
+            return false
+        }
+        // Warp without a hover event outside the event-tap lock so a display warp
+        // can never stall the 120Hz CGEventTap callback thread.
+        guard warp(taken.point) else { return false }
+        return lock.withLock {
+            guard isDrivingTurn && activeMode == .drive && returnPosition.revision == taken.revision else { return false }
+            lastSyntheticCursor = taken.point
+            if expected != nil { returnPosition.begin(at: taken.point) }
+            return true
+        }
+    }
+
+    func lastSyntheticCursorForTesting() -> CGPoint? {
+        lock.withLock { lastSyntheticCursor }
+    }
+
+    public var lastExternalMutatingInputMonotonicMs: Double {
+        lock.withLock { lastExternalMutatingInputMs }
+    }
+
+    func isDrivingTurnForTesting() -> Bool {
+        lock.withLock { isDrivingTurn }
+    }
+
+    func beginReturnPositionForTesting(origin: CGPoint, delivered: CGPoint) -> UInt64 {
+        lock.withLock {
+            returnPosition.begin(at: origin)
+            returnPosition.sent(to: delivered)
+            return returnPosition.revision
         }
     }
 
@@ -1370,6 +1424,73 @@ public final class UserInputTap: @unchecked Sendable {
     }
 
     func handlePhysicalInput(type: CGEventType, event: CGEvent, activeTap: Bool) -> Unmanaged<CGEvent>? {
+        // 120Hz mouseMoved fast path: never acquire coordinator stateLock when no
+        // guardian/click-pacing prompt is pending, collapse UserInputTap locking
+        // to a single acquisition, and skip wall-clock ntpNowMs() when idle/not driving,
+        // while strictly preserving quietTracker & returnPosition cancellation during
+        // user takeover (where `isDrivingTurn` has already flipped to `false`).
+        if type == .mouseMoved {
+            _ = onGuardianInput?(false)
+            let pt = event.location
+            let snapshot = lock.withLock { () -> (driving: Bool, lastSynth: CGPoint?, movedEnough: Bool) in
+                let isDriving = activeMode == .drive && isDrivingTurn
+                if !isDriving {
+                    returnPosition.cancel()
+                    let moved: Bool
+                    if let prev = lastHumanPointerPoint {
+                        moved = hypot(pt.x - prev.x, pt.y - prev.y) > pointerQuietThresholdPx
+                    } else {
+                        moved = true
+                    }
+                    lastHumanPointerPoint = pt
+                    return (false, nil, moved)
+                }
+                return (true, lastSyntheticCursor, false)
+            }
+            if !snapshot.driving {
+                if snapshot.movedEnough {
+                    quietTracker.recordHumanEvent(
+                        channel: .pointer,
+                        nowMs: SkydiveProtocolConstants.monotonicNowMs()
+                    )
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            let ioHIDType = DynamicSPI.shared.ioHIDEventType(for: event)
+            let distFromSynth: CGFloat? = snapshot.lastSynth.map { hypot(pt.x - $0.x, pt.y - $0.y) }
+            if Self.shouldIgnoreNonHIDMouseJitter(
+                type: type,
+                ioHIDType: ioHIDType,
+                distanceFromLastSyntheticPx: distFromSynth,
+                thresholdPx: pointerMoveImmediatePx
+            ) {
+                return Unmanaged.passUnretained(event)
+            }
+            let movedEnough = lock.withLock { () -> Bool in
+                returnPosition.cancel()
+                defer { lastHumanPointerPoint = pt }
+                guard let prev = lastHumanPointerPoint else { return true }
+                return hypot(pt.x - prev.x, pt.y - prev.y) > pointerQuietThresholdPx
+            }
+            let monoMs = SkydiveProtocolConstants.monotonicNowMs()
+            let interrupted = evaluatePointerMove(at: pt)
+            if movedEnough || interrupted {
+                quietTracker.recordHumanEvent(channel: .pointer, nowMs: monoMs)
+            }
+            guard interrupted else { return Unmanaged.passUnretained(event) }
+            let ntpMs = SkydiveProtocolConstants.ntpNowMs()
+            if enableFirstClickUserTargetRewrite {
+                let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
+                let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
+                _ = pointerController.handlePhysicalPointerEvent(
+                    type: type, event: event, deltaX: dx, deltaY: dy, nowMonotonicMs: monoMs
+                )
+            }
+            onScopedUserTakeover?(.pointer, monoMs, ntpMs)
+            onUserTakeover?()
+            return Unmanaged.passUnretained(event)
+        }
+
         // A small manual nudge may be below the interruption threshold, but
         // is enough to opt out of restoring the pre-task pointer location.
         if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown ||
@@ -1425,7 +1546,7 @@ public final class UserInputTap: @unchecked Sendable {
         }
         if type == .keyDown || type == .leftMouseDown || type == .rightMouseDown ||
             type == .otherMouseDown || type == .leftMouseDragged || type == .rightMouseDragged ||
-            type == .scrollWheel || type == .mouseMoved || type == .flagsChanged {
+            type == .scrollWheel || type == .flagsChanged {
             let allow = type == .keyDown && keyCode == CGKeyCode(kVK_Tab) &&
                 NativeGuardian.isPhysicalTab(event, active: activeTap, capturing: ownsKeyboard,
                                              secure: secureInputChecker(), hidType: DynamicSPI.shared.ioHIDEventType(for: event))
@@ -1535,74 +1656,59 @@ public final class UserInputTap: @unchecked Sendable {
         let ntpMs = SkydiveProtocolConstants.ntpNowMs()
 
         let driving = lock.withLock { activeMode == .drive && isDrivingTurn }
-        if type == .mouseMoved {
-            if driving {
-                let ioHIDType = DynamicSPI.shared.ioHIDEventType(for: event)
-                let distFromSynth: CGFloat? = lock.withLock {
-                    guard let last = lastSyntheticCursor else { return nil }
-                    return hypot(event.location.x - last.x, event.location.y - last.y)
+        guard type != .keyUp else { return Unmanaged.passUnretained(event) }
+        let isMutatingPointer = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown ||
+            type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged ||
+            type == .scrollWheel
+        let isExternalMutating: Bool = {
+            if type == .keyDown {
+                if let spec = HotKeySpec.fromTap(keyCode, event.flags),
+                   isRegisteredShortcut?(spec) == true {
+                    return false
                 }
-                if Self.shouldIgnoreNonHIDMouseJitter(
-                    type: type,
-                    ioHIDType: ioHIDType,
-                    distanceFromLastSyntheticPx: distFromSynth,
-                    thresholdPx: pointerMoveImmediatePx
-                ) {
-                    return Unmanaged.passUnretained(event)
+                return !nativeFocus && !inMenu
+            }
+            if isMutatingPointer {
+                return !(isPointInsideComposer?(event.location) ?? false)
+            }
+            return false
+        }()
+        if isExternalMutating {
+            lock.withLock {
+                if monoMs > lastExternalMutatingInputMs {
+                    lastExternalMutatingInputMs = monoMs
                 }
             }
-            cancelPointerReturn()
-            let movedEnough = lock.withLock { () -> Bool in
-                let pt = event.location
-                defer { lastHumanPointerPoint = pt }
-                guard let prev = lastHumanPointerPoint else { return true }
-                return hypot(pt.x - prev.x, pt.y - prev.y) > pointerQuietThresholdPx
-            }
-            let interrupted = driving && evaluatePointerMove(at: event.location)
-            if movedEnough || interrupted {
-                quietTracker.recordHumanEvent(channel: .pointer, nowMs: monoMs)
-            }
-            guard interrupted else { return Unmanaged.passUnretained(event) }
-            if enableFirstClickUserTargetRewrite {
+        }
+        var shouldSwallowMisAimedClick = false
+        if driving && enableFirstClickUserTargetRewrite {
+            if type == .keyDown || type == .flagsChanged {
+                _ = pointerController.handlePhysicalKeyTakeover(nowMonotonicMs: monoMs)
+            } else {
                 let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
                 let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
-                _ = pointerController.handlePhysicalPointerEvent(
+                let outcome = pointerController.handlePhysicalPointerEvent(
                     type: type, event: event, deltaX: dx, deltaY: dy, nowMonotonicMs: monoMs
                 )
-            }
-            onScopedUserTakeover?(.pointer, monoMs, ntpMs)
-        } else {
-            guard type != .keyUp else { return Unmanaged.passUnretained(event) }
-            var shouldSwallowMisAimedClick = false
-            if driving && enableFirstClickUserTargetRewrite {
-                if type == .keyDown || type == .flagsChanged {
-                    _ = pointerController.handlePhysicalKeyTakeover(nowMonotonicMs: monoMs)
-                } else {
-                    let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
-                    let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
-                    let outcome = pointerController.handlePhysicalPointerEvent(
-                        type: type, event: event, deltaX: dx, deltaY: dy, nowMonotonicMs: monoMs
-                    )
-                    if case .swallowAndAbortDrive = outcome {
-                        shouldSwallowMisAimedClick = true
-                    }
+                if case .swallowAndAbortDrive = outcome {
+                    shouldSwallowMisAimedClick = true
                 }
             }
-            if type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged {
-                lock.withLock { lastHumanPointerPoint = event.location }
-            }
-            let activity = quietTracker.recordPhysicalInput(
-                type, keyCode: keyCode, button: event.getIntegerValueField(.mouseEventButtonNumber),
-                flags: event.flags, nowMs: monoMs
-            )
-            guard driving, let activity else {
-                return (shouldSwallowMisAimedClick && activeTap) ? nil : Unmanaged.passUnretained(event)
-            }
-            onScopedUserTakeover?(activity.nackScope, monoMs, ntpMs)
-            if shouldSwallowMisAimedClick && activeTap {
-                onUserTakeover?()
-                return nil
-            }
+        }
+        if type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged {
+            lock.withLock { lastHumanPointerPoint = event.location }
+        }
+        let activity = quietTracker.recordPhysicalInput(
+            type, keyCode: keyCode, button: event.getIntegerValueField(.mouseEventButtonNumber),
+            flags: event.flags, nowMs: monoMs
+        )
+        guard driving, let activity else {
+            return (shouldSwallowMisAimedClick && activeTap) ? nil : Unmanaged.passUnretained(event)
+        }
+        onScopedUserTakeover?(activity.nackScope, monoMs, ntpMs)
+        if shouldSwallowMisAimedClick && activeTap {
+            onUserTakeover?()
+            return nil
         }
         onUserTakeover?()
         return Unmanaged.passUnretained(event)
@@ -2062,6 +2168,16 @@ public final class CommandExecutor: @unchecked Sendable {
         return mono < earliest
     }
 
+    /// True when the user physically clicked, dragged, scrolled, or typed (`keyDown`)
+    /// into an external window AFTER the planning frame was captured [WHI-2025].
+    /// Excludes `.mouseMoved`, `.keyUp`, `*MouseUp`, `.flagsChanged`, and composer/menu input.
+    public func hasExternalMutatingInputAfter(captureMonotonicMs: Double?) -> Bool {
+        let externalAt = inputTap.lastExternalMutatingInputMonotonicMs
+        guard externalAt > 0 else { return false }
+        guard let mono = captureMonotonicMs, mono.isFinite else { return true }
+        return mono < externalAt
+    }
+
     @discardableResult
     public func cancelCurrentExecution() -> UInt64 {
         stateLock.withLock {
@@ -2426,7 +2542,21 @@ public final class CommandExecutor: @unchecked Sendable {
             for update in updates {
                 let effMono = update.inputCaptureMonotonicMs ?? payload.inputCaptureMonotonicMs
                 let effNtp = update.inputCaptureNtpMs ?? payload.inputCaptureNtpMs
-                if update.op != .cancelled && isStaleContext(captureMonotonicMs: effMono, captureNtpMs: effNtp) {
+                let nonMutatingVerbs: Set<String> = ["open", "wait", "sleep", "release", "inspect"]
+                let streamMutatesExternal: Bool = payload.mode == .drive && (
+                    update.commandType == "type" ||
+                    (update.command.map {
+                        let v = $0.verb.lowercased()
+                        return ModePolicy.actingVerbs.contains(v) && !nonMutatingVerbs.contains(v)
+                    } ?? false)
+                )
+                if update.op != .cancelled && (
+                    isStaleContext(captureMonotonicMs: effMono, captureNtpMs: effNtp) ||
+                    (streamMutatesExternal && hasExternalMutatingInputAfter(captureMonotonicMs: effMono))
+                ) {
+                    let externalSuperseded = streamMutatesExternal &&
+                        hasExternalMutatingInputAfter(captureMonotonicMs: effMono) &&
+                        !isStaleContext(captureMonotonicMs: effMono, captureNtpMs: effNtp)
                     stateLock.withLock {
                         if activeTypingID == update.commandId {
                             activeTypingID = nil
@@ -2435,8 +2565,8 @@ public final class CommandExecutor: @unchecked Sendable {
                     visuals?.cancelStreamingAnnotation(commandId: update.commandId)
                     return CommandExecutionOutcome(
                         ok: false,
-                        error: "stale_context",
-                        observed: ["via": "stale_context"],
+                        error: externalSuperseded ? "user_input_superseded_frame" : "stale_context",
+                        observed: ["via": externalSuperseded ? "external_input_stale" : "stale_context"],
                         status: .skipped,
                         code: .staleContext,
                         heldModifiers: modifierTracker.snapshotAIHeldModifiers()
@@ -2524,6 +2654,23 @@ public final class CommandExecutor: @unchecked Sendable {
                         ok: false,
                         error: "stale_context",
                         observed: ["via": "stale_context"],
+                        status: .skipped,
+                        code: .staleContext,
+                        heldModifiers: modifierTracker.snapshotAIHeldModifiers(),
+                        abortedAt: itemIndex,
+                        postState: accumulatedPostState.isEmpty ? nil : accumulatedPostState
+                    )
+                }
+                let nonMutatingVerbs: Set<String> = ["open", "wait", "sleep", "release", "inspect"]
+                if payload.mode == .drive && !nonMutatingVerbs.contains(verb) &&
+                    hasExternalMutatingInputAfter(captureMonotonicMs: payload.inputCaptureMonotonicMs) {
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: "user_input_superseded_frame",
+                        observed: [
+                            "via": "external_input_stale",
+                            "skipped_before_down": "external_input_after_frame",
+                        ],
                         status: .skipped,
                         code: .staleContext,
                         heldModifiers: modifierTracker.snapshotAIHeldModifiers(),
