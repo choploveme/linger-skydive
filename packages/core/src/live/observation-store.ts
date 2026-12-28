@@ -6,35 +6,26 @@ import type {
 } from "../protocol/types.js";
 import type { LiveActionResult, LiveFrame } from "./types.js";
 import { capturedAfterAction, hostMonotonicClock } from "./observation-time.js";
-import {
-  axFacts,
-  compareObservations,
-  formatActionDiff,
-  type AxSnapshot,
-  type ObservationDiff,
-} from "./observation-diff.js";
+
+export interface AxSnapshot {
+  readonly scan: AxVerifiedData["scan"];
+  readonly receivedAtMs: number;
+  readonly facts: readonly string[];
+}
 
 interface Capture {
   readonly frame: LiveFrame;
   readonly receivedAtMs: number;
-  vision?: VisionTiming;
 }
 
-interface VisionTiming {
-  readonly startedAtMs: number;
-  readonly readyAtMs?: number;
-  readonly imageId?: string;
-}
-
-/** No pixels, AX values or actionable handles. Capture and scan times are
- * native. Arrival and encode timing use the host monotonic clock. */
+// Use only admitted frame ids and fixed AX labels. Never retain a second
+// image, a native handle, or free-form AX text in the action timeline.
 export interface ObservationPoint {
   readonly companionSeq: number;
   readonly seq: number;
   readonly nativeCaptureMs?: number;
   readonly receivedAtMs: number;
   readonly ax?: AxSnapshot;
-  readonly vision?: VisionTiming;
 }
 
 interface ModelInput {
@@ -73,7 +64,7 @@ export class ObservationStore {
   #ax:
     | {
         table: AxElementsData;
-        facts?: AxSnapshot["facts"];
+        facts?: readonly string[];
         scan: AxVerifiedData["scan"];
         receivedWallMs: number;
         receivedAtMs: number;
@@ -108,7 +99,7 @@ export class ObservationStore {
       this.clear();
       return "blocked";
     }
-    const previous = this.#frames.at(-1)?.frame;
+    const previous = this.latest();
     if (
       previous &&
       (frame.companionSeq <= previous.companionSeq ||
@@ -305,12 +296,35 @@ export class ObservationStore {
         return;
     } else if (frame.ts < afterActionMs || ax.receivedWallMs <= afterActionMs)
       return;
-    ax.facts ??= axFacts(ax.table.elements);
+    ax.facts ??= this.#axFacts(ax.table.elements);
     return {
       scan: ax.scan,
       receivedAtMs: ax.receivedAtMs,
       facts: ax.facts,
     };
+  }
+
+  #axFacts(elements: AxElementsData["elements"]): string[] {
+    const facts: string[] = [];
+    if (elements.some((e) => e.is_focused_editable))
+      facts.push("editable focused");
+    if (
+      elements.some(
+        (e) => e.in_dialog || e.role === "AXSheet" || e.role === "AXDialog",
+      )
+    )
+      facts.push("dialog open");
+    if (elements.some((e) => e.role === "AXMenuItem"))
+      facts.push("menu items present");
+    if (elements.some((e) => e.is_default && e.enabled !== false))
+      facts.push("default button enabled");
+    if (
+      elements.some(
+        (e) => e.role === "AXScrollArea" && e.scroll_y !== undefined,
+      )
+    )
+      facts.push("vertical scroll area");
+    return facts;
   }
 
   hint(frame: LiveFrame, afterActionMs: number): string | undefined {
@@ -324,42 +338,15 @@ export class ObservationStore {
     return this.#frames.at(-1)?.frame;
   }
 
-  /** Native time only. A late packet or a legacy wall timestamp cannot answer this query. */
-  atOrBeforeCapture(nativeMs: number): LiveFrame | undefined {
-    for (let i = this.#frames.length - 1; i >= 0; i--) {
-      const { frame } = this.#frames[i]!;
-      if (
-        frame.captureMonotonicMs !== undefined &&
-        frame.captureMonotonicMs <= nativeMs
-      )
-        return frame;
-    }
-    return undefined;
-  }
-
-  // The reader acknowledges a particular upload. Never transfer that receipt
-  // to the latest frame or a later encode attempt after a reset.
-  startVision(frame: LiveFrame): ((imageId: string) => void) | undefined {
-    const entry = this.#frames.find((e) => e.frame === frame);
-    if (!entry) return;
-    const attempt = { startedAtMs: this.monotonic() };
-    entry.vision = attempt;
-    return (imageId) => {
-      if (entry.vision === attempt && this.#frames.includes(entry))
-        entry.vision = { ...attempt, imageId, readyAtMs: this.monotonic() };
-    };
-  }
-
   #point(frame: LiveFrame, afterActionMs = 0): ObservationPoint | undefined {
     const entry = this.#frames.find((e) => e.frame === frame);
-    if (!entry) return;
+    if (!entry || this.monotonic() - entry.receivedAtMs > MAX_AGE_MS) return;
     return {
       companionSeq: frame.companionSeq,
       seq: frame.seq,
       nativeCaptureMs: frame.captureMonotonicMs,
       receivedAtMs: entry.receivedAtMs,
       ax: this.#axFor(frame, afterActionMs),
-      vision: entry.vision,
     };
   }
 
@@ -397,17 +384,20 @@ export class ObservationStore {
         (!previous.before ||
           latest.companionSeq > previous.before.companionSeq));
     const point =
-      basis && latest && this.contains(basis) && this.select(basis) === latest
+      basis && latest && this.select(basis) === latest
         ? this.#point(latest)
         : undefined;
     this.#action = undefined;
-    if (!point || this.monotonic() - point.receivedAtMs > MAX_AGE_MS) return;
+    if (!point) return;
     const id = ++this.#nextId;
     this.#action = {
       id,
       before: independent ? point : undefined,
       modelInputId:
-        modelInputId === this.#lastInput?.id ? modelInputId : undefined,
+        modelInputId === this.#lastInput?.id &&
+        basis?.companionSeq === this.#lastInput?.point.companionSeq
+          ? modelInputId
+          : undefined,
       dispatchedAtMs: this.monotonic(),
     };
     return id;
@@ -435,7 +425,14 @@ export class ObservationStore {
     const action = this.#action;
     if (action?.id !== id || !action.before || !this.#find(action.before))
       return;
-    return action.before;
+    const { before, receipt } = action;
+    if (
+      before.ax &&
+      receipt?.completedMonotonicMs !== undefined &&
+      before.ax.scan.finished_ms > receipt.completedMonotonicMs
+    )
+      return { ...before, ax: undefined };
+    return before;
   }
 
   #find(point: ObservationPoint): LiveFrame | undefined {
@@ -447,13 +444,13 @@ export class ObservationStore {
     id: number,
     selected = this.latest(),
   ): ObservationPoint | undefined {
-    const action = this.#action;
     const before = this.beforeAction(id);
-    const receipt = action?.receipt;
+    const receipt = this.#action?.receipt;
     if (
       !selected ||
       !before ||
       !receipt ||
+      this.monotonic() - receipt.receivedAtMs > MAX_AGE_MS ||
       selected.companionSeq <= before.companionSeq ||
       !capturedAfterAction(selected, receipt)
     )
@@ -464,62 +461,6 @@ export class ObservationStore {
       (receipt.settledFrameSeq ?? 0) <= before.companionSeq
     )
       return;
-    const point = this.#point(selected);
-    if (point && this.monotonic() - point.receivedAtMs <= MAX_AGE_MS)
-      return point;
-    return undefined;
-  }
-
-  #compare(
-    prior: ObservationPoint,
-    current: ObservationPoint,
-    completedMonotonicMs?: number,
-  ): ObservationDiff | undefined {
-    const before = this.#find(prior);
-    const after = this.#find(current);
-    if (
-      !before ||
-      !after ||
-      before.companionSeq > after.companionSeq ||
-      before.width !== after.width ||
-      before.height !== after.height
-    )
-      return;
-    const comparableAx =
-      this.#pid !== undefined &&
-      this.#bundle &&
-      prior.ax &&
-      (completedMonotonicMs === undefined ||
-        prior.ax.scan.finished_ms <= completedMonotonicMs);
-    return compareObservations(
-      before,
-      after,
-      comparableAx ? prior.ax : undefined,
-      current.ax,
-    );
-  }
-
-  /** Separate from action evidence. This interval includes time spent generating. */
-  diffSinceLastObservation(
-    selected = this.latest(),
-  ): ObservationDiff | undefined {
-    const prior = this.#lastInput?.point;
-    const current = selected && this.#point(selected);
-    if (prior && current) return this.#compare(prior, current);
-    return undefined;
-  }
-
-  actionHint(selected: LiveFrame): string | undefined {
-    const action = this.#action;
-    if (!action?.before || !action.receipt) return;
-    const after = this.afterAction(action.id, selected);
-    if (!after || this.monotonic() - action.receipt.receivedAtMs > MAX_AGE_MS)
-      return;
-    const diff = this.#compare(
-      action.before,
-      after,
-      action.receipt.completedMonotonicMs,
-    );
-    return diff && formatActionDiff(diff);
+    return this.#point(selected);
   }
 }

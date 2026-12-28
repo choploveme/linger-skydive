@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AxElementsData, MediaFrameMetaData } from "../protocol/types.js";
 import { LiveFrameStore } from "./frames.js";
-import { compareObservations } from "./observation-diff.js";
 import { LiveLoop } from "./loop.js";
 import { ObservationStore } from "./observation-store.js";
 import type { LiveActionResult, LiveFrame } from "./types.js";
@@ -132,7 +131,6 @@ describe("action-relative observations", () => {
     expect(t.afterAction(id)).toBeUndefined();
     tick(10);
     t.finishAction(id, receipt);
-    expect(t.atOrBeforeCapture(200)).toBe(stale);
     expect(t.afterAction(id, stale)).toBeUndefined();
     expect(t.afterAction(id)).toMatchObject({
       nativeCaptureMs: 220,
@@ -142,31 +140,28 @@ describe("action-relative observations", () => {
       completedMonotonicMs: 200,
       receivedAtMs: 60,
     });
-    const hint = t.actionHint(after);
-    expect(hint).toContain("changed grid cells");
-    expect(hint).toContain("AX removed [dialog open]");
-    expect(hint).not.toContain("private");
-    expect(t.actionHint(stale)).toBeUndefined();
+    expect(t.beforeAction(id)?.ax?.facts).toEqual(["dialog open"]);
+    expect(t.afterAction(id)?.ax?.facts).toEqual([]);
+    expect(JSON.stringify(t.beforeAction(id))).not.toContain("private");
     tick(1501, -1000);
     expect(t.afterAction(id)).toBeUndefined();
+    expect(t.afterAction(id, capture(5, 1800))).toBeUndefined();
   });
 
-  it("separates changes during inference from changes after dispatch", () => {
-    const { timeline: t, capture, tick } = scene();
+  it("ties the input id to the admitted basis and ignores a stale id on a different basis", () => {
+    const { timeline: t, capture } = scene();
     const seen = capture(1, 100);
-    const input = t.recordModelInput(seen, "fast");
-    const advanced = capture(2, 130, 200);
-    t.finishAction(t.beginAction(seen, input), receipt);
-    const repeat = capture(3, 215, 200);
-    expect(t.diffSinceLastObservation()?.visualRatio).toBeGreaterThan(0.9);
-    expect(t.actionHint(repeat)).toContain("no sampled visual change");
-    t.recordModelInput(repeat, "slow");
-    expect(t.diffSinceLastObservation(advanced)).toBeUndefined();
-    tick(1501);
-    const late = capture(4, 1800, 140);
-    expect(t.actionHint(late)).toBeUndefined();
+    const fast = t.recordModelInput(seen, "fast");
+    const next = capture(2, 130, 200);
+    const id = t.beginAction(next, fast)!;
+    expect(t.lastAction()?.modelInputId).toBeUndefined();
+    t.finishAction(id, receipt);
+    t.recordModelInput(capture(3, 215, 200), "slow");
+    expect(t.beforeAction(id)?.companionSeq).toBe(2);
+    expect(t.afterAction(id)?.companionSeq).toBe(3);
     t.resetTask();
-    expect(t.diffSinceLastObservation()).toBeUndefined();
+    expect(t.lastModelObservation()).toBeUndefined();
+    expect(t.lastAction()).toBeUndefined();
   });
 
   it("requires native ordering or a settled sequence, and honors both when present", () => {
@@ -174,9 +169,9 @@ describe("action-relative observations", () => {
     const before = capture(1, 100);
     const id = t.beginAction(before)!;
     t.finishAction(id, { ...receipt, settledFrameSeq: 3 });
-    expect(t.actionHint(capture(2, 210))).toBeUndefined();
+    expect(t.afterAction(id, capture(2, 210))).toBeUndefined();
     const next = capture(3, 220);
-    expect(t.actionHint(next)).toContain("no sampled visual change");
+    expect(t.afterAction(id)?.companionSeq).toBe(3);
     const legacy = t.beginAction(next)!;
     t.finishAction(legacy, { ...receipt, completedMonotonicMs: undefined });
     const noTime = capture(4, undefined);
@@ -190,7 +185,14 @@ describe("action-relative observations", () => {
     });
     capture(5, undefined);
     expect(t.afterAction(settled)?.companionSeq).toBe(5);
-    expect(t.atOrBeforeCapture(999)).toBe(next);
+  });
+
+  it("rejects a late capture even when the companion sequence meets the settled floor", () => {
+    const { timeline: t, capture } = scene();
+    const id = t.beginAction(capture(1, 100))!;
+    t.finishAction(id, { ...receipt, settledFrameSeq: 2 });
+    expect(t.afterAction(id, capture(2, 180))).toBeUndefined();
+    expect(t.afterAction(id, capture(3, 201))?.companionSeq).toBe(3);
   });
 
   it("keeps the same-picture AX transition, without using a scan across the action or a truncated scan", () => {
@@ -202,15 +204,15 @@ describe("action-relative observations", () => {
     const second = capture(2, 210);
     expect(second.seq).toBe(first.seq);
     scan(first, 2, 195, true);
-    expect(t.actionHint(second)).not.toContain("dialog");
+    expect(t.afterAction(id)?.ax).toBeUndefined();
     expect(t.hint(second, 0)).toBeUndefined();
     scan(second, 3, 215, true, true);
-    expect(t.actionHint(second)).not.toContain("dialog");
+    expect(t.afterAction(id)?.ax).toBeUndefined();
     scan(second, 4, 230, true);
     expect(t.hint(second, receipt.finishedAt)).toContain("dialog open");
-    expect(t.actionHint(second)).toContain("AX added [dialog open]");
+    expect(t.afterAction(id)?.ax?.facts).toEqual(["dialog open"]);
     expect(t.beforeAction(id)?.ax?.facts).toEqual([]);
-    expect(t.actionHint(second)).not.toContain("private");
+    expect(JSON.stringify(t.afterAction(id))).not.toContain("private");
   });
 
   it("does not attribute the cumulative effect of two commands to the second", () => {
@@ -223,46 +225,36 @@ describe("action-relative observations", () => {
     t.finishAction(second, { ...receipt, completedMonotonicMs: 240 });
     const combined = capture(3, 250, 100);
     expect(t.beforeAction(second)).toBeUndefined();
-    expect(t.actionHint(late)).toBeUndefined();
-    expect(t.actionHint(combined)).toBeUndefined();
+    expect(t.afterAction(second, late)).toBeUndefined();
+    expect(t.afterAction(second, combined)).toBeUndefined();
     const third = t.beginAction(combined)!;
     expect(t.lastAction()?.modelInputId).toBeUndefined();
     expect(t.beforeAction(third)?.companionSeq).toBe(3);
     t.finishAction(third, { ...receipt, completedMonotonicMs: 290 });
-    expect(t.actionHint(capture(4, 300, 170))).toContain("changed grid cells");
+    expect(t.afterAction(third, capture(4, 300, 170))?.companionSeq).toBe(4);
   });
 
-  it("masks the crosshair, skips absent grids and never inherits a missing capture timestamp", async () => {
-    const { timeline: t, frames, capture } = scene();
-    const first = capture(1, 100);
-    const marked = capture(2, 210, 11, 42, [160, 90]);
+  it("does not inherit capture time or pointer coordinates when reusing pixels", async () => {
+    const { frames, capture } = scene();
+    const marked = capture(1, 210, 11, 42, [160, 90]);
     expect(marked.pointerMarker).toEqual([160, 90]);
-    expect(compareObservations(first, marked).visualRatio).toBe(0);
-    expect(
-      compareObservations(first, { ...marked, pointerMarker: undefined })
-        .visualRatio,
-    ).toBeGreaterThan(0);
-    expect(
-      compareObservations(first, { ...marked, jpeg: Uint8Array.of(0) })
-        .visualRatio,
-    ).toBeUndefined();
-    const repeat = capture(3, undefined, 11);
+    const repeat = capture(2, undefined, 11);
     expect(repeat.seq).toBe(marked.seq);
     expect(repeat.pointerMarker).toBeUndefined();
     expect(repeat.captureMonotonicMs).toBeUndefined();
-    expect(t.atOrBeforeCapture(250)).toBe(marked);
     expect((await frames.waitFresh(200, 1)).fresh).toBe(false);
   });
 
-  it("ignores a pre-action scan that extends past completion even if the next scan is newer", () => {
+  it("omits a baseline AX scan that straddles native completion", () => {
     const { timeline: t, capture, scan } = scene();
     const first = capture(1, 100);
     scan(first, 1, 195, true);
-    t.finishAction(t.beginAction(first), receipt);
+    const id = t.beginAction(first)!;
+    t.finishAction(id, receipt);
     const next = capture(2, 220, 230);
     scan(next, 2, 225, false);
-    expect(t.actionHint(next)).toContain("changed grid cells");
-    expect(t.actionHint(next)).not.toContain("AX");
+    expect(t.beforeAction(id)?.ax).toBeUndefined();
+    expect(t.afterAction(id)?.ax?.scan.id).toBe(2);
   });
 
   it("rejects a failed or late action, scope changes, eviction and task carry-over", () => {
@@ -289,35 +281,14 @@ describe("action-relative observations", () => {
     expect(t.lastAction()).toBeUndefined();
     expect(t.latest()?.companionSeq).toBe(20);
     t.clear();
-    expect(t.atOrBeforeCapture(5000)).toBeUndefined();
+    expect(t.latest()).toBeUndefined();
   });
 
-  it("freezes ready timing at selection and ignores a late upload after invalidation", () => {
-    const { timeline: t, capture, tick } = scene();
-    const f = capture(1, 100);
-    const ready = t.startVision(f)!;
-    t.recordModelInput(f, "fast");
-    const initial = t.lastModelObservation();
-    tick(27);
-    ready("key");
-    t.recordModelInput(f, "slow");
-    expect(initial?.point.vision?.readyAtMs).toBeUndefined();
-    expect(t.lastModelObservation()?.point.vision).toEqual({
-      startedAtMs: 10,
-      readyAtMs: 37,
-      imageId: "key",
-    });
-    const late = t.startVision(f)!;
-    t.clear();
-    late("old");
-    t.recordModelInput(capture(2, 140), "fast");
-    expect(t.lastModelObservation()?.point.vision).toBeUndefined();
-  });
-
-  it("gives Fast and review the same bounded evidence without resending a marked image", async () => {
+  it("records Fast and review inputs without adding action-diff prompts", async () => {
     const { timeline: t, capture, tick, scan, clock } = scene();
     let current = capture(1, 100);
     scan(current, 1, 105, true);
+    let modelInputId: number | undefined;
     const fast: string[] = [];
     const slow: string[] = [];
     const loop = new LiveLoop({
@@ -335,14 +306,21 @@ describe("action-relative observations", () => {
         releaseAll: async () => {},
         async execute(command) {
           tick(35);
-          current = capture(2, 220, 190);
+          capture(3, 180, 40); // arrives during execution, before completion
+          current = capture(4, 220, 190);
           scan(current, 2, 225, false);
-          return { ...receipt, command, settledFrameSeq: 2 };
+          return { ...receipt, command, settledFrameSeq: 4 };
         },
       },
       model: {
         async *streamFast(messages) {
           fast.push(JSON.stringify(messages.at(-1)));
+          if (fast.length === 1) {
+            const input = t.lastModelObservation();
+            expect(input?.point.companionSeq).toBe(1);
+            modelInputId = input?.id;
+            current = capture(2, 140); // the same pixels, observed during generation
+          }
           yield fast.length === 1 ? "click 100 100\n" : 'done "ok"\n';
         },
         async completeSlow(messages) {
@@ -361,13 +339,18 @@ describe("action-relative observations", () => {
       await loop.submitTask("Close this dialog");
       expect(fast[0]).not.toContain("Since the last GUI action");
       for (const prompt of [fast[1], slow[0]]) {
-        expect(prompt).toContain("AX removed [dialog open]");
-        expect(prompt).toContain("changed grid cells");
+        expect(prompt).not.toContain("Since the last GUI action");
+        expect(prompt).not.toContain("changed grid cells");
         expect(prompt).not.toContain("private");
       }
+      const action = t.lastAction()!;
+      expect(modelInputId).toBeDefined();
+      expect(action.modelInputId).toBe(modelInputId);
+      expect(t.beforeAction(action.id)?.companionSeq).toBe(2);
+      expect(t.afterAction(action.id)?.companionSeq).toBe(4);
       expect(t.lastModelObservation()).toMatchObject({
         gear: "slow",
-        point: { companionSeq: 2 },
+        point: { companionSeq: 4 },
       });
     } finally {
       await loop.close();

@@ -4,11 +4,8 @@ import type {
   VisionShmDescriptor,
 } from "../protocol/types.js";
 import type { PreencodeFrameResult } from "./model-client.js";
-import { hostMonotonicClock } from "./observation-time.js";
 
 export interface VisionCandidate {
-  /** Start and exact ready receipt for this upload, both observed by the host. */
-  readonly onEncodeStart?: () => ((imageId: string) => void) | undefined;
   readonly jpeg: Uint8Array;
   readonly sessionId: string;
   readonly visionShm?: VisionShmDescriptor;
@@ -69,7 +66,7 @@ export class VisionQueue {
 
   constructor(
     private readonly encode: Encode,
-    private readonly clock = hostMonotonicClock(),
+    private readonly clock = Date.now,
     private readonly confirmed?: (sessionId: string, key: string) => boolean,
   ) {}
 

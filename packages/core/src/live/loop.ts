@@ -1602,7 +1602,6 @@ export class LiveLoop {
       sessionId: this.#sessionId,
       jpeg: frame.jpeg,
       reason,
-      onEncodeStart: () => this.#observations?.startVision(frame),
       visionShm: this.#frames.getVisionShm?.(frame),
     });
   }
@@ -3287,6 +3286,7 @@ export class LiveLoop {
             !fresh.fresh ||
             !fresh.frame ||
             fresh.frame.secureInput ||
+            capturedAfterAction(fresh.frame, lastGui) === false ||
             (fresh.frame.seq <= preStepLatestSeq && !recaptured)
           ) {
             return {
@@ -3355,7 +3355,13 @@ export class LiveLoop {
             currentFrame = freshRes.frame;
             this.#history.recordFrame(freshRes.frame, "post_action");
           }
-          if (!freshRes.fresh) {
+          // A time-only waiter may return an image preceding the settled
+          // sequence. It can be shown as stale, never as action evidence.
+          if (
+            !freshRes.fresh ||
+            (freshRes.frame &&
+              capturedAfterAction(freshRes.frame, lastGui) === false)
+          ) {
             prevStale = true;
             slowWarnings.push(
               "No fresh screenshot arrived within 400 ms after the last GUI action; the image may be stale.",
@@ -4032,8 +4038,6 @@ export class LiveLoop {
           "slow",
           this.#lastActionFinishedAt,
         );
-        const actionHint =
-          slowPostFrame && this.#observations?.actionHint(slowPostFrame);
         slowRes = await this.#slowGear.reflect({
           goal: resolveEffectiveGoal(),
           step: reportedSteps(),
@@ -4045,7 +4049,6 @@ export class LiveLoop {
             : {}),
           attachPostFrame: attachPostToSlow,
           ...landingFor(slowPostFrame),
-          ...(actionHint ? { actionHint } : {}),
           warnings: slowWarnings,
           signal: reflectSignal,
           beforeCommit: waitForIntent,
@@ -4375,7 +4378,7 @@ export class LiveLoop {
           )
         : undefined;
     if (axHint) this.#metrics?.recordObservation?.("axHints");
-    // No delta for a crop, a local command or an unobserved execution basis.
+    // A local command or a crop does not establish a full-screen model input.
     const observedFrame =
       !input.localCommand &&
       input.executionFrame &&
@@ -4385,11 +4388,7 @@ export class LiveLoop {
         ? input.executionFrame
         : undefined;
     let modelInputId: number | undefined;
-    const actionHint =
-      observedFrame && this.#observations?.actionHint(observedFrame);
-    const userText = [input.userText, axHint, actionHint]
-      .filter(Boolean)
-      .join("\n");
+    const userText = axHint ? input.userText + "\n" + axHint : input.userText;
 
     let requestMessages: ChatMessage[];
     if (input.ephemeral) {

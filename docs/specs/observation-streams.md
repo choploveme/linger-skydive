@@ -43,43 +43,27 @@ and only tell the model to inspect a crosshair when it matches the displayed
 frame. Coordinates alone do not establish that the action succeeded. The
 original image and its embedding key stay intact.
 
-## Time and action evidence
+## Action timeline
 
-The companion's monotonic clock orders captures, AX scan intervals and OS
-input completion. The host's monotonic clock measures queue spacing, cache
-age, encode attempts, ready receipts, model requests and executor dispatch.
-Never subtract timestamps from different clocks. A legacy peer can use host
-wall time for display freshness. Wall time alone cannot establish an action
-delta. A motion trajectory uses native time for every interval and midpoint
-when available, otherwise host timestamps for the entire trajectory.
+The existing frame cache keeps three observations distinct. Fast or review
+records its selected input. At executor entry the loop records the latest
+compatible capture as the action baseline. After a successful receipt,
+\`afterAction(id, selected)\` checks the selected capture against that baseline.
+For example, if the screen advances from F1 to F2 during inference, F1 is
+the model input and F2 is the baseline. A late F3 captured before completion
+cannot verify the action. A qualifying F4 may already have arrived before
+the receipt.
 
-The store keeps the latest model input and GUI action as small snapshots.
-Their local IDs associate a decision with its subsequent dispatch and
-receipt. A capture sequence identifies an observation, while the image
-sequence identifies its pixels. AX retains scan identity and fixed labels.
-A vision receipt belongs to the admitted source and encode attempt. Late
-receipts cannot rewrite an earlier model snapshot or cross a scope reset.
+Capture time, AX scan intervals and action completion use the companion's
+monotonic clock. The host's monotonic clock measures local age. A settled
+sequence and native timestamps must agree when both are present. Host wall
+time alone cannot establish action order. Repeated pixels retain their image
+sequence but never inherit a previous capture timestamp or pointer marker.
 
-| Query | Evidence |
-| --- | --- |
-| `latest()`, `atOrBeforeCapture(ms)` | Newest admitted capture, or last capture at or before a native timestamp |
-| `lastModelObservation()`, `diffSinceLastObservation()` | Input selected for Fast or review, and changes since then, including during generation |
-| `beforeAction(id)` | Latest compatible observation when the loop called the executor |
-| `afterAction(id, selected)` | Fresh selected capture after a successful action, ordered by native time or a settled sequence |
-| `actionHint(selected)` | Bounded difference from the dispatch observation to the exact image used for the next decision |
-
-When both native time and a settled frame are available, both must agree.
-A late pre-action frame cannot verify a click. Consecutive actions without
-an intervening verified observation have no independent baseline. Failed
-or preempted actions, expired evidence, evicted frames, task boundaries
-and scope changes suppress the corresponding hint. Hints use a 1.5 s age
-limit for the selected capture and action receipt. This limit adds no wait.
-
-Fast and review compare already cached luma grids with both pointer markers
-masked. Only complete, ordered AX scans on the same identified target can
-add or remove state labels. Missing AX or grids omit the affected part of
-the comparison. Neither a changed screen nor an unchanged one confirms
-success. Hints cannot authorize a control binding or retry an action.
+Only the latest model input and action are tracked. No independent baseline
+is available for consecutive commands without an intervening observation.
+Scope changes, eviction, expiry, failure or preemption invalidate evidence.
+These queries add no waits, image comparisons or feedback text.
 
 ## Accessibility on macOS
 
