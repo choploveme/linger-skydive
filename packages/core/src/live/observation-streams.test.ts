@@ -9,6 +9,7 @@ import { LiveModelClient, type PreencodeFrameResult } from "./model-client.js";
 import type { LiveFrame, LiveModel } from "./types.js";
 import {
   captureVisionReason,
+  DEFAULT_VISION_JOIN_TIMEOUT_MS,
   VisionQueue,
   type VisionCandidate,
 } from "./vision-queue.js";
@@ -822,24 +823,235 @@ describe("asynchronous vision sampling", () => {
     expect(signals[1]?.aborted).toBe(true);
     expect(signals).toHaveLength(2);
   });
-  it("only joins the same session and byte-identical foreground request for up to 12 ms", async () => {
+  it("only joins the same session and byte-identical foreground request up to bounded joinTimeoutMs and returns early when encode completes", async () => {
     vi.useFakeTimers();
     const queue = new VisionQueue(() => new Promise(() => {}));
     queue.offer(candidate(1));
     await vi.advanceTimersByTimeAsync(1);
     const signal = new AbortController().signal;
-    await queue.join("other", Uint8Array.of(1), signal);
-    await queue.join("s", Uint8Array.of(2), signal);
+    expect(await queue.join("other", Uint8Array.of(1), signal)).toBe(false);
+    expect(await queue.join("s", Uint8Array.of(2), signal)).toBe(false);
     let released = false;
-    const wait = queue.join("s", Uint8Array.of(1), signal).then(() => {
+    let joinedResult: boolean | undefined;
+    const wait = queue.join("s", Uint8Array.of(1), signal).then((ok) => {
       released = true;
+      joinedResult = ok;
     });
-    await vi.advanceTimersByTimeAsync(11);
+    await vi.advanceTimersByTimeAsync(DEFAULT_VISION_JOIN_TIMEOUT_MS - 1);
     expect(released).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     await wait;
     expect(released).toBe(true);
+    expect(joinedResult).toBe(false);
     queue.clear();
+
+    // Early completion before timeout resolves immediately with `true`.
+    let finishEncode!: (r: PreencodeFrameResult) => void;
+    const fastQueue = new VisionQueue(
+      () =>
+        new Promise<PreencodeFrameResult>((resolve) => {
+          finishEncode = resolve;
+        }),
+    );
+    fastQueue.offer(candidate(9));
+    await vi.advanceTimersByTimeAsync(1);
+    let fastJoined: boolean | undefined;
+    const fastWait = fastQueue
+      .join("s", Uint8Array.of(9), signal)
+      .then((ok) => {
+        fastJoined = ok;
+      });
+    await vi.advanceTimersByTimeAsync(25);
+    expect(fastJoined).toBeUndefined();
+    finishEncode(ready);
+    await vi.advanceTimersByTimeAsync(0);
+    await fastWait;
+    expect(fastJoined).toBe(true);
+    expect(fastQueue.hasReady("s", Uint8Array.of(9))).toBe(true);
+    fastQueue.clear();
+  });
+
+  it("isolates background calls from foreground prepareActionVision/turnEnded and wakes queue on completeSlow end", async () => {
+    vi.useFakeTimers();
+    let loadsIdle = false;
+    let loadCalls = 0;
+    const uploads: string[] = [];
+    let releaseBg!: () => void;
+    const bgGate = new Promise<void>((resolve) => {
+      releaseBg = resolve;
+    });
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      model: "qwen",
+      baseUrl: "http://127.0.0.1:3425/v1",
+      sessionId: "s",
+      frameDedup: true,
+      fetchFn: async (input, init) => {
+        const path = input instanceof Request ? input.url : String(input);
+        if (path.endsWith("/loads")) {
+          loadCalls += 1;
+          return Response.json({ idle: loadsIdle });
+        }
+        if (path.endsWith("/preencode")) {
+          const url = JSON.parse(
+            typeof init?.body === "string" ? init.body : "",
+          ).image_url;
+          uploads.push(url);
+          return Response.json({
+            status: "ready",
+            image_id: computeFrameBlobKey(url),
+          });
+        }
+        const headers = new Headers(init?.headers);
+        if (headers.get("x-skydive-priority") === "background") {
+          await bgGate;
+        }
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"{\\"goal_met\\":true,\\"keep_running\\":false,\\"next_plan\\":\\"\\",\\"user_reply\\":\\"\\"}"}}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+
+    // Start an in-flight background call; foreground prepareActionVision must NOT be blocked.
+    const bgPromise = client.completeSlow(
+      [{ role: "user", content: "bg task" }],
+      new AbortController().signal,
+      { priority: "background" },
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    loadsIdle = true;
+    client.prepareActionVision("s");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(loadCalls).toBe(1);
+
+    // Expire the primed action probe so the next offer issues a fresh /loads probe.
+    await vi.advanceTimersByTimeAsync(150);
+
+    // Now test completeSlow foreground completion waking a previously busy queued frame.
+    loadsIdle = false;
+    client.offerVisionFrame(candidate(4));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(uploads).toHaveLength(0);
+
+    loadsIdle = true;
+    await client.completeSlow(
+      [{ role: "user", content: "fg slow review" }],
+      new AbortController().signal,
+      { priority: "foreground", sessionId: "s" },
+    );
+    await vi.advanceTimersByTimeAsync(5);
+    expect(uploads).toEqual(["data:image/jpeg;base64,BA=="]);
+
+    releaseBg();
+    await bgPromise;
+    client.clearVisionFrames();
+  });
+
+  it.each(["skipped_busy", "error", "clear"] as const)(
+    "returns false from VisionQueue.join() when in-flight encode ends with %s",
+    async (outcome) => {
+      vi.useFakeTimers();
+      let finishEncode!: (r: PreencodeFrameResult) => void;
+      const queue = new VisionQueue(
+        () =>
+          new Promise<PreencodeFrameResult>((resolve) => {
+            finishEncode = resolve;
+          }),
+      );
+      queue.offer(candidate(5));
+      await vi.advanceTimersByTimeAsync(1);
+      const joinPromise = queue.join(
+        "s",
+        Uint8Array.of(5),
+        new AbortController().signal,
+      );
+      if (outcome === "clear") {
+        queue.clear();
+        finishEncode(ready);
+      } else {
+        finishEncode({ ok: false, status: outcome });
+      }
+      expect(await joinPromise).toBe(false);
+      queue.clear();
+    },
+  );
+
+  it("keeps promoteOrdinary=false action probes shielded from routine mid-action frames and upgrades without duplicate /loads", async () => {
+    vi.useFakeTimers();
+    const { client, requests } = reader();
+    // Pre-execute prime with promoteOrdinary=false must NOT promote routine active/stable frames.
+    client.prepareActionVision("s", { promoteOrdinary: false });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(requests).toEqual(["load"]);
+
+    // Ordinary mid-action frame is NOT promoted and must NOT consume the early #actionProbe
+    // (it performs its own ordinary load+preencode cycle, leaving #actionProbe intact).
+    client.offerVisionFrame(candidate(1, "active"));
+    await vi.advanceTimersByTimeAsync(2);
+    expect(requests).toEqual(["load", "load", "pre"]);
+
+    // Post-execute upgrade within 40ms reuses the intact #actionProbe (no duplicate /loads)
+    // and now promotes the next ordinary frame to consume it directly with 0 extra /loads.
+    client.prepareActionVision("s", { promoteOrdinary: true });
+    await vi.advanceTimersByTimeAsync(2);
+    expect(requests).toEqual(["load", "load", "pre"]);
+    client.offerVisionFrame(candidate(2, "stable"));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(requests).toEqual(["load", "load", "pre", "pre"]);
+    client.clearVisionFrames();
+  });
+
+  it("deduplicates byte-identical SHM verification frames across monotonic descriptors and skips non-SHM offers when frameDedup=false", async () => {
+    vi.useFakeTimers();
+    let preencodeCalls = 0;
+    const queue = new VisionQueue(
+      async () => {
+        preencodeCalls += 1;
+        return ready;
+      },
+      Date.now,
+      undefined,
+      { canUseShm: () => true },
+    );
+    const bytes = Uint8Array.of(10, 20, 30, 40);
+    queue.offer({
+      jpeg: bytes,
+      sessionId: "s",
+      reason: "action",
+      visionShm: { name: "/sv_in_dedup_1", len: bytes.byteLength, width: 16, height: 16, fmt: "jpeg" },
+    });
+    await vi.advanceTimersByTimeAsync(5);
+    expect(preencodeCalls).toBe(1);
+    // Byte-identical verification frame under a new monotonic SHM descriptor must dedup within 15s TTL.
+    queue.offer({
+      jpeg: new Uint8Array(bytes),
+      sessionId: "s",
+      reason: "action",
+      visionShm: { name: "/sv_in_dedup_2", len: bytes.byteLength, width: 16, height: 16, fmt: "jpeg" },
+    });
+    await vi.advanceTimersByTimeAsync(5);
+    expect(preencodeCalls).toBe(1);
+    queue.clear();
+
+    // frameDedup=false + visionShm=true must not enqueue non-SHM frames or emit visionRejected.
+    const events: string[] = [];
+    const fetchFn = vi.fn(async () => Response.json({ idle: true }));
+    const shmOnlyClient = new LiveModelClient({
+      provider: "openai-compatible",
+      model: "qwen",
+      baseUrl: "http://127.0.0.1:3425/v1",
+      sessionId: "s",
+      frameDedup: false,
+      visionShm: true,
+      fetchFn,
+      onObservation: (evt) => events.push(evt),
+    });
+    shmOnlyClient.offerVisionFrame(candidate(7, "action"));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(events).not.toContain("visionRejected");
+    shmOnlyClient.clearVisionFrames();
   });
   it.each(["ready", "invalid", "pending", "cancelled"])(
     "uses exact receipts on chat and falls back inline (%s)",

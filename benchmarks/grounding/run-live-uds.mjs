@@ -513,11 +513,25 @@ async function runItemLiveUds(item, manifestPath, ctx) {
       Boolean(turnRes?.doneSummary) &&
       parseErrors === 0;
 
+    const snap = host?.getFullDuplexRuntimeSnapshot?.();
+    const fastStages = snap?.fastTtft?.stages;
+    const fastStagesP50 = fastStages
+      ? Object.fromEntries(
+          Object.entries(fastStages)
+            .filter(([, v]) => v && typeof v.p50Ms === "number")
+            .map(([k, v]) => [k, v.p50Ms]),
+        )
+      : undefined;
+
     return {
       point: clicks > 0 ? point : null,
       clicks,
       actions,
       ttfa_ms: ttfaMs,
+      fast_ttft_ms: snap?.fastTtft?.all?.p50Ms ?? null,
+      ...(fastStagesP50 && Object.keys(fastStagesP50).length > 0
+        ? { fast_stages_p50_ms: fastStagesP50 }
+        : {}),
       elapsed_ms: Number((performance.now() - t0).toFixed(1)),
       turn_ok: turnOk,
       abstained,
@@ -646,6 +660,12 @@ async function main() {
       ...(res.error ? { error: res.error } : {}),
       actions: res.actions,
       ttfa_ms: res.ttfa_ms,
+      ...(res.fast_ttft_ms !== null && res.fast_ttft_ms !== undefined
+        ? { fast_ttft_ms: res.fast_ttft_ms }
+        : {}),
+      ...(res.fast_stages_p50_ms
+        ? { fast_stages_p50_ms: res.fast_stages_p50_ms }
+        : {}),
       elapsed_ms: res.elapsed_ms,
     });
     if ((i + 1) % 10 === 0 || i + 1 === items.length) {
@@ -684,6 +704,25 @@ async function main() {
         }))
       : undefined;
 
+  const fastTtfts = records
+    .map((r) => r.fast_ttft_ms)
+    .filter((x) => typeof x === "number" && Number.isFinite(x) && x >= 0);
+  const stageBuckets = Object.create(null);
+  for (const r of records) {
+    if (!r.fast_stages_p50_ms) continue;
+    for (const [k, v] of Object.entries(r.fast_stages_p50_ms)) {
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+        (stageBuckets[k] ??= []).push(v);
+      }
+    }
+  }
+  const fastStagesP50 = Object.fromEntries(
+    Object.entries(stageBuckets).map(([k, arr]) => [
+      k,
+      Number(median(arr).toFixed(1)),
+    ]),
+  );
+
   const overall = bucketsSummary.overall;
   const report = {
     suite: opts.suiteName || manifest.suite,
@@ -702,6 +741,20 @@ async function main() {
       avg: Number(
         (lats.reduce((a, b) => a + b, 0) / Math.max(1, lats.length)).toFixed(1),
       ),
+      ...(fastTtfts.length > 0
+        ? {
+            fast_ttft_p50: Number(median(fastTtfts).toFixed(1)),
+            fast_ttft_avg: Number(
+              (
+                fastTtfts.reduce((a, b) => a + b, 0) /
+                Math.max(1, fastTtfts.length)
+              ).toFixed(1),
+            ),
+          }
+        : {}),
+      ...(Object.keys(fastStagesP50).length > 0
+        ? { fast_stages_p50: fastStagesP50 }
+        : {}),
     },
     ...(coordinateSanity ? { coordinate_sanity: coordinateSanity } : {}),
     records,

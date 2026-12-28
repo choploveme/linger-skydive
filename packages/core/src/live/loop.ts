@@ -235,7 +235,10 @@ interface ExtendedLiveModel extends LiveModel {
   ): Promise<void>;
   probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
   offerVisionFrame?(frame: VisionCandidate): void;
-  prepareActionVision?(sessionId: string): void;
+  prepareActionVision?(
+    sessionId: string,
+    options?: { readonly promoteOrdinary?: boolean },
+  ): void;
   clearVisionFrames?(): void;
   preencodeFrame?(
     jpegBytes: Uint8Array,
@@ -295,6 +298,9 @@ interface FastStepOutcome {
   readonly lastPointerLanding?: readonly [number, number];
   readonly lastDragStart?: readonly [number, number];
   readonly ttftMs?: number;
+  readonly modelDecodeMs?: number;
+  readonly roiZoomMs?: number;
+  readonly actionExecMs?: number;
 }
 
 interface RecentInstantEntry {
@@ -2780,13 +2786,19 @@ export class LiveLoop {
       burst += 1;
       this.#currentTaskStep = turnIndex;
       // Preserve ROI, sampled trajectories and already committed voice turns.
+      const stepObsTiming: { visionJoinMs?: number; visionJoined?: boolean } =
+        {};
       if (
         currentFrame &&
         pendingFrames.length === 1 &&
         pendingFrames[0] === currentFrame &&
         this.#observations?.contains(currentFrame)
       ) {
-        const selected = await this.#prepareObservation(currentFrame, signal);
+        const selected = await this.#prepareObservation(
+          currentFrame,
+          signal,
+          stepObsTiming,
+        );
         if (signal.aborted) break;
         if (!selected)
           return {
@@ -2797,6 +2809,17 @@ export class LiveLoop {
         currentFrame = selected;
         pendingFrames = [currentFrame];
       }
+      const stepVisionPreencoded: boolean | undefined =
+        pendingFrames.length === 0
+          ? undefined
+          : stepObsTiming.visionJoined === true ||
+            (pendingFrames.length === 1 &&
+              pendingFrames[0] !== undefined &&
+              pendingFrames[0].secureInput !== true &&
+              this.#model.isVisionFramePreencoded?.(
+                this.#sessionId,
+                pendingFrames[0].jpeg,
+              ) === true);
       const stepTs = this.#clock();
       const drainedNotes = this.#drainLiveNotes();
       const effectiveGoal = resolveEffectiveGoal();
@@ -3014,6 +3037,42 @@ export class LiveLoop {
       if (turnIndex === 1 && stepRes.ttftMs !== undefined) {
         firstStepTtftMs = stepRes.ttftMs;
       }
+      let stepTimingFlushed = false;
+      const hasMeasurableInterruptedTiming =
+        stepRes.ttftMs !== undefined ||
+        stepRes.roiZoomMs !== undefined ||
+        stepRes.actionExecMs !== undefined;
+      const flushFastStepTiming = (settleWaitMs?: number): void => {
+        if (
+          stepTimingFlushed ||
+          localCommand ||
+          (stepRes.interrupted &&
+            (stepRes.error !== undefined || !hasMeasurableInterruptedTiming))
+        ) {
+          return;
+        }
+        stepTimingFlushed = true;
+        this.#metrics?.recordFastStepTiming?.({
+          ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
+          firstStep: turnIndex === 1,
+          ...(stepVisionPreencoded !== undefined
+            ? { visionJoined: stepVisionPreencoded }
+            : {}),
+          ...(stepObsTiming.visionJoinMs !== undefined
+            ? { visionJoinMs: stepObsTiming.visionJoinMs }
+            : {}),
+          ...(stepRes.modelDecodeMs !== undefined
+            ? { modelDecodeMs: stepRes.modelDecodeMs }
+            : {}),
+          ...(stepRes.roiZoomMs !== undefined
+            ? { roiZoomMs: stepRes.roiZoomMs }
+            : {}),
+          ...(stepRes.actionExecMs !== undefined
+            ? { actionExecMs: stepRes.actionExecMs }
+            : {}),
+          ...(settleWaitMs !== undefined ? { settleWaitMs } : {}),
+        });
+      };
       const preliminaryPureWait =
         stepRes.results.length === 0 &&
         stepRes.waitCount > 0 &&
@@ -3024,6 +3083,7 @@ export class LiveLoop {
         firstStepTtftMs,
       );
       if (stepRes.interrupted) {
+        flushFastStepTiming();
         if (stepRes.error && !signal.aborted && !handle.interruptStatus) {
           return {
             steps: reportedSteps(),
@@ -3048,6 +3108,7 @@ export class LiveLoop {
       }
 
       if (stepRes.fatalErrorReason !== undefined) {
+        flushFastStepTiming();
         return {
           steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
@@ -3057,6 +3118,7 @@ export class LiveLoop {
       }
 
       if (stepRes.budgetExceeded) {
+        flushFastStepTiming();
         return {
           steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
@@ -3114,6 +3176,7 @@ export class LiveLoop {
         preflightSwapWarning =
           "Preflight aborted your stale click because the target control changed appearance in-place after the frame you observed. Inspect this newer screenshot; if the requested target disappeared or expired, do NOT click the replacement and emit done.";
         if (step < maxSteps) {
+          flushFastStepTiming();
           nextTurnWarnings.push(preflightSwapWarning);
           pendingFrames =
             freshAfterSwap.secureInput === true ? [] : [freshAfterSwap];
@@ -3138,6 +3201,7 @@ export class LiveLoop {
           const recovered =
             (await this.#frames.capture()) ?? this.#frames.latest();
           if (!recovered) {
+            flushFastStepTiming();
             return {
               steps: step,
               ...(firstStepTtftMs !== undefined
@@ -3154,6 +3218,7 @@ export class LiveLoop {
             consecutiveStaleContextSteps >=
             this.#params.maxConsecutiveStaleContextSteps
           ) {
+            flushFastStepTiming();
             return {
               steps: step,
               ...(firstStepTtftMs !== undefined
@@ -3163,6 +3228,7 @@ export class LiveLoop {
               reason: staleReason,
             };
           }
+          flushFastStepTiming();
           pendingFrames = recovered.secureInput === true ? [] : [recovered];
           continue;
         }
@@ -3171,6 +3237,7 @@ export class LiveLoop {
           consecutiveStaleContextSteps >=
           this.#params.maxConsecutiveStaleContextSteps
         ) {
+          flushFastStepTiming();
           return {
             steps: step,
             ...(firstStepTtftMs !== undefined
@@ -3209,6 +3276,7 @@ export class LiveLoop {
             r.command.kind === "overlay",
         );
       if (standaloneOpenSatisfied) {
+        flushFastStepTiming(0);
         const latestAfterOpen = this.#frames.latest();
         if (latestAfterOpen && latestAfterOpen.seq > preStepLatestSeq) {
           this.#history.recordFrame(latestAfterOpen, "post_action");
@@ -3299,6 +3367,7 @@ export class LiveLoop {
           latestBeforeWait !== undefined ||
           this.#liveFrames.length > 0;
 
+        const settleStartedAt = this.#clock();
         if (uncertainType) {
           // Typing may be visible despite failed native readback. A staler
           // frame cannot establish what was inserted or justify another try.
@@ -3326,12 +3395,14 @@ export class LiveLoop {
             fresh.frame.secureInput ||
             (fresh.frame.seq <= preStepLatestSeq && !recaptured)
           ) {
+            flushFastStepTiming(Math.max(0, this.#clock() - settleStartedAt));
             return {
               steps: reportedSteps(),
               status: "failed",
               reason: "type_effect_unknown",
             };
           }
+          flushFastStepTiming(Math.max(0, this.#clock() - settleStartedAt));
           postFrame = currentFrame = fresh.frame;
           this.#history.recordFrame(postFrame, "post_action");
           slowWarnings.push(
@@ -3341,12 +3412,14 @@ export class LiveLoop {
           // Companion ActionSettler / post-open activation already delivered a
           // settled post-action frame before `finishedAt` — reuse it immediately
           // instead of stalling for `postActionSettleMs + 400ms waitFresh`.
+          flushFastStepTiming(0);
           postFrame = latestBeforeWait;
           currentFrame = latestBeforeWait;
           this.#history.recordFrame(latestBeforeWait, "post_action");
         } else if (!hasAnyFrameSource) {
           // Frameless session: probe once without burning 90ms + 400ms dead wait.
           const captured = await this.#frames.capture();
+          flushFastStepTiming(Math.max(0, this.#clock() - settleStartedAt));
           if (captured) {
             postFrame = captured;
             currentFrame = captured;
@@ -3359,6 +3432,7 @@ export class LiveLoop {
             Math.min(80, this.#params.postActionFreshTimeoutMs),
             signal,
           );
+          flushFastStepTiming(Math.max(0, this.#clock() - settleStartedAt));
           if (freshRes.frame && freshRes.fresh) {
             postFrame = freshRes.frame;
             currentFrame = freshRes.frame;
@@ -3387,6 +3461,7 @@ export class LiveLoop {
             this.#params.postActionFreshTimeoutMs,
             signal,
           );
+          flushFastStepTiming(Math.max(0, this.#clock() - settleStartedAt));
           if (freshRes.frame) {
             postFrame = freshRes.frame;
             currentFrame = freshRes.frame;
@@ -3599,6 +3674,7 @@ export class LiveLoop {
         consecutiveStaticNoProgressGuiSteps = 0;
         nearClickWindow.clear();
       }
+      flushFastStepTiming();
 
       const repeatedNoEffectDrag =
         hasGuiAction && consecutiveNoEffectDragStarts >= 2;
@@ -4431,19 +4507,39 @@ export class LiveLoop {
   async #prepareObservation(
     frame: LiveFrame,
     signal: AbortSignal,
+    timingOut?: { visionJoinMs?: number; visionJoined?: boolean },
   ): Promise<LiveFrame | undefined> {
     const store = this.#observations;
     if (!store?.contains(frame) || frame.secureInput) return frame;
     const selected = store.select(frame);
     const session = this.#sessionId;
-    await this.#model.joinVisionFrame?.(session, selected.jpeg, signal);
+    let joined = false;
+    if (this.#model.joinVisionFrame) {
+      const joinStart = this.#clock();
+      const res = await this.#model.joinVisionFrame(
+        session,
+        selected.jpeg,
+        signal,
+      );
+      joined = res === true;
+      if (timingOut) {
+        timingOut.visionJoinMs = Math.max(0, this.#clock() - joinStart);
+      }
+    }
     if (
       signal.aborted ||
       session !== this.#sessionId ||
       !store.contains(selected)
     )
       return undefined;
-    return store.select(selected);
+    const finalFrame = store.select(selected);
+    if (timingOut) {
+      timingOut.visionJoined =
+        (joined && finalFrame.jpeg === selected.jpeg) ||
+        this.#model.isVisionFramePreencoded?.(session, finalFrame.jpeg) ===
+          true;
+    }
+    return finalFrame;
   }
 
   async #runFastStep(input: {
@@ -4629,6 +4725,8 @@ export class LiveLoop {
     let lastDragStart: readonly [number, number] | undefined;
     let stopStepCommands = false;
     let roiZoomUsedInStep = false;
+    let roiZoomMs = 0;
+    let executingGuiAction = false;
     let stage2BudgetExceeded = false;
 
     const MOTION_OR_DRAG_VERBS = new Set([
@@ -4915,12 +5013,14 @@ export class LiveLoop {
             this.#liveFrames.length === 0
           ) {
             roiZoomUsedInStep = true;
+            const roiStart = this.#clock();
             const roiRefinement = await this.#maybeRefine4KRoiCommand(
               cmd,
               input.executionFrame!,
               input.targetGoal,
               signal,
             );
+            roiZoomMs += Math.max(0, this.#clock() - roiStart);
             effectiveCmd = roiRefinement.command;
             if (roiRefinement.budgetExceeded) {
               stage2BudgetExceeded = true;
@@ -5041,11 +5141,31 @@ export class LiveLoop {
         )
           break;
 
-        const res = await this.#executor.execute(
-          effectiveCmd,
-          input.executionFrame,
-          signal,
-        );
+        const isGuiCmd = isLiveGuiCommand(effectiveCmd);
+        if (isGuiCmd) {
+          executingGuiAction = true;
+          if (
+            streamFinished &&
+            queue.length === 0 &&
+            !signal.aborted &&
+            this.streamsVision
+          ) {
+            (this.#model as ExtendedLiveModel).prepareActionVision?.(
+              this.#sessionId,
+              { promoteOrdinary: false },
+            );
+          }
+        }
+        let res: LiveActionResult;
+        try {
+          res = await this.#executor.execute(
+            effectiveCmd,
+            input.executionFrame,
+            signal,
+          );
+        } finally {
+          if (isGuiCmd) executingGuiAction = false;
+        }
         if (!res.preempted) {
           this.#recordActionFinished(res.finishedAt);
         }
@@ -5055,11 +5175,13 @@ export class LiveLoop {
           !res.preempted &&
           !signal.aborted &&
           this.streamsVision &&
-          isLiveGuiCommand(effectiveCmd) &&
-          !res.settledFrameSeq
+          isGuiCmd &&
+          !res.settledFrameSeq &&
+          queue.length === 0
         ) {
           (this.#model as ExtendedLiveModel).prepareActionVision?.(
             this.#sessionId,
+            { promoteOrdinary: true },
           );
         }
 
@@ -5409,7 +5531,22 @@ export class LiveLoop {
     }
     const ttftMs = effectiveTtftMs;
     const usage = effectiveUsage;
+    const modelDecodeMs =
+      normalizedCallMetrics !== undefined && ttftMs !== undefined
+        ? Math.max(0, normalizedCallMetrics.elapsedMs - ttftMs)
+        : undefined;
     streamFinished = true;
+    if (
+      executingGuiAction &&
+      queue.length === 0 &&
+      !signal.aborted &&
+      this.streamsVision
+    ) {
+      (this.#model as ExtendedLiveModel).prepareActionVision?.(
+        this.#sessionId,
+        { promoteOrdinary: false },
+      );
+    }
     resolveStreamFinishedWaiters();
     finishWorkerWait();
 
@@ -5450,6 +5587,17 @@ export class LiveLoop {
         budgetExceeded = true;
       }
     }
+
+    const executedGui = results.filter(
+      (r) => !r.preempted && isLiveGuiCommand(r.command),
+    );
+    const actionExecMs =
+      executedGui.length > 0
+        ? executedGui.reduce(
+            (acc, r) => acc + Math.max(0, r.finishedAt - r.startedAt),
+            0,
+          )
+        : undefined;
 
     const interrupted =
       abortedMidStream || signal.aborted || streamError !== undefined;
@@ -5500,6 +5648,11 @@ export class LiveLoop {
         ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
         ...(lastDragStart !== undefined ? { lastDragStart } : {}),
         ...(ttftMs !== undefined ? { ttftMs } : {}),
+        ...(streamFinished && !abortedMidStream && modelDecodeMs !== undefined
+          ? { modelDecodeMs }
+          : {}),
+        ...(roiZoomUsedInStep ? { roiZoomMs } : {}),
+        ...(actionExecMs !== undefined ? { actionExecMs } : {}),
       };
     }
 
@@ -5574,6 +5727,9 @@ export class LiveLoop {
       ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
       ...(lastDragStart !== undefined ? { lastDragStart } : {}),
       ...(ttftMs !== undefined ? { ttftMs } : {}),
+      ...(modelDecodeMs !== undefined ? { modelDecodeMs } : {}),
+      ...(roiZoomUsedInStep ? { roiZoomMs } : {}),
+      ...(actionExecMs !== undefined ? { actionExecMs } : {}),
     };
   }
 

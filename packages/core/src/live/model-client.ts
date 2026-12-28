@@ -1273,6 +1273,7 @@ export class LiveModelClient implements LiveModel {
   #actionProbe?: {
     sessionId: string;
     started: number;
+    promoteOrdinary: boolean;
     controller: AbortController;
     result: Promise<boolean | undefined>;
   };
@@ -1294,7 +1295,7 @@ export class LiveModelClient implements LiveModel {
       }
       const result = await this.preencodeFrame(frame.jpeg, {
         signal,
-        dataUrl,
+        ...(dataUrl !== undefined ? { dataUrl } : {}),
         observation: true,
         priority: "background",
         serverIdle,
@@ -1314,14 +1315,20 @@ export class LiveModelClient implements LiveModel {
     Date.now,
     (sessionId, key) =>
       this.#frameDedupClients.get(sessionId)?.hasKey(key) ?? false,
+    {
+      joinTimeoutMs: () => this.#params.visionJoinMaxWaitMs,
+      canUseShm: (frame) =>
+        isValidVisionShmDescriptor(frame.visionShm) &&
+        this.#canUseVisionShm(this.resolvedConfig),
+    },
   );
 
   #canOfferVision(): boolean {
     const cfg = this.resolvedConfig;
     if (
       cfg.transport !== "http" ||
-      !this.#canUseFrameDedup(cfg) ||
-      !cfg.baseUrl
+      !cfg.baseUrl ||
+      (!this.#canUseFrameDedup(cfg) && !this.#canUseVisionShm(cfg))
     )
       return false;
     const origin = this.#resolveOriginKey(cfg.baseUrl);
@@ -1330,18 +1337,32 @@ export class LiveModelClient implements LiveModel {
 
   // Overlap the load check (no pixels) with post-action capture. A result is
   // single use, scoped to the reader/session and valid for one capture tick.
-  prepareActionVision(sessionId: string): void {
-    if (
-      this.#activeCalls ||
-      !this.#canOfferVision() ||
-      !this.#vision.canPrimeAction
-    )
+  prepareActionVision(
+    sessionId: string,
+    options?: { readonly promoteOrdinary?: boolean },
+  ): void {
+    const promoteOrdinary = options?.promoteOrdinary !== false;
+    if (this.#foregroundActiveCalls > 0 || !this.#vision.canPrimeAction) return;
+    if (!this.#canOfferVision()) {
+      if (this.#frameDedupOption === undefined) {
+        this.#maybeProbeLoopbackFrameDedup(this.resolvedConfig);
+      }
       return;
+    }
+    if (
+      this.#actionProbe &&
+      this.#actionProbe.sessionId === sessionId &&
+      performance.now() - this.#actionProbe.started < 40
+    ) {
+      if (promoteOrdinary) this.#actionProbe.promoteOrdinary = true;
+      return;
+    }
     this.#discardActionProbe();
     const controller = new AbortController();
     this.#actionProbe = {
       sessionId,
       started: performance.now(),
+      promoteOrdinary,
       controller,
       result: this.probeLoadsIdle(controller.signal),
     };
@@ -1370,15 +1391,22 @@ export class LiveModelClient implements LiveModel {
     sessionId: string,
     jpeg: Uint8Array,
     signal: AbortSignal,
-  ): Promise<void> {
-    if (await this.#vision.join(sessionId, jpeg, signal))
+  ): Promise<boolean> {
+    if (await this.#vision.join(sessionId, jpeg, signal)) {
       this.#onObservation?.("visionJoined");
+      return true;
+    }
+    return false;
+  }
+
+  isVisionFramePreencoded(sessionId: string, jpeg: Uint8Array): boolean {
+    return this.#vision.hasReady(sessionId, jpeg);
   }
 
   offerVisionFrame(frame: VisionCandidate): void {
+    const cfg = this.resolvedConfig;
     if (!this.#canOfferVision()) {
       if (this.#frameDedupOption !== undefined) return;
-      const cfg = this.resolvedConfig;
       this.#maybeProbeLoopbackFrameDedup(cfg);
       const origin = this.#resolveOriginKey(cfg.baseUrl);
       const probe = origin && this.#probePromises.get(origin);
@@ -1386,11 +1414,19 @@ export class LiveModelClient implements LiveModel {
       // Reuse the same bounded slots while /health is pending. No load
       // check or image transfer until this reader confirms support.
       this.#vision.waitForReader(probe, () => this.#canOfferVision());
+    } else if (
+      !this.#canUseFrameDedup(cfg) &&
+      this.#frameDedupOption !== undefined &&
+      !isValidVisionShmDescriptor(frame.visionShm)
+    ) {
+      return;
     }
     this.#onObservation?.("visionOffered");
-    // Keyboard actions do not normally carry a pointer landing marker.
+    // Keyboard actions do not normally carry a pointer landing marker. Only
+    // promote ordinary frames once post-action capture has opened (`promoteOrdinary`).
     const postAction =
-      this.#actionProbe?.sessionId === frame.sessionId &&
+      this.#actionProbe?.promoteOrdinary === true &&
+      this.#actionProbe.sessionId === frame.sessionId &&
       performance.now() - this.#actionProbe.started <=
         ACTION_PROBE_MAX_AGE_MS &&
       (frame.reason === "active" || frame.reason === "stable");
@@ -1406,7 +1442,8 @@ export class LiveModelClient implements LiveModel {
 
   #endpoints: ResolvedLiveModelConfig[];
   #activeIndex = 0;
-  #activeCalls = 0;
+  #foregroundActiveCalls = 0;
+  #backgroundActiveCalls = 0;
   #lastTtftMs: number | undefined;
   #lastUsage: Usage | undefined;
   #lastFinishReason: string | undefined;
@@ -1597,9 +1634,14 @@ export class LiveModelClient implements LiveModel {
     const iterate = async function* (
       client: LiveModelClient,
     ): AsyncIterable<string> {
-      client.#discardActionProbe();
-      client.#activeCalls += 1;
-      if (client.#activeCalls === 1) {
+      const isForeground = callState.priority === "foreground";
+      if (isForeground) {
+        client.#discardActionProbe();
+        client.#foregroundActiveCalls += 1;
+      } else {
+        client.#backgroundActiveCalls += 1;
+      }
+      if (client.#foregroundActiveCalls + client.#backgroundActiveCalls === 1) {
         client.#lastTtftMs = undefined;
         client.#lastUsage = undefined;
         client.#lastFinishReason = undefined;
@@ -1672,12 +1714,22 @@ export class LiveModelClient implements LiveModel {
           }
         }
       } finally {
-        client.#activeCalls = Math.max(0, client.#activeCalls - 1);
+        if (isForeground) {
+          client.#foregroundActiveCalls = Math.max(
+            0,
+            client.#foregroundActiveCalls - 1,
+          );
+        } else {
+          client.#backgroundActiveCalls = Math.max(
+            0,
+            client.#backgroundActiveCalls - 1,
+          );
+        }
         if (
           !signal.aborted &&
           !options?.auxiliary &&
-          callState.priority === "foreground" &&
-          client.#activeCalls === 0
+          isForeground &&
+          client.#foregroundActiveCalls === 0
         ) {
           client.#vision.turnEnded(callState.sessionId);
         }
@@ -1703,9 +1755,14 @@ export class LiveModelClient implements LiveModel {
       options,
       this.#defaultPriority,
     );
-    this.#discardActionProbe();
-    this.#activeCalls += 1;
-    if (this.#activeCalls === 1) {
+    const isForeground = callState.priority === "foreground";
+    if (isForeground) {
+      this.#discardActionProbe();
+      this.#foregroundActiveCalls += 1;
+    } else {
+      this.#backgroundActiveCalls += 1;
+    }
+    if (this.#foregroundActiveCalls + this.#backgroundActiveCalls === 1) {
       this.#lastTtftMs = undefined;
       this.#lastUsage = undefined;
       this.#lastFinishReason = undefined;
@@ -1831,7 +1888,20 @@ export class LiveModelClient implements LiveModel {
         }
       }
     } finally {
-      this.#activeCalls = Math.max(0, this.#activeCalls - 1);
+      if (isForeground) {
+        this.#foregroundActiveCalls = Math.max(
+          0,
+          this.#foregroundActiveCalls - 1,
+        );
+      } else {
+        this.#backgroundActiveCalls = Math.max(
+          0,
+          this.#backgroundActiveCalls - 1,
+        );
+      }
+      if (!signal.aborted && isForeground && this.#foregroundActiveCalls === 0) {
+        this.#vision.turnEnded(callState.sessionId);
+      }
     }
   }
 
@@ -2287,20 +2357,28 @@ export class LiveModelClient implements LiveModel {
         typeof json?.image_id === "string" && isValidFrameBlobKey(json.image_id)
           ? json.image_id
           : undefined;
-      // Stream receipts must match the offered bytes even on the SHM path.
+      // On the zero-copy `vision_shm://` path, skip eager Base64 + secondary SHA-256
+      // when the server returns a valid `image_id`. `FrameDedupClient` only rewrites
+      // frames whose real `dataUrl` hash matches `serverImageId`, so an unrelated ID
+      // can never authorize a mismatched `linger-blob://` reference.
       const localUrlForKey =
-        usedShm && !opts.observation && serverImageId !== undefined
+        usedShm && serverImageId !== undefined
           ? undefined
           : resolveInlineDataUrl();
       const localKey = localUrlForKey
         ? computeFrameBlobKey(localUrlForKey)
         : undefined;
       // A late or unrelated receipt must never authorize a blob reference.
+      const observationInvalid =
+        opts.observation &&
+        (json?.status !== "ready" ||
+          (usedShm
+            ? serverImageId === undefined
+            : !localKey || serverImageId !== localKey));
       if (
         combinedSignal.aborted ||
         cfg !== this.resolvedConfig ||
-        (opts.observation &&
-          (json?.status !== "ready" || !localKey || serverImageId !== localKey))
+        observationInvalid
       ) {
         return { ok: false, status: "error", httpStatus: res.status };
       }

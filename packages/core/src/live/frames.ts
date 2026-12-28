@@ -710,6 +710,8 @@ export function parseRoiRefinementFallback(
 const ABSENT_CLAIM_RE =
   /\b(?:absent|not\s+found|not\s+visible|not\s+present|missing|does\s+not\s+exist|doesn't\s+exist|cannot\s+find|can't\s+find|couldn't\s+find|no\s+such|unavailable|unable\s+to\s+locate|not\s+on\s+(?:this|the)\s+screen)\b/i;
 const NEGATIVE_CLICK_INTENT_RE = /\b(?:do\s+not|don't|never)\s+click\b/i;
+const GROUNDING_WRAPPER_PREAMBLE_RE =
+  /^\s*Single-screen\s+desktop\s+grounding\s+check:[^\n]*\r?\n(?=\s*Target\s+request\s*:)/i;
 
 /**
  * Returns `true` ONLY when a drive-mode click task ended with an "absent /
@@ -728,12 +730,17 @@ export function shouldTriggerHighResQuadrantRescue(
 ): boolean {
   if (!frame || frame.secureInput === true) return false;
   if (options?.mode !== undefined && options.mode !== "drive") return false;
-  if (
-    options?.taskGoal !== undefined &&
-    (NEGATIVE_CLICK_INTENT_RE.test(options.taskGoal) ||
-      !isSingleTargetClickGoal(options.taskGoal))
-  ) {
-    return false;
+  if (options?.taskGoal !== undefined) {
+    const inspectGoal = options.taskGoal.replace(
+      GROUNDING_WRAPPER_PREAMBLE_RE,
+      "",
+    );
+    if (
+      NEGATIVE_CLICK_INTENT_RE.test(inspectGoal) ||
+      !isSingleTargetClickGoal(options.taskGoal)
+    ) {
+      return false;
+    }
   }
   const srcW = Math.max(1, frame.sourceWidth ?? frame.width);
   const srcH = Math.max(1, frame.sourceHeight ?? frame.height);
@@ -2948,6 +2955,7 @@ export class LiveFrameStore implements LiveFrameSource {
     jpeg: Uint8Array,
     options?: { readonly nativeSelfExcluded?: boolean },
   ): LiveIngestFrameResult {
+    const ingestStartedAt = performance.now();
     const ts = this.#clock();
     const effectiveSelfExcluded =
       options?.nativeSelfExcluded ??
@@ -3178,6 +3186,9 @@ export class LiveFrameStore implements LiveFrameSource {
 
     this.#latestFrame = frame;
     this.#metrics?.increment("framesIngested");
+    this.#metrics?.recordCaptureResize?.(
+      Math.max(0, performance.now() - ingestStartedAt),
+    );
     this.#notifyFreshWaiters(frame);
 
     return {

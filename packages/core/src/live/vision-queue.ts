@@ -1,9 +1,19 @@
 import { computeFrameBlobKey } from "../models/frame-dedup.js";
-import type {
-  MediaFrameMetaData,
-  VisionShmDescriptor,
+import {
+  isValidVisionShmDescriptor,
+  type MediaFrameMetaData,
+  type VisionShmDescriptor,
 } from "../protocol/types.js";
 import type { PreencodeFrameResult } from "./model-client.js";
+
+export const DEFAULT_VISION_JOIN_TIMEOUT_MS = 85;
+
+export interface VisionQueueOptions {
+  /** Max bounded wait (ms) when foreground joins a matching in-flight encode. */
+  readonly joinTimeoutMs?: number | (() => number);
+  /** Returns true when `frame` can use the zero-copy `vision_shm://` preencode path without eager Base64. */
+  readonly canUseShm?: (frame: VisionCandidate) => boolean;
+}
 
 export interface VisionCandidate {
   readonly jpeg: Uint8Array;
@@ -38,7 +48,7 @@ const MAX_BACKOFF_MS = 2800;
 type Pending = VisionCandidate & { offered: number; sustained: boolean };
 type Encode = (
   frame: VisionCandidate,
-  dataUrl: string,
+  dataUrl: string | undefined,
   signal: AbortSignal,
 ) => Promise<PreencodeFrameResult>;
 
@@ -51,7 +61,7 @@ export class VisionQueue {
     controller: AbortController;
     sessionId: string;
     jpeg: Uint8Array;
-    done: Promise<void>;
+    done: Promise<boolean>;
     recheck: boolean;
   };
   #timer?: ReturnType<typeof setTimeout>;
@@ -63,11 +73,17 @@ export class VisionQueue {
   #backoff = 0;
   #busy = false;
   readonly #ready = new Map<string, number>();
+  readonly #readyFrames: Array<{
+    readonly sessionId: string;
+    readonly jpeg: Uint8Array;
+    readonly expiresAt: number;
+  }> = [];
 
   constructor(
     private readonly encode: Encode,
     private readonly clock = Date.now,
     private readonly confirmed?: (sessionId: string, key: string) => boolean,
+    private readonly options?: VisionQueueOptions,
   ) {}
 
   get canPrimeAction(): boolean {
@@ -142,6 +158,26 @@ export class VisionQueue {
     this.#retryAt = this.#backoff = 0;
     this.#busy = false;
     this.#ready.clear();
+    this.#readyFrames.length = 0;
+  }
+
+  /** Returns true when `jpeg` already completed pre-encoding for `sessionId` within the ready TTL. */
+  hasReady(sessionId: string, jpeg: Uint8Array): boolean {
+    const now = this.clock();
+    for (let i = this.#readyFrames.length - 1; i >= 0; i -= 1) {
+      const entry = this.#readyFrames[i]!;
+      if (entry.expiresAt <= now) {
+        this.#readyFrames.splice(i, 1);
+        continue;
+      }
+      if (
+        entry.sessionId === sessionId &&
+        (entry.jpeg === jpeg || Buffer.compare(entry.jpeg, jpeg) === 0)
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // Join only an already running, byte-identical upload. No waiting for
@@ -159,17 +195,34 @@ export class VisionQueue {
       (job.jpeg !== jpeg && Buffer.compare(job.jpeg, jpeg) !== 0)
     )
       return false;
+    const rawTimeout =
+      typeof this.options?.joinTimeoutMs === "function"
+        ? this.options.joinTimeoutMs()
+        : this.options?.joinTimeoutMs;
+    const timeoutMs =
+      typeof rawTimeout === "number" &&
+      Number.isFinite(rawTimeout) &&
+      rawTimeout >= 0
+        ? Math.round(rawTimeout)
+        : DEFAULT_VISION_JOIN_TIMEOUT_MS;
+    let joinedOk = false;
     await new Promise<void>((resolve) => {
-      const finish = () => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        joinedOk = ok;
         clearTimeout(timer);
-        signal.removeEventListener("abort", finish);
+        signal.removeEventListener("abort", onAbort);
         resolve();
       };
-      const timer = setTimeout(finish, 12);
-      signal.addEventListener("abort", finish, { once: true });
-      void job.done.then(finish);
+      const onAbort = () => finish(false);
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      timer.unref?.();
+      signal.addEventListener("abort", onAbort, { once: true });
+      void job.done.then((ok) => finish(ok));
     });
-    return true;
+    return joinedOk && !signal.aborted;
   }
 
   #schedule(): void {
@@ -209,34 +262,61 @@ export class VisionQueue {
     this.#keyframe = undefined;
     if (frame === this.#pending) this.#pending = undefined;
     if (!frame || now - frame.offered > 3000) return;
-    const dataUrl =
-      "data:image/jpeg;base64," + Buffer.from(frame.jpeg).toString("base64");
-    const blob = computeFrameBlobKey(dataUrl);
-    const key = frame.sessionId + "/" + blob;
-    // The foreground transport can confirm an image while it is queued.
-    // Skip redundant work without manufacturing a vision-ready receipt.
-    if (
-      (this.#ready.get(key) ?? 0) > now ||
-      this.confirmed?.(frame.sessionId, blob)
-    ) {
-      this.#schedule();
-      return;
+    const shm =
+      isValidVisionShmDescriptor(frame.visionShm) &&
+      this.options?.canUseShm?.(frame) === true
+        ? frame.visionShm
+        : undefined;
+    let dataUrl: string | undefined;
+    let key: string;
+    if (shm) {
+      key = `${frame.sessionId}/shm:${shm.name}:${String(shm.len)}`;
+      if (
+        (this.#ready.get(key) ?? 0) > now ||
+        this.hasReady(frame.sessionId, frame.jpeg)
+      ) {
+        this.#schedule();
+        return;
+      }
+    } else {
+      dataUrl =
+        "data:image/jpeg;base64," + Buffer.from(frame.jpeg).toString("base64");
+      const blob = computeFrameBlobKey(dataUrl);
+      key = frame.sessionId + "/" + blob;
+      // The foreground transport can confirm an image while it is queued.
+      // Skip redundant work without manufacturing a vision-ready receipt.
+      if (
+        (this.#ready.get(key) ?? 0) > now ||
+        this.confirmed?.(frame.sessionId, blob)
+      ) {
+        this.#schedule();
+        return;
+      }
     }
     const controller = new AbortController();
     this.#lastStart = now;
     const done = this.encode(frame, dataUrl, controller.signal)
       .catch(() => undefined)
-      .then((result) => {
-        if (controller.signal.aborted) return;
+      .then((result): boolean => {
+        if (controller.signal.aborted) return false;
         const recheck = this.#running?.recheck;
         this.#running = undefined;
         this.#busy =
           result?.status === "skipped_busy" && result.httpStatus === undefined;
+        let readyOk = false;
         if (result?.ok && result.status === "ready") {
+          readyOk = true;
+          const expiresAt = this.clock() + 15_000;
           this.#ready.delete(key);
-          this.#ready.set(key, this.clock() + 15_000);
+          this.#ready.set(key, expiresAt);
           if (this.#ready.size > 16)
             this.#ready.delete(this.#ready.keys().next().value!);
+          this.#readyFrames.push({
+            sessionId: frame.sessionId,
+            jpeg: frame.jpeg,
+            expiresAt,
+          });
+          if (this.#readyFrames.length > 8) this.#readyFrames.shift();
           this.#backoff = this.#retryAt = 0;
         } else if (
           result?.status === "skipped_busy" ||
@@ -251,6 +331,7 @@ export class VisionQueue {
           if (recheck && this.#busy) this.turnEnded(frame.sessionId);
         }
         this.#schedule();
+        return readyOk;
       });
     this.#running = {
       controller,
