@@ -138,6 +138,7 @@ export const PROTECTED_MAC_BUNDLE_IDS: readonly string[] = [
   "com.apple.keychainaccess",
   "com.apple.SecurityAgent",
   "com.apple.UserNotificationCenter",
+  "com.apple.Passwords",
 ];
 
 export function isProtectedBundleId(bundleId: string | undefined): boolean {

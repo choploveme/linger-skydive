@@ -974,4 +974,218 @@ final class ParityConvergenceFixesTests: XCTestCase {
 
         overlay.setVisibility(visible: false)
     }
+
+    @MainActor
+    func testNativeVoiceSurvivesAllowedAppActivationAndPointerTakeoverButFailsClosedOnPrivacyOrModeEscalation() async throws {
+        let server = try MockControlServer()
+        let coordinator = SkydiveCoordinator(
+            socketPath: server.sockPath,
+            authToken: "tok-native-whi2011",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        defer { coordinator.stop(reason: "shutdown") }
+        coordinator.micStarterOverrideForTesting = { true }
+        coordinator.connectSocketOnlyForTesting()
+        try await Task.sleep(nanoseconds: 120_000_000)
+
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "session.created",
+            id: "sess-native-2011",
+            seq: 1,
+            ts: 10,
+            data: [
+                "session_id": .string("s-native-2011"),
+                "mode": .string("drive"),
+                "visible": .bool(true),
+                "voice_stt_mode": .string("native"),
+                "capabilities": .array([.string("speech_hold_v2")]),
+            ]
+        ))
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "s-native-2011",
+            visible: true,
+            streaming: true,
+            sttMode: .native,
+            micState: .listening
+        )
+        coordinator.clearLastRequestedBannerForTesting()
+
+        // 1. User begins speaking ("打开浏览器搜索小红书") in `.native` mode.
+        for _ in 0..<4 { coordinator.feedMicLevelForTesting(0.55) }
+        XCTAssertTrue(coordinator.isMicStreamingForTesting())
+        XCTAssertFalse(coordinator.isMicInterruptedForTesting())
+
+        // 2. Speculative instant `open_app("Google Chrome")` brings Chrome to front:
+        //    must NOT tear down `.native` mic or show "Audio interrupted. Please try again.".
+        coordinator.simulateFrontmostApplicationActivationForTesting(
+            bundleID: "com.google.Chrome",
+            localizedName: "Google Chrome",
+            pid: 5151
+        )
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertTrue(coordinator.isMicStreamingForTesting(), "Allowed app activation must not stop .native mic")
+        XCTAssertFalse(coordinator.isMicInterruptedForTesting(), "Allowed app activation must not mark mic interrupted")
+        XCTAssertNil(coordinator.lastRequestedBannerForTesting(), "Allowed app activation must not flash Audio interrupted banner")
+
+        // 3. Cooperative pointer takeover ("point and talk" or moving pointer toward stop button):
+        //    emits `computer.input.nack` (`user_takeover`) without killing `.native` speech.
+        coordinator.triggerUserTakeoverForTesting(scope: .pointer)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertTrue(coordinator.isMicStreamingForTesting(), "Pointer takeover must not stop .native mic")
+        XCTAssertFalse(coordinator.isMicInterruptedForTesting(), "Pointer takeover must not mark mic interrupted")
+        XCTAssertNil(coordinator.lastRequestedBannerForTesting(), "Pointer takeover must not flash Audio interrupted banner")
+        let nacks = server.snapshotEnvelopes().filter { $0.type == "computer.input.nack" }
+        XCTAssertTrue(
+            nacks.contains { $0.data["reason"]?.stringValue == "user_takeover" },
+            "Pointer takeover must still emit user_takeover input NACK"
+        )
+
+        // 4. Finalized native speech submission check:
+        //    - Allowed newly activated app (`com.google.Chrome`) is permitted.
+        //    - Mode escalation mismatch (`.dryRun` -> `.drive`) is rejected.
+        //    - Protected app (`com.apple.Passwords` / localized "Passwords") is rejected fail-closed.
+        XCTAssertTrue(coordinator.canSubmitFinalizedNativeSpeechForTesting(
+            capturedMode: .drive,
+            frontmostBundleID: "com.google.Chrome",
+            frontmostLocalizedName: "Google Chrome"
+        ))
+        XCTAssertFalse(coordinator.canSubmitFinalizedNativeSpeechForTesting(
+            capturedMode: .dryRun,
+            frontmostBundleID: "com.google.Chrome",
+            frontmostLocalizedName: "Google Chrome"
+        ))
+        XCTAssertFalse(coordinator.canSubmitFinalizedNativeSpeechForTesting(
+            capturedMode: .drive,
+            frontmostBundleID: "com.apple.Passwords",
+            frontmostLocalizedName: "Google Chrome"
+        ))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        // Clear privacy state set by the rejected protected-app submission probe above, then verify localized name protection too.
+        coordinator.observePrivacyFrameMetadataForTesting([
+            "capture_monotonic_ms": .double(SkydiveProtocolConstants.monotonicNowMs() + 10.0),
+            "secure_input": .bool(false),
+            "tile_budget_tier": .string("standard"),
+        ])
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertFalse(coordinator.canSubmitFinalizedNativeSpeechForTesting(
+            capturedMode: .drive,
+            frontmostBundleID: "com.example.CustomApp",
+            frontmostLocalizedName: "Passwords"
+        ))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        coordinator.observePrivacyFrameMetadataForTesting([
+            "capture_monotonic_ms": .double(SkydiveProtocolConstants.monotonicNowMs() + 20.0),
+            "secure_input": .bool(false),
+            "tile_budget_tier": .string("standard"),
+        ])
+        try await Task.sleep(nanoseconds: 60_000_000)
+
+        // 5. Protected app activation (`Passwords.app`) suspends mic for privacy WITHOUT flashing
+        //    "Audio interrupted. Please try again.", and auto-resumes when returning to Chrome.
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "s-native-2011",
+            visible: true,
+            streaming: true,
+            sttMode: .native,
+            micState: .listening
+        )
+        let blockedAt = SkydiveProtocolConstants.monotonicNowMs()
+        coordinator.clearLastRequestedBannerForTesting()
+        coordinator.simulateFrontmostApplicationActivationForTesting(
+            bundleID: "com.apple.Passwords",
+            localizedName: "Passwords",
+            pid: 6161
+        )
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertFalse(coordinator.isMicStreamingForTesting(), "Protected app must suspend active mic")
+        XCTAssertTrue(coordinator.isMicSuspendedByPrivacyForTesting(), "Protected app must preserve privacy suspension for auto-resume")
+        XCTAssertNotEqual(
+            coordinator.lastRequestedBannerForTesting(),
+            "Audio interrupted. Please try again.",
+            "Privacy suppression must never misreport Audio interrupted"
+        )
+
+        coordinator.observePrivacyFrameMetadataForTesting([
+            "capture_monotonic_ms": .double(blockedAt + 50.0),
+            "secure_input": .bool(false),
+            "tile_budget_tier": .string("standard"),
+        ])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(coordinator.isMicStreamingForTesting(), "Leaving protected app must auto-resume hands-free .native mic")
+
+        // 6. `.background` mode voice submission stays pinned to bound background target PID
+        //    and fails closed when unbound (`nil`) or mismatched.
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "settings.response",
+            id: "set-background",
+            seq: 2,
+            ts: 19,
+            data: ["mode": .string("background")]
+        ))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        coordinator.setBoundBackgroundTargetForTesting(bundleID: "com.apple.Notes", pid: nil)
+        XCTAssertFalse(
+            coordinator.canSubmitFinalizedNativeSpeechForTesting(
+                capturedMode: .background,
+                capturedBackgroundPID: nil,
+                frontmostBundleID: "com.google.Chrome",
+                frontmostLocalizedName: "Google Chrome"
+            ),
+            ".background mode without a live bound PID must reject finalized speech"
+        )
+        coordinator.setBoundBackgroundTargetForTesting(bundleID: "com.apple.Notes", pid: 7171)
+        XCTAssertTrue(coordinator.canSubmitFinalizedNativeSpeechForTesting(
+            capturedMode: .background,
+            capturedBackgroundPID: 7171,
+            frontmostBundleID: "com.google.Chrome",
+            frontmostLocalizedName: "Google Chrome"
+        ))
+        XCTAssertFalse(coordinator.canSubmitFinalizedNativeSpeechForTesting(
+            capturedMode: .background,
+            capturedBackgroundPID: 8282,
+            frontmostBundleID: "com.google.Chrome",
+            frontmostLocalizedName: "Google Chrome"
+        ))
+        coordinator.submitVoiceTextForTesting("整理当前备忘录")
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let submittedInputs = server.snapshotEnvelopes().filter { $0.type == "input.text" }
+        XCTAssertEqual(submittedInputs.last?.data["target_bundle_id"]?.stringValue, "com.apple.Notes")
+        XCTAssertEqual(submittedInputs.last?.data["target_pid"]?.intValue, 7171)
+
+        // 7. Mode escalation (`.dryRun` -> `.drive`) while speaking STILL retires unsubmitted speech.
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "settings.response",
+            id: "set-dry-run",
+            seq: 3,
+            ts: 20,
+            data: ["mode": .string("dry-run")]
+        ))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "s-native-2011",
+            visible: true,
+            streaming: true,
+            sttMode: .native,
+            micState: .listening
+        )
+        coordinator.clearLastRequestedBannerForTesting()
+        for _ in 0..<4 { coordinator.feedMicLevelForTesting(0.55) }
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "settings.response",
+            id: "set-escalate-drive",
+            seq: 4,
+            ts: 21,
+            data: ["mode": .string("drive")]
+        ))
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertFalse(
+            coordinator.isMicStreamingForTesting(),
+            "Live mode escalation during active .native speech must still retire unsubmitted utterance"
+        )
+        XCTAssertEqual(
+            coordinator.lastRequestedBannerForTesting(),
+            "Audio interrupted. Please try again."
+        )
+    }
 }

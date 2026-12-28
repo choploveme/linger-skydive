@@ -844,6 +844,8 @@ describe("protocol binary & envelope codecs", () => {
     expect(isProtectedBundleId("COM.APPLE.SystemPreferences")).toBe(true);
     expect(isProtectedBundleId("com.apple.SecurityAgent")).toBe(true);
     expect(isProtectedBundleId("com.apple.UserNotificationCenter")).toBe(true);
+    expect(isProtectedBundleId("com.apple.Passwords")).toBe(true);
+    expect(isProtectedBundleId("com.apple.passwords")).toBe(true);
     expect(isProtectedBundleId("com.apple.TextEdit")).toBe(false);
     expect(isProtectedBundleId(undefined)).toBe(false);
   });
