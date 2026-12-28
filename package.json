@@ -11,7 +11,7 @@
   "scripts": {
     "build": "pnpm -r --if-present build",
     "typecheck": "pnpm -r --if-present typecheck",
-    "lint": "eslint --max-warnings=0 packages tests benchmarks/run-all.mjs benchmarks/run-all.d.mts benchmarks/shared benchmarks/capbench benchmarks/grounding",
+    "lint": "eslint --max-warnings=0 packages tests scripts/check-brand.mjs scripts/check-brand.d.mts scripts/ci-check-plan.mjs scripts/ci-check-plan.d.mts benchmarks/run-all.mjs benchmarks/run-all.d.mts benchmarks/shared benchmarks/capbench benchmarks/grounding",
     "test": "vitest run --config vitest.config.ts",
     "format": "prettier . --write",
     "format:check": "prettier . --check",
