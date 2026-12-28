@@ -8,6 +8,7 @@
 import type { ProviderProfileKey } from "../models/provider-matrix.js";
 import type { VoiceVadBackend } from "../voice/voice-session.js";
 import type {
+  FastStepTimingSample,
   LiveCounterName,
   LiveMetricsSink,
   ObservationEvent,
@@ -63,12 +64,65 @@ export interface VoiceTriageMetricsSnapshot {
   readonly partialStopLatencyMs?: number;
 }
 
+export interface LatencySummaryStats {
+  readonly count: number;
+  readonly p50Ms: number;
+  readonly p90Ms: number;
+  readonly p99Ms: number;
+  readonly avgMs: number;
+  readonly maxMs: number;
+}
+
+export interface FastStepStageBreakdown {
+  readonly captureResize?: LatencySummaryStats;
+  readonly visionJoin?: LatencySummaryStats;
+  readonly modelTtft?: LatencySummaryStats;
+  readonly modelDecode?: LatencySummaryStats;
+  readonly roiZoom?: LatencySummaryStats;
+  readonly actionExec?: LatencySummaryStats;
+  readonly settleWait?: LatencySummaryStats;
+}
+
+export interface FastTtftTelemetrySnapshot {
+  readonly all?: LatencySummaryStats;
+  readonly firstStep?: LatencySummaryStats;
+  readonly continuation?: LatencySummaryStats;
+  readonly visionJoined?: LatencySummaryStats;
+  readonly cold?: LatencySummaryStats;
+  readonly stages?: FastStepStageBreakdown;
+}
+
+export function summarizeLatencySamples(
+  samples: readonly number[],
+): LatencySummaryStats | undefined {
+  const clean = samples.filter((v) => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  if (clean.length === 0) return undefined;
+  const sorted = [...clean].sort((a, b) => a - b);
+  const pick = (pct: number): number => {
+    const idx = Math.min(
+      sorted.length - 1,
+      Math.max(0, Math.ceil(sorted.length * pct) - 1),
+    );
+    return Number((sorted[idx] ?? 0).toFixed(1));
+  };
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  return {
+    count: sorted.length,
+    p50Ms: pick(0.5),
+    p90Ms: pick(0.9),
+    p99Ms: pick(0.99),
+    avgMs: Number((sum / sorted.length).toFixed(1)),
+    maxMs: Number((sorted[sorted.length - 1] ?? 0).toFixed(1)),
+  };
+}
+
 export interface FullDuplexRuntimeSnapshot extends Readonly<LiveCounters> {
   readonly observations?: Readonly<Partial<Record<ObservationEvent, number>>>;
   readonly activeProviderProfile: ProviderProfileKey;
   readonly ledgerMessages: number;
   readonly ledgerTokensEstimate: number;
   readonly lastTtftMs?: number;
+  readonly fastTtft?: FastTtftTelemetrySnapshot;
   readonly lastTaskTotalMs?: number;
   /** cached_tokens / prompt_tokens summed over the whole session (0 when unknown). */
   readonly cacheHitRatio: number;
@@ -156,6 +210,17 @@ export class LiveMetrics implements LiveMetricsSink {
   #speechGateQueuedCount = 0;
   #speechGateStallDurationsMs: number[] = [];
   #lastPartialStopLatencyMs: number | undefined;
+  #fastTtftAllMs: number[] = [];
+  #fastTtftFirstStepMs: number[] = [];
+  #fastTtftContinuationMs: number[] = [];
+  #fastTtftVisionJoinedMs: number[] = [];
+  #fastTtftColdMs: number[] = [];
+  #stageCaptureResizeMs: number[] = [];
+  #stageVisionJoinMs: number[] = [];
+  #stageModelDecodeMs: number[] = [];
+  #stageRoiZoomMs: number[] = [];
+  #stageActionExecMs: number[] = [];
+  #stageSettleWaitMs: number[] = [];
   #providerProfile: () => ProviderProfileKey;
   #ledgerStats: () => LiveMetricsLedgerView | undefined;
   readonly #targetOs: LiveMetricsTargetOs;
@@ -213,6 +278,78 @@ export class LiveMetrics implements LiveMetricsSink {
     if (Number.isFinite(ms) && ms >= 0) {
       this.#lastTtftMs = Math.round(ms);
     }
+  }
+
+  #pushBoundedLatency(bucket: number[], ms: number | undefined): void {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return;
+    bucket.push(Number(ms.toFixed(1)));
+    if (bucket.length > 256) {
+      bucket.splice(0, bucket.length - 256);
+    }
+  }
+
+  recordFastStepTiming(sample: FastStepTimingSample): void {
+    if (
+      typeof sample.ttftMs === "number" &&
+      Number.isFinite(sample.ttftMs) &&
+      sample.ttftMs >= 0
+    ) {
+      this.#pushBoundedLatency(this.#fastTtftAllMs, sample.ttftMs);
+      if (sample.firstStep === true) {
+        this.#pushBoundedLatency(this.#fastTtftFirstStepMs, sample.ttftMs);
+      } else if (sample.firstStep === false) {
+        this.#pushBoundedLatency(this.#fastTtftContinuationMs, sample.ttftMs);
+      }
+      if (sample.visionJoined === true) {
+        this.#pushBoundedLatency(this.#fastTtftVisionJoinedMs, sample.ttftMs);
+      } else if (sample.visionJoined === false) {
+        this.#pushBoundedLatency(this.#fastTtftColdMs, sample.ttftMs);
+      }
+    }
+    this.#pushBoundedLatency(this.#stageVisionJoinMs, sample.visionJoinMs);
+    this.#pushBoundedLatency(this.#stageModelDecodeMs, sample.modelDecodeMs);
+    this.#pushBoundedLatency(this.#stageRoiZoomMs, sample.roiZoomMs);
+    this.#pushBoundedLatency(this.#stageActionExecMs, sample.actionExecMs);
+    this.#pushBoundedLatency(this.#stageSettleWaitMs, sample.settleWaitMs);
+  }
+
+  recordCaptureResize(ms: number): void {
+    this.#pushBoundedLatency(this.#stageCaptureResizeMs, ms);
+  }
+
+  #buildFastTtftSnapshot(): FastTtftTelemetrySnapshot | undefined {
+    const all = summarizeLatencySamples(this.#fastTtftAllMs);
+    const firstStep = summarizeLatencySamples(this.#fastTtftFirstStepMs);
+    const continuation = summarizeLatencySamples(this.#fastTtftContinuationMs);
+    const visionJoined = summarizeLatencySamples(this.#fastTtftVisionJoinedMs);
+    const cold = summarizeLatencySamples(this.#fastTtftColdMs);
+    const captureResize = summarizeLatencySamples(this.#stageCaptureResizeMs);
+    const visionJoin = summarizeLatencySamples(this.#stageVisionJoinMs);
+    const modelDecode = summarizeLatencySamples(this.#stageModelDecodeMs);
+    const roiZoom = summarizeLatencySamples(this.#stageRoiZoomMs);
+    const actionExec = summarizeLatencySamples(this.#stageActionExecMs);
+    const settleWait = summarizeLatencySamples(this.#stageSettleWaitMs);
+    const stages: FastStepStageBreakdown = {
+      ...(captureResize ? { captureResize } : {}),
+      ...(visionJoin ? { visionJoin } : {}),
+      ...(all ? { modelTtft: all } : {}),
+      ...(modelDecode ? { modelDecode } : {}),
+      ...(roiZoom ? { roiZoom } : {}),
+      ...(actionExec ? { actionExec } : {}),
+      ...(settleWait ? { settleWait } : {}),
+    };
+    const hasStages = Object.keys(stages).length > 0;
+    if (!all && !firstStep && !continuation && !visionJoined && !cold && !hasStages) {
+      return undefined;
+    }
+    return {
+      ...(all ? { all } : {}),
+      ...(firstStep ? { firstStep } : {}),
+      ...(continuation ? { continuation } : {}),
+      ...(visionJoined ? { visionJoined } : {}),
+      ...(cold ? { cold } : {}),
+      ...(hasStages ? { stages } : {}),
+    };
   }
 
   recordTaskTotal(ms: number): void {
@@ -361,6 +498,17 @@ export class LiveMetrics implements LiveMetricsSink {
     this.#speechGateQueuedCount = 0;
     this.#speechGateStallDurationsMs = [];
     this.#lastPartialStopLatencyMs = undefined;
+    this.#fastTtftAllMs = [];
+    this.#fastTtftFirstStepMs = [];
+    this.#fastTtftContinuationMs = [];
+    this.#fastTtftVisionJoinedMs = [];
+    this.#fastTtftColdMs = [];
+    this.#stageCaptureResizeMs = [];
+    this.#stageVisionJoinMs = [];
+    this.#stageModelDecodeMs = [];
+    this.#stageRoiZoomMs = [];
+    this.#stageActionExecMs = [];
+    this.#stageSettleWaitMs = [];
   }
 
   snapshot(): FullDuplexRuntimeSnapshot {
@@ -408,6 +556,8 @@ export class LiveMetrics implements LiveMetricsSink {
         ? this.#counters.evictions
         : Math.max(0, Math.floor(ledger?.evictions ?? 0));
 
+    const fastTtft = this.#buildFastTtftSnapshot();
+
     return {
       ...this.#counters,
       observations: { ...this.#observations },
@@ -418,6 +568,7 @@ export class LiveMetrics implements LiveMetricsSink {
       ...(this.#lastTtftMs !== undefined
         ? { lastTtftMs: this.#lastTtftMs }
         : {}),
+      ...(fastTtft !== undefined ? { fastTtft } : {}),
       ...(this.#lastTaskTotalMs !== undefined
         ? { lastTaskTotalMs: this.#lastTaskTotalMs }
         : {}),

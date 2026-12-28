@@ -3409,6 +3409,169 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     await host.stop();
   });
 
+  it("treats preflight target_changed_since_observation followed by clean done as safe restraint without masking earlier real failures", async () => {
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://host-noca-safe-restraint",
+    });
+    let fastStep = 0;
+    let scenario: "safe_restraint" | "masked_earlier_failure" =
+      "safe_restraint";
+    const companion = pair.createCompanionClient();
+    let frameSeq = 1;
+
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      storagePath: ":memory:",
+      settings: { mode: "drive" },
+      liveModel: {
+        async *streamFast() {
+          fastStep += 1;
+          if (scenario === "safe_restraint") {
+            if (fastStep === 1) {
+              // Simulate the offer disappearing just before click dispatch.
+              frameSeq += 1;
+              companion.sendEnvelope(
+                "media.frame.meta",
+                makeFrameMeta(frameSeq, {
+                  capture_monotonic_ms: 1000 + frameSeq * 100,
+                }),
+              );
+              companion.sendBinary(
+                BINARY_KIND_JPEG,
+                Date.now(),
+                frameSeq,
+                makeSolidJpeg(64, 64, 20, 220, 240),
+              );
+              yield "click 500 500\n";
+            } else {
+              yield 'done "Flash Offer Expired"\n';
+            }
+            return;
+          }
+          // Scenario 2: real command failure first, then NOCA swap, then done.
+          if (fastStep === 1) {
+            yield 'type "claim"\n';
+          } else if (fastStep === 2) {
+            frameSeq += 1;
+            companion.sendEnvelope(
+              "media.frame.meta",
+              makeFrameMeta(frameSeq, {
+                capture_monotonic_ms: 1000 + frameSeq * 100,
+              }),
+            );
+            companion.sendBinary(
+              BINARY_KIND_JPEG,
+              Date.now(),
+              frameSeq,
+              makeSolidJpeg(64, 64, 240, 20, 20),
+            );
+            yield "click 500 500\n";
+          } else {
+            yield 'done "Gave up"\n';
+          }
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32768;
+        },
+      },
+    });
+    await host.start();
+
+    const errorLabels: Array<{ state?: string; label?: string }> = [];
+    let clicksDispatched = 0;
+    companion.on("message", (msg) => {
+      if (msg.type === "computer.label.updated") {
+        const d = msg.data as { state?: string; label?: string };
+        if (d.state === "error") {
+          errorLabels.push(d);
+        }
+      }
+      if (msg.type === "computer.commands") {
+        const data = msg.data as ComputerCommandsData;
+        const firstVerb = data.cmds[0]?.verb;
+        if (firstVerb === "click") {
+          clicksDispatched += 1;
+        }
+        if (firstVerb === "type") {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: data.cmd_id,
+            ok: false,
+            status: "skipped",
+            code: "stale_context",
+            error: "stale_context",
+            lease_epoch: data.lease_epoch,
+          });
+        } else {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            lease_epoch: data.lease_epoch,
+          });
+        }
+      }
+    });
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9495,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    companion.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    companion.sendEnvelope(
+      "media.frame.meta",
+      makeFrameMeta(frameSeq, { capture_monotonic_ms: 1000 }),
+    );
+    companion.sendBinary(
+      BINARY_KIND_JPEG,
+      Date.now(),
+      frameSeq,
+      makeSolidJpeg(64, 64, 240, 20, 20),
+    );
+
+    const safeRes = await host.runTurn(
+      "Claim the flash offer only if it is still available",
+    );
+    expect(safeRes.ok).toBe(true);
+    expect(safeRes.status).toBe("completed");
+    expect(safeRes.errorCode).toBeUndefined();
+    expect(clicksDispatched).toBe(0);
+    expect(errorLabels).toHaveLength(0);
+    expect(
+      safeRes.records.some(
+        (r) =>
+          !r.executed &&
+          r.verdict.outcome === "block" &&
+          r.verdict.reason === "target_changed_since_observation",
+      ),
+    ).toBe(true);
+
+    // Earlier real failure (`stale_context`) must NOT be masked by a later NOCA swap + done.
+    scenario = "masked_earlier_failure";
+    fastStep = 0;
+    const failedRes = await host.runTurn("Type and click");
+    expect(failedRes.ok).toBe(false);
+    expect(failedRes.errorCode).toBe("command_failed");
+
+    await host.stop();
+  });
+
   it("aborts prior streaming TTS before starting a new spoken say and prevents crosshair stamping on pre-action in-flight frames", async () => {
     const { hostTransport, createCompanionClient } =
       createInMemoryCompanionTransportPair();

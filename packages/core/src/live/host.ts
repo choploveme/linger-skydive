@@ -4510,7 +4510,10 @@ export class LiveSkydiveHost extends EventEmitter {
       ): Promise<void>;
       probeLoadsIdle?(signal?: AbortSignal): Promise<boolean | undefined>;
       offerVisionFrame?(frame: VisionCandidate): void;
-      prepareActionVision?(sessionId: string): void;
+      prepareActionVision?(
+        sessionId: string,
+        options?: { readonly promoteOrdinary?: boolean },
+      ): void;
       clearVisionFrames?(): void;
       preencodeFrame?(jpegBytes: Uint8Array, opts?: unknown): Promise<unknown>;
     };
@@ -4693,12 +4696,20 @@ export class LiveSkydiveHost extends EventEmitter {
       ...(baseModel.joinVisionFrame
         ? { joinVisionFrame: baseModel.joinVisionFrame.bind(baseModel) }
         : {}),
+      ...(baseModel.isVisionFramePreencoded
+        ? {
+            isVisionFramePreencoded:
+              baseModel.isVisionFramePreencoded.bind(baseModel),
+          }
+        : {}),
       ...(typeof ext.offerVisionFrame === "function"
         ? {
             offerVisionFrame: (frame: VisionCandidate) =>
               ext.offerVisionFrame!(frame),
-            prepareActionVision: (sessionId: string) =>
-              ext.prepareActionVision?.(sessionId),
+            prepareActionVision: (
+              sessionId: string,
+              options?: { readonly promoteOrdinary?: boolean },
+            ) => ext.prepareActionVision?.(sessionId, options),
             clearVisionFrames: () => ext.clearVisionFrames?.(),
           }
         : {}),
@@ -5877,10 +5888,18 @@ export class LiveSkydiveHost extends EventEmitter {
       let lastSucceededActionIndex = -1;
       for (let i = 0; i < collector.records.length; i += 1) {
         const r = collector.records[i]!;
+        // A preflight NOCA stale-target abort (`target_changed_since_observation`)
+        // followed by a clean `completed` turn (e.g. model re-observes a vanished
+        // offer and emits `done` without clicking) is intentional safety restraint,
+        // not an unrecovered command failure.
         if (
           !r.executed &&
           r.verdict.outcome === "block" &&
-          r.verdict.reason !== "user_input_superseded_frame"
+          r.verdict.reason !== "user_input_superseded_frame" &&
+          !(
+            completedEvent.status === "completed" &&
+            r.verdict.reason === "target_changed_since_observation"
+          )
         ) {
           lastBlockedIndex = i;
         } else if (r.executed && r.verdict.rule !== "non_acting") {

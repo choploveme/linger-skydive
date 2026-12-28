@@ -36,6 +36,7 @@ import {
   computeVisualDiffRatio,
   isAmbientAudioCueFiller,
   isBackgroundMusicHallucinationPartial,
+  isLocalOrPrivateLanBaseUrl,
   parseLiveCommand,
   resolveEffectiveCoordinateSpace,
   stripVoiceFillers,
@@ -272,6 +273,9 @@ export interface LiveEvalSummary {
   readonly totalMotionSamplesRecorded?: number;
   readonly avgCacheHitRatio?: number;
   readonly avgTtftMs?: number | null;
+  readonly fastTtftP50Ms?: number | null;
+  readonly fastTtftP90Ms?: number | null;
+  readonly fastStepStagesP50Ms?: Readonly<Record<string, number>>;
   readonly activeProviderProfile?: string;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
   readonly audioMode?: ArenaEvalAudioMode;
@@ -2015,7 +2019,17 @@ export function formatLiveEvalReportMarkdown(
     `- **Generated At**: \`${summary.generatedAt}\``,
     `- **Mean Score (0..1000)**: **${summaryAvgScore.toFixed(1)} / 1000** (scored tasks: ${summaryScoredTasks}/${summary.totalTasks})`,
     `- **Pass Rate**: **${summary.passedTasks}/${summary.totalTasks}** (${(summary.passRate * 100).toFixed(1)}%) — Failed: ${summary.failedTasks}, Unknown: ${summary.unknownTasks}`,
-    `- **Avg Steps**: ${summary.avgSteps.toFixed(1)} | **Avg Duration**: ${Math.round(summary.avgDurationMs)} ms${summary.avgTtftMs !== undefined && summary.avgTtftMs !== null ? ` | **Avg TTFT**: ${Math.round(summary.avgTtftMs)} ms` : ""}`,
+    `- **Avg Steps**: ${summary.avgSteps.toFixed(1)} | **Avg Duration**: ${Math.round(summary.avgDurationMs)} ms${summary.avgTtftMs !== undefined && summary.avgTtftMs !== null ? ` | **Avg TTFT**: ${Math.round(summary.avgTtftMs)} ms` : ""}${summary.fastTtftP50Ms !== undefined && summary.fastTtftP50Ms !== null ? ` | **Fast Step TTFT P50**: ${summary.fastTtftP50Ms.toFixed(1)} ms${summary.fastTtftP90Ms !== undefined && summary.fastTtftP90Ms !== null ? ` (P90: ${summary.fastTtftP90Ms.toFixed(1)} ms)` : ""}` : ""}`,
+    ...(summary.fastStepStagesP50Ms &&
+    Object.keys(summary.fastStepStagesP50Ms).length > 0
+      ? [
+          `- **Fast Step Stages P50 (ms)**: ${Object.entries(
+            summary.fastStepStagesP50Ms,
+          )
+            .map(([k, v]) => `${k}=${v.toFixed(1)}`)
+            .join(", ")}`,
+        ]
+      : []),
     `- **Total Tokens**: ${summary.totalTokens} (prompt: ${summary.totalPromptTokens}, completion: ${summary.totalCompletionTokens}, cached: ${summary.totalCachedTokens}${summary.avgCacheHitRatio !== undefined ? `, cache hit: ${(summary.avgCacheHitRatio * 100).toFixed(1)}%` : ""})`,
     `- **Live Runtime**: dual-gear turns=${summary.totalDualGearTurns ?? 0}, slow-gear calls=${summary.totalSlowGearCalls ?? 0}, frames ingested=${summary.totalFramesIngested ?? 0}, motion samples=${summary.totalMotionSamplesRecorded ?? 0}`,
     `- **Deduped Frames**: ${summary.totalDedupedFrames} | **Parse Errors**: ${summary.totalParseErrors}`,
@@ -2065,9 +2079,11 @@ export function formatLiveEvalReportMarkdown(
     const framesLabel = snap ? String(snap.framesIngested) : "-";
     const cacheLabel = snap ? `${(snap.cacheHitRatio * 100).toFixed(1)}%` : "-";
     const ttftLabel =
-      snap?.lastTtftMs !== undefined
-        ? String(Math.round(snap.lastTtftMs))
-        : "-";
+      snap?.fastTtft?.all?.p50Ms !== undefined
+        ? String(Math.round(snap.fastTtft.all.p50Ms))
+        : snap?.lastTtftMs !== undefined
+          ? String(Math.round(snap.lastTtftMs))
+          : "-";
     const note = (task.error ?? task.arenaStatusText ?? "")
       .replace(/\|/g, "\\|")
       .replace(/\s+/g, " ")
@@ -2375,7 +2391,55 @@ interface TaskTokenUsageAccumulator {
   budgetError: string | null;
 }
 
-function createLiveEvalFetchBridge(params: {
+export async function probeHostFrameDedupCapability(params: {
+  readonly hostBaseUrl: string;
+  readonly apiKey?: string;
+  readonly fetchImpl: typeof fetch;
+  readonly timeoutMs?: number;
+}): Promise<boolean> {
+  if (!isLocalOrPrivateLanBaseUrl(params.hostBaseUrl)) {
+    return false;
+  }
+  let origin: string;
+  try {
+    origin = new URL(params.hostBaseUrl).origin;
+  } catch {
+    return false;
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), params.timeoutMs ?? 1500);
+  timer.unref?.();
+  try {
+    const headers: Record<string, string> = {};
+    const apiKey = params.apiKey?.trim() ?? "";
+    if (apiKey.length > 0) {
+      headers.authorization = `Bearer ${apiKey}`;
+    }
+    const res = await params.fetchImpl(`${origin}/health`, {
+      method: "GET",
+      headers,
+      signal: ac.signal,
+    });
+    if (!res.ok) return false;
+    const headerFlag = res.headers.get("x-linger-frame-dedup");
+    const json = (await res.json().catch(() => null)) as {
+      readonly linger_frame_dedup?: unknown;
+      readonly service?: unknown;
+    } | null;
+    return (
+      headerFlag === "1" ||
+      headerFlag?.toLowerCase() === "true" ||
+      json?.linger_frame_dedup === true ||
+      json?.service === "linger-skydive-dedup-gateway"
+    );
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function createLiveEvalFetchBridge(params: {
   readonly baseFetch: typeof fetch;
   readonly vlm: ResolvedVlmConfig;
   readonly hostBaseUrl: string;
@@ -2386,6 +2450,13 @@ function createLiveEvalFetchBridge(params: {
   readonly usage: TaskTokenUsageAccumulator;
   readonly onBudgetExceeded: (reason: string) => void;
 }): typeof fetch {
+  let hostOrigin: string | null = null;
+  try {
+    hostOrigin = new URL(params.hostBaseUrl).origin;
+  } catch {
+    hostOrigin = null;
+  }
+
   return async (input, init) => {
     const rawUrl =
       typeof input === "string"
@@ -2419,6 +2490,74 @@ function createLiveEvalFetchBridge(params: {
         return await params.baseFetch(rawUrl, init);
       } catch {
         return new Response("Not Found", { status: 404 });
+      }
+    }
+
+    // Forward self-hosted dedup/vision gateway auxiliary endpoints as raw JSON
+    // rather than rewriting them to `/chat/completions` or SSE-bridging them.
+    let parsedRawUrl: URL | null;
+    try {
+      parsedRawUrl = new URL(rawUrl);
+    } catch {
+      parsedRawUrl = null;
+    }
+    const isAuxiliaryGatewayRequest =
+      hostOrigin !== null &&
+      parsedRawUrl !== null &&
+      parsedRawUrl.origin === hostOrigin &&
+      ((method === "GET" &&
+        (/^\/health$/i.test(parsedRawUrl.pathname) ||
+          /^\/v1\/loads$/i.test(parsedRawUrl.pathname))) ||
+        (method === "POST" &&
+          /\/vision\/preencode$/i.test(parsedRawUrl.pathname)));
+    if (isAuxiliaryGatewayRequest) {
+      const auxTimeoutMs = Math.min(
+        method === "POST" ? 10_000 : 5_000,
+        params.stepTimeoutMs,
+      );
+      const auxTimeoutController = new AbortController();
+      const auxTimer = setTimeout(
+        () => auxTimeoutController.abort(),
+        auxTimeoutMs,
+      );
+      auxTimer.unref?.();
+      const auxSignal = init?.signal
+        ? AbortSignal.any([init.signal, auxTimeoutController.signal])
+        : auxTimeoutController.signal;
+      try {
+        const auxRes = await params.baseFetch(rawUrl, {
+          ...init,
+          signal: auxSignal,
+        });
+        const auxText = await auxRes.text().catch(() => auxRes.statusText);
+        if (!auxRes.ok) {
+          return new Response(scrubSecrets(auxText, params.secrets), {
+            status: auxRes.status,
+            statusText: scrubSecrets(auxRes.statusText, params.secrets),
+            headers: { "content-type": "text/plain; charset=utf-8" },
+          });
+        }
+        const headers = new Headers();
+        auxRes.headers.forEach((value, key) => {
+          const lower = key.toLowerCase();
+          if (lower === "content-encoding" || lower === "content-length") {
+            return;
+          }
+          headers.set(key, value);
+        });
+        return new Response(auxText, {
+          status: auxRes.status,
+          statusText: auxRes.statusText,
+          headers,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `VLM gateway auxiliary request failed: ${scrubSecrets(msg, params.secrets)}`,
+          { cause: err },
+        );
+      } finally {
+        clearTimeout(auxTimer);
       }
     }
 
@@ -3084,6 +3223,15 @@ export async function runArenaLiveEval(
     /\/chat\/completions\/?$/i,
     "",
   );
+  // Because Arena wraps `fetch` via `createLiveEvalFetchBridge`, `LiveModelClient`
+  // intentionally skips implicit auto-probing when `fetchFn` is provided. Probe
+  // self-hosted loopback/LAN gateways once up front so `linger-blob://` dedup and
+  // background `VisionQueue` pre-encoding stay active during Arena live-eval.
+  const hostSupportsFrameDedup = await probeHostFrameDedupCapability({
+    hostBaseUrl,
+    apiKey: options.vlm.apiKey,
+    fetchImpl,
+  });
   // Strictly forbid reading `voice/manifest.json` in `acoustic-live` mode!
   const voiceManifestMap =
     audioMode === "manifest-oracle"
@@ -3207,6 +3355,7 @@ export async function runArenaLiveEval(
           host = new LiveSkydiveHost({
             baseDir: socketDir,
             dbPath: ":memory:",
+            ...(hostSupportsFrameDedup ? { frameDedup: true } : {}),
             targetOs:
               process.platform === "win32"
                 ? "windows"
@@ -4035,6 +4184,45 @@ export async function runArenaLiveEval(
   const ttftSamples = snapshots
     .map((s) => s.lastTtftMs)
     .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  const medianOf = (vals: readonly number[]): number | null => {
+    if (vals.length === 0) return null;
+    const sorted = [...vals].sort((a, b) => a - b);
+    const idx = Math.min(
+      sorted.length - 1,
+      Math.max(0, Math.ceil(sorted.length * 0.5) - 1),
+    );
+    return Number((sorted[idx] ?? 0).toFixed(1));
+  };
+  const fastTtftP50Samples = snapshots
+    .map((s) => s.fastTtft?.all?.p50Ms)
+    .filter(
+      (v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0,
+    );
+  const fastTtftP90Samples = snapshots
+    .map((s) => s.fastTtft?.all?.p90Ms)
+    .filter(
+      (v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0,
+    );
+  const stageBuckets: Record<string, number[]> = Object.create(null);
+  for (const s of snapshots) {
+    const stages = s.fastTtft?.stages;
+    if (!stages) continue;
+    for (const [k, stat] of Object.entries(stages)) {
+      if (
+        stat &&
+        typeof stat.p50Ms === "number" &&
+        Number.isFinite(stat.p50Ms) &&
+        stat.p50Ms >= 0
+      ) {
+        (stageBuckets[k] ??= []).push(stat.p50Ms);
+      }
+    }
+  }
+  const fastStepStagesP50Ms: Record<string, number> = {};
+  for (const [k, arr] of Object.entries(stageBuckets)) {
+    const m = medianOf(arr);
+    if (m !== null) fastStepStagesP50Ms[k] = m;
+  }
   const voiceTriageAgg = {
     stop: snapshots.reduce((acc, s) => acc + (s.voiceTriage?.stop ?? 0), 0),
     drop: snapshots.reduce((acc, s) => acc + (s.voiceTriage?.drop ?? 0), 0),
@@ -4091,6 +4279,15 @@ export async function runArenaLiveEval(
         ? totalCachedTokens / totalPromptTokens
         : computeAvg(snapshots.map((s) => s.cacheHitRatio)),
     avgTtftMs: ttftSamples.length > 0 ? computeAvg(ttftSamples) : null,
+    ...(fastTtftP50Samples.length > 0
+      ? { fastTtftP50Ms: medianOf(fastTtftP50Samples) }
+      : {}),
+    ...(fastTtftP90Samples.length > 0
+      ? { fastTtftP90Ms: medianOf(fastTtftP90Samples) }
+      : {}),
+    ...(Object.keys(fastStepStagesP50Ms).length > 0
+      ? { fastStepStagesP50Ms }
+      : {}),
     ...(snapshots[0]?.activeProviderProfile
       ? { activeProviderProfile: snapshots[0].activeProviderProfile }
       : {}),

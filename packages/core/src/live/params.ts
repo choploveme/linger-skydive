@@ -70,6 +70,8 @@ export interface LiveParams {
   readonly motionSampleMaxFrames: number;
   readonly liveFrameQueueCap: number;
   readonly liveNoteCap: number;
+  /** Max bounded wait (ms) for foreground `joinVisionFrame` to await an in-flight matching preencode. */
+  readonly visionJoinMaxWaitMs: number;
 
   readonly speculativeMinChars: number;
   readonly speculativeMinDeltaChars: number;
@@ -163,6 +165,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   motionSampleMaxFrames: 3,
   liveFrameQueueCap: 24,
   liveNoteCap: 8,
+  visionJoinMaxWaitMs: 85,
 
   speculativeMinChars: T.earlyActionMinChars,
   speculativeMinDeltaChars: 4,
