@@ -78,13 +78,17 @@ image. Legacy peers use host timing and an explicit stale warning.
 ## Accessibility on macOS
 
 The latest approved capture anchors the target and window permissions.
-The default policy negotiates `ax_revision_v1` when available and keeps
-frame-driven scans. Observer events can invalidate and refresh a
+Foreground drive defaults to on-demand AX when both `ax_revision_v1` and
+`ax_on_demand_v1` are negotiated. Non-drive modes, legacy peers and hosts
+started with `SKYDIVE_AX_ON_DEMAND=0` keep frame-driven scans.
+
+With frame-driven delivery, observer events can invalidate and refresh a
 foreground tree while the image stays unchanged. Value events coalesce over
 40 ms. Event-driven rescans respect a 450 ms cooldown. A forced scan can
-preempt a delayed scan. While the task or microphone is active, a missed
-notification check becomes due after 2 s with full subscription coverage
-or 500 ms otherwise.
+preempt a delayed scan. With revision support, an active turn or pending
+submission triggers a missed-notification check after 2 s with full
+subscription coverage or 500 ms otherwise.
+
 Scans run serially, with one pending wakeup. An event during a scan invalidates
 its result.
 
@@ -97,7 +101,7 @@ its result.
 
 Legacy peers retain frame-based AX delivery. Ordinary Fast steps wait zero
 milliseconds for AX. Automatic delivery keeps the original Fast hints.
-The on-demand pilot defaults to omitting them. Set `SKYDIVE_FAST_AX_HINTS`
+On-demand delivery omits them by default. Set `SKYDIVE_FAST_AX_HINTS`
 to `1` or `0` to override either default independently of executor lookups.
 Hosts read both flags during construction. Hints contain only fixed state
 labels from a recent, complete table. A verified revision reuses its fixed labels after the timing
@@ -115,19 +119,22 @@ send pauses the task with zero actions. Only the executor can establish
 that no command was sent. An identical error string in a companion receipt
 cannot authorize a retry or erase the attempted action.
 
-### Pilot for foreground drive
+### Default AX policy for foreground drive
 
-Start the host with `SKYDIVE_AX_ON_DEMAND=1` to opt in. Both peers must
-negotiate `ax_on_demand_v1` and `ax_revision_v1` on macOS. Unset the
-variable and restart the host to restore automatic tables. Background
-operation and older peers keep the frame-driven policy. Generic peers do
-not advertise the pilot. A companion must handle correlated table replies
-to opt in. Change drive mode through session settings. A host-only temporary
+Foreground drive on macOS defaults to on-demand AX. Leaving
+`SKYDIVE_AX_ON_DEMAND` unset is equivalent to setting it to `1`.
+Set `SKYDIVE_AX_ON_DEMAND=0` and restart the host to restore automatic
+tables. The host requires both `ax_on_demand_v1` and `ax_revision_v1`.
+Background operation, other platforms and older peers retain automatic
+delivery and their original Fast hints. Generic peers only advertise
+on-demand support if they implement correlated replies.
+
+Change drive mode through session settings. A host-only temporary
 override across the drive boundary returns `mode_changed` on negotiated peers.
 
 1. Keep the current approved frame as an anchor. Frames, image-only
    inspections, notifications, microphone activity and coverage timers never
-   initiate an actionable table walk in the pilot. Notifications still
+   initiate an actionable table walk in this mode. Notifications still
    invalidate the previous generation and feed command settlement.
 2. The first local planner may request a table for an explicit scroll or an
    exact control name. It sends `computer.inspect.request` with standard tier,
@@ -143,7 +150,7 @@ override across the drive boundary returns `mode_changed` on negotiated peers.
    Speculative action chains that rely on continuous AX evidence stay disabled.
 4. Privacy checks also apply to idle and warmup frames. Standard captures,
    crops, guardian patches, click checks and label preparation share a
-   mask snapshot and recheck its validity before use. During the pilot,
+   mask snapshot and recheck its validity before use. In on-demand mode,
    static secondary peeks are withheld because the active display filter
    cannot authorize a different display. Accessibility permission loss
    retires coverage, withholds unverified pixels and reports
@@ -153,8 +160,8 @@ override across the drive boundary returns `mode_changed` on negotiated peers.
    Coverage is scoped to the foreground PID and filter generation. Observer
    invalidation retires the proof immediately. Its lifetime from discovery
    is at most two seconds with full event registration and 500 ms with
-   incomplete coverage. Cache hits never extend it. The limits are pilot
-   safeguards, separate from actionable table requests.
+   incomplete coverage. Cache hits never extend it. These limits apply only to
+   privacy checks and do not trigger actionable table requests.
 6. Privacy traversal follows sheet links, inspects empty dialog fallbacks
    and separately probes permitted focus. It reads no text or values.
    An unreadable node gets one retry. Uncertain subtrees are masked inside

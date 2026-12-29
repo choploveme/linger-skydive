@@ -258,6 +258,7 @@ export interface LiveModelStreamHandle extends AsyncIterable<string> {
 }
 
 export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
+  readonly getCoordinateSpace?: () => "pixels" | "norm1000";
   readonly onObservation?: (event: ObservationEvent) => void;
   readonly params?: Partial<LiveParams>;
   readonly sessionId?: string;
@@ -1071,7 +1072,8 @@ function extractLastJpegFromContent(
 
 function messagesToPlannerTurnInput(
   messages: readonly ChatMessage[],
-  gear: "fast" | "slow" | "prefill",
+  gear: "fast" | "slow" | "slow_rescue" | "prefill",
+  coordinateSpace: "pixels" | "norm1000",
   params: LiveParams,
   onUsage: (usage: ModelTurnUsage) => void,
   signal: AbortSignal,
@@ -1119,7 +1121,7 @@ function messagesToPlannerTurnInput(
     generationSignal: signal,
     userText,
     mode: "drive",
-    coordinateSpace: "pixels",
+    coordinateSpace,
     ...(systemPrompt !== undefined ? { systemPrompt } : {}),
     ...(frameJpeg ? { frameJpeg, requiresVision: true } : {}),
     ...(history.length > 0 ? { history } : {}),
@@ -1131,14 +1133,10 @@ function messagesToPlannerTurnInput(
           ? params.slowMaxTokens
           : params.fastMaxTokens),
     enableThinking: gear === "slow",
-    ...(gear === "slow"
-      ? {
-          reasoningEffort: params.slowReasoningEffort,
-          purpose: frameJpeg
-            ? ("read_screen" as const)
-            : ("answer_only" as const),
-        }
+    ...(gear === "slow" || gear === "slow_rescue"
+      ? { purpose: "slow_json" as const }
       : {}),
+    ...(gear === "slow" ? { reasoningEffort: params.slowReasoningEffort } : {}),
     onUsage,
   };
 }
@@ -1255,6 +1253,7 @@ async function* iterateSseEvents(
 
 export class LiveModelClient implements LiveModel {
   readonly #params: LiveParams;
+  readonly #getCoordinateSpace: () => "pixels" | "norm1000";
   readonly #sessionId: string;
   readonly #shouldFailover: (err: unknown) => boolean;
   readonly #onFailover?: (reason: string, info: LiveModelFailoverInfo) => void;
@@ -1467,6 +1466,12 @@ export class LiveModelClient implements LiveModel {
 
   constructor(options: LiveModelClientOptions = {}) {
     this.#params = resolveLiveParams(options.params);
+    this.#getCoordinateSpace =
+      options.getCoordinateSpace ??
+      (() =>
+        options.settings?.coordinateSpace === "norm1000"
+          ? "norm1000"
+          : "pixels");
     this.#sessionId =
       sanitizeLiveAsciiHeaderField(options.sessionId) ||
       `s_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -3124,11 +3129,7 @@ export class LiveModelClient implements LiveModel {
       yield* this.#streamViaAdapter(
         cfg.adapter,
         messages,
-        gear === "prefill_slow"
-          ? "prefill"
-          : gear === "slow_rescue"
-            ? "fast"
-            : gear,
+        gear === "prefill_slow" ? "prefill" : gear,
         signal,
         callState,
         maxTokensOverride,
@@ -3170,7 +3171,7 @@ export class LiveModelClient implements LiveModel {
   async *#streamViaAdapter(
     adapter: ModelAdapter,
     messages: readonly ChatMessage[],
-    gear: "fast" | "slow" | "prefill",
+    gear: "fast" | "slow" | "slow_rescue" | "prefill",
     signal: AbortSignal,
     callState: CallMetricsState,
     maxTokensOverride?: number,
@@ -3184,6 +3185,7 @@ export class LiveModelClient implements LiveModel {
     const turnInput = messagesToPlannerTurnInput(
       messages,
       gear,
+      this.#getCoordinateSpace(),
       this.#params,
       (usage: ModelTurnUsage) => {
         if (usage.ttftMs !== undefined && !recordedTtft) {
@@ -3210,7 +3212,7 @@ export class LiveModelClient implements LiveModel {
       maxTokensOverride,
     );
 
-    if (gear === "slow") {
+    if (gear === "slow" || gear === "slow_rescue") {
       let collected = "";
       for await (const delta of adapter.planStream(turnInput, signal)) {
         signal.throwIfAborted();

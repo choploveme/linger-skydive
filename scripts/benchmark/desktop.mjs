@@ -431,7 +431,7 @@ export async function runDesktopSmoke() {
     model: "smoke-v1",
     supportsVision: true,
     async *planStream(input) {
-      if (input.enableThinking) {
+      if (input.purpose === "slow_json") {
         reviews += 1;
         yield '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}\n';
         return;

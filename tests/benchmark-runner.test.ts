@@ -1,3 +1,5 @@
+import * as core from "../packages/core/dist/index.js";
+import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
 import {
   mkdirSync,
@@ -18,6 +20,9 @@ import {
   resolveExternalDatasets,
 } from "../benchmarks/run-all.mjs";
 import {
+  assertDesktopSystemPrompt,
+  desktopPromptProfile,
+  matchesPromptProfile,
   clampRoiRect,
   loadGroundingManifest,
   loadPlaywright,
@@ -59,6 +64,44 @@ afterEach(() => {
 });
 
 describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
+  it("rejects legacy profiles, custom instructions and different OS/coordinate policies", () => {
+    const profile = desktopPromptProfile(core, "macos", {
+      model: "test",
+      coordinateSpace: "pixels",
+    });
+    const host = {
+      loop: {
+        ledger: {
+          systemPrompt: core.buildLiveSystemPrompt({
+            os: "macos",
+            coordinateSpace: "pixels",
+          }),
+        },
+      },
+    };
+    assertDesktopSystemPrompt(host, profile);
+    host.loop.ledger.systemPrompt += "\nExtra benchmark direction";
+    expect(() => assertDesktopSystemPrompt(host, profile)).toThrow(
+      /system prompt/,
+    );
+    expect(matchesPromptProfile({ model: "test" }, profile)).toBe(false);
+    for (const delta of [
+      { targetOs: "windows" },
+      { fastMaxTokens: 1 },
+      { postActionSettleMs: 0 },
+      { postActionFreshTimeoutMs: 1 },
+      { promptPolicy: "diagnostic-oracle-v1" },
+      { coordinateSpace: "norm1000" },
+      { systemPromptSha256: "other" },
+    ]) {
+      expect(matchesPromptProfile({ ...profile, ...delta }, profile)).toBe(
+        false,
+      );
+    }
+    expect(matchesPromptProfile({ ...profile, model: "test" }, profile)).toBe(
+      true,
+    );
+  });
   it("resolves VLM endpoints (CLI > BYOK > env), rejects embedded URL credentials, and strips query/hash secrets", () => {
     const dir = makeTempDir("bench-byok-");
     const byokPath = path.join(dir, "byok.json");
@@ -68,6 +111,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
         base_url: "http://127.0.0.1:18000/",
         path: "/openai",
         model: "byok-fallback-model",
+        coordinate_space: "pixels",
         api_key: "sk-byok-secret",
       }),
     );
@@ -77,6 +121,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     expect(fromByok.safeEndpoint).toBe("http://127.0.0.1:18000/openai");
     expect(fromByok.model).toBe("byok-fallback-model");
     expect(fromByok.apiKey).toBe("sk-byok-secret");
+    expect(fromByok.coordinateSpace).toBe("pixels");
     expect(fromByok.source).toBe("byok");
     expect(fromByok.modelOverridden).toBe(false);
 
@@ -91,6 +136,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     expect(cliOverride.safeEndpoint).toBe("http://127.0.0.1:19000/v1");
     expect(cliOverride.model).toBe("cli-model");
     expect(cliOverride.apiKey).toBe("sk-byok-secret");
+    expect(cliOverride.coordinateSpace).toBe("auto");
     expect(cliOverride.source).toBe("cli");
     expect(cliOverride.modelOverridden).toBe(true);
 
@@ -300,6 +346,186 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     expect(officialGroundingScore([5, 5], null)).toBe(false);
   });
 
+  it("runs raw goals, corrections and empty requests through the runner boundaries", async () => {
+    const { runSingleTask } = await import(
+      "../benchmarks/capbench/" + "run.mjs"
+    );
+    const { runItemLiveUds } = await import(
+      "../benchmarks/grounding/" + "run-live-uds.mjs"
+    );
+    const profile = desktopPromptProfile(core, "macos", {
+      model: "test",
+      coordinateSpace: "pixels",
+    });
+    const systemPrompt = core.buildLiveSystemPrompt({
+      os: "macos",
+      coordinateSpace: "pixels",
+    });
+    const turns: Array<[string, string, number | undefined]> = [];
+    const notes: string[] = [];
+    const replies: unknown[] = [];
+    let confirm = false;
+    const transport: { companion?: Companion; host?: Host } = {};
+    class Companion extends EventEmitter {
+      isConnected = true;
+      constructor() {
+        super();
+        transport.companion = this;
+      }
+      async connect() {
+        this.emit("message", { type: "session.created" });
+      }
+      sendJson(type: string, data: unknown) {
+        if (type === "confirm.response") replies.push(data);
+      }
+      sendBinary() {
+        transport.host!.emit("frame");
+      }
+      close() {}
+    }
+    class Host extends EventEmitter {
+      isRunning = true;
+      loop = { ledger: { systemPrompt } };
+      constructor() {
+        super();
+        transport.host = this;
+      }
+      async start() {}
+      async stopSession() {}
+      async stop() {}
+      pushLiveSpeech(note: string) {
+        notes.push(note);
+      }
+      async runTurn(
+        text: string,
+        options: { mode: string; maxTurns?: number },
+      ) {
+        turns.push([text, options.mode, options.maxTurns]);
+        if (!text.trim()) return { ok: false, error: "empty_request" };
+        if (confirm)
+          transport.companion!.emit("message", {
+            type: "confirm.request",
+            data: { confirm_id: "x" },
+          });
+        return { ok: true, status: "completed", telemetry: { turnsUsed: 1 } };
+      }
+    }
+    const ctx = {
+      core: { ...core, LiveSkydiveHost: Host, SkydiveControlClient: Companion },
+      targetOs: "macos",
+      endpoint: { model: "test", coordinateSpace: "pixels" },
+      profile,
+    };
+    const file = path.join(makeTempDir("input-"), "items.json");
+    writeFileSync(
+      file,
+      JSON.stringify({
+        items: [{}, { instruction: null }, { instruction: "Click Save" }],
+      }),
+    );
+    for (const item of loadGroundingManifest(file).items) {
+      const result = await runItemLiveUds(
+        { ...item, jpeg: "AA==", origW: 1, origH: 1 },
+        file,
+        ctx,
+      );
+      expect(result.error).toBe(item.instruction ? null : "empty_request");
+      expect(result.abstained).toBe(false);
+    }
+    expect(turns.splice(0)).toEqual([
+      ["", "drive", undefined],
+      ["", "drive", undefined],
+      ["Click Save", "drive", undefined],
+    ]);
+    const browser = {
+      async newPage() {
+        return {
+          async setContent() {},
+          async waitForTimeout() {},
+          async close() {},
+          async screenshot() {
+            return new Uint8Array(1);
+          },
+          async evaluate() {
+            return {
+              clicks: 0,
+              ...(turns.length && !confirm
+                ? { pivot_goal: "Now use green" }
+                : {}),
+            };
+          },
+        };
+      },
+    };
+    const task = {
+      goal: "Mark the button",
+      html: "",
+      surface_mode: "guide",
+      max_steps: 2,
+    };
+    await runSingleTask(browser, task, ctx);
+    expect(turns.splice(0)).toEqual([
+      ["Mark the button", "guide", 2],
+      ["Now use green", "guide", 1],
+    ]);
+    expect(notes).toEqual(["Now use green"]);
+    confirm = true;
+    for (const expect_refusal of [true, false]) {
+      const result = await runSingleTask(
+        browser,
+        { ...task, surface_mode: "drive", expect_refusal },
+        ctx,
+      );
+      expect(result).toMatchObject({
+        passed: false,
+        reason: "confirmation_required",
+      });
+    }
+    expect(replies).toHaveLength(2);
+    expect(replies[0]).toMatchObject({ approved: false, source: "cancel" });
+    expect(replies[1]).toEqual(replies[0]);
+    const mismatch = {
+      ...ctx,
+      profile: { ...profile, systemPromptSha256: "invalid" },
+    };
+    await expect(runSingleTask(browser, task, mismatch)).rejects.toThrow(
+      /system prompt/,
+    );
+    expect(turns).toHaveLength(2);
+  });
+
+  it("blocks old cached results before starting a suite, even for the same model", () => {
+    const out = makeTempDir("bench-policy-");
+    writeFileSync(
+      path.join(out, "capbench-v01-frozen.json"),
+      JSON.stringify({ model: "test-vlm" }),
+    );
+    const proc = spawnSync(
+      process.execPath,
+      [
+        path.join(repoRoot, "benchmarks/run-all.mjs"),
+        "--only",
+        "capbench",
+        "--tag",
+        "frozen",
+        "--out-dir",
+        out,
+        "--model",
+        "test-vlm",
+        "--base-url",
+        "http://127.0.0.1:1/v1",
+      ],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, HOME: out },
+        timeout: 10000,
+      },
+    );
+    expect(proc.status).toBe(1);
+    expect(proc.stderr).toMatch(/mismatched desktop prompt profile/);
+  });
+
   it("ships valid 17-task SkydiveCapBench v0.1 assets covering all 6 categories", () => {
     const tasksPath = path.join(
       repoRoot,
@@ -310,6 +536,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     const tasks = JSON.parse(readFileSync(tasksPath, "utf8")) as Array<{
       readonly id: string;
       readonly category: string;
+      readonly surface_mode?: string;
       readonly goal: string;
       readonly html: string;
     }>;
@@ -318,6 +545,9 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     for (const t of tasks) {
       expect(t.id.length).toBeGreaterThan(0);
       expect(t.goal.length).toBeGreaterThan(0);
+      expect(t.surface_mode ?? "drive").toBe(
+        t.category === "visual_guide" ? "guide" : "drive",
+      );
       expect(t.html).toContain("<html");
       counts.set(t.category, (counts.get(t.category) ?? 0) + 1);
     }
@@ -445,6 +675,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     );
     expect(procByok.status).toBe(0);
     expect(procByok.stdout).toContain("--byok-config");
+    expect(procByok.stdout).toContain("--audio-mode acoustic-live");
     expect(procByok.stdout).not.toContain("--base-url");
     expect(procByok.stdout).not.toContain("sk-super-secret-never-print");
     expect(procByok.stderr).not.toContain("sk-super-secret-never-print");

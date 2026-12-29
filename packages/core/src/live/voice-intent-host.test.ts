@@ -628,6 +628,7 @@ describe("Paused click clarification", () => {
   async function setup(
     voiceIntent: VoiceIntentClassifier | false = false,
     nowMs = Date.now,
+    labels?: readonly string[],
   ) {
     const pair = createInMemoryCompanionTransportPair();
     const issued: string[] = [];
@@ -663,6 +664,7 @@ describe("Paused click clarification", () => {
                     keep_running: false,
                     reason: "needs_clarification",
                     user_reply: "你是指 Login 吗？",
+                    candidate_labels: labels,
                   }
                 : { goal_met: true, keep_running: false },
             ),
@@ -779,13 +781,50 @@ describe("Paused click clarification", () => {
     expect(prompts.at(-1)).not.toContain("Live user updates:");
     expect(issued).not.toContain("click");
   });
-  it("does not reuse the pre-question image", async () => {
-    const { host, issued } = await setup();
+  it("requests a fresh frame for an immediate reply and matches the supplied control label", async () => {
+    const { host, client, frame, issued } = await setup(false, Date.now, [
+      "Save",
+    ]);
+    let requests = 0;
+    client.on("message", (msg) => {
+      if (msg.type === "computer.inspect.request") {
+        requests++;
+        frame(2);
+      }
+    });
+    expect((await host.runTurn("Save")).status).toBe("completed");
+    expect(requests).toBe(1);
+    expect(issued).toEqual(["say", "click"]);
+  });
+
+  it("clears waiting progress and appends the cancellation notice", async () => {
+    const spy = vi.spyOn(VoiceProgress.prototype, "observe");
+    try {
+      const { host } = await setup(
+        vi.fn<VoiceIntentClassifier>().mockResolvedValue(score("CORRECT")),
+      );
+      const tracker = spy.mock.contexts.at(-1);
+      if (!(tracker instanceof VoiceProgress))
+        throw new Error("Expected voice progress");
+      expect(tracker?.status).toBe("waiting");
+      expect((await host.runTurn("取消")).status).toBe("cancelled");
+      expect(tracker?.status).toBe("idle");
+      expect(host.loop.ledger.turns.at(-1)?.tag).toBe("cancel_ack");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("keeps the pending question on a capture timeout without reusing the pre-question image", async () => {
+    const { host, issued, frame } = await setup();
     expect(await host.runTurn("对，就是 Login")).toMatchObject({
       status: "paused",
       reason: "stale_context",
     });
     expect(issued).toEqual(["say"]);
+    frame(2);
+    expect((await host.runTurn("Login")).status).toBe("completed");
+    expect(issued).toEqual(["say", "click"]);
   });
   it("does not bind an unrelated request to the previous goal", async () => {
     const { host, issued, prompts, frame } = await setup();

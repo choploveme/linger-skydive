@@ -254,7 +254,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
   });
 
   it("distinguishes direct single-target SlowPlans from multi-step prerequisite SlowPlans and restores Turn-2 1:1 ROI zoom", async () => {
-    const groundingGoal = "Click the Contacts icon on Android";
+    const groundingGoal = "Open contacts of the android machine";
 
     // Direct single-target SlowPlans MUST allow Stage-2 1:1 ROI zoom when SlowGear did not run roi_zoom.
     for (const plan of [
@@ -517,8 +517,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
         isSpeculative: false,
         hasPriorTaskActions: false,
         hasActivePlan: false,
-        targetGoal:
-          "Single-screen check.\nTarget request: Drag the white right margin marker to the right",
+        targetGoal: "Drag the white right margin marker to the right",
       }),
     ).toBe(true);
     // Free-text drag goals MUST NOT trigger click-oriented 2x2 Quadrant Rescue!
@@ -621,9 +620,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
         },
       });
 
-      await loop.submitTask(
-        "Single-screen check.\nTarget request: Drag the white right margin marker to the right",
-      );
+      await loop.submitTask("Drag the white right margin marker to the right");
       return { prompts, dispatched, inspectCalls };
     };
 
@@ -739,7 +736,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
     // 2) slowReflectTurn emits downscale pre-absent guidance without leaking pixel dims in norm1000 mode, and omits it on native 1280x720.
     const reflect4kNorm = slowReflectTurn({
       ts: 1_700_000_000_000,
-      goal: "Target request: fire icon",
+      goal: "fire icon",
       step: 1,
       maxSteps: 3,
       executed: [],
@@ -761,7 +758,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
 
     const reflectNative1280 = slowReflectTurn({
       ts: 1_700_000_000_000,
-      goal: "Target request: fire icon",
+      goal: "fire icon",
       step: 1,
       maxSteps: 3,
       executed: [],
@@ -823,7 +820,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
         },
       });
       const out = await slow.reflect({
-        goal: "Target request: printer icon",
+        goal: "printer icon",
         step: 1,
         maxSteps: 3,
         executed: [],
@@ -963,9 +960,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
         reflectMode: "smart",
       },
     });
-    const vetoRes = await vetoLoop.submitTask(
-      "Click the Python interpreter selector",
-    );
+    const vetoRes = await vetoLoop.submitTask("change python interpreter");
     expect(vetoRes.status).toBe("completed");
     expect(slowInputs[0]).toContain("explicitly returned noop");
     expect(slowInputs[0]).toContain("(905, 925)");
@@ -1042,7 +1037,7 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
         reflectMode: "smart",
       },
     });
-    await sayLoop.submitTask("Click the AutoSave toggle");
+    await sayLoop.submitTask("turn on autosave");
     expect(sayOnlySlowCalls).toBeGreaterThanOrEqual(1);
     expect(sayOnlyDispatched.some((c) => c.verb === "click")).toBe(true);
 

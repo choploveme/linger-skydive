@@ -6,8 +6,8 @@
 import { DEFAULT_FULL_DUPLEX_TUNING as T } from "../engine/full-duplex-tuning.js";
 
 export interface LiveParams {
-  /** Optional fixed AX labels in the Fast prompt, independent of actuation. */
-  readonly fastAxHints: boolean;
+  /** Auto follows negotiated table delivery, including after a reconnect. */
+  readonly fastAxHints: boolean | "auto";
   /** Negotiate demand-driven tables with macOS drive companions. */
   readonly macosAxOnDemand: boolean;
   readonly fastMaxTokens: number;
@@ -17,6 +17,8 @@ export interface LiveParams {
   readonly slowReasoningEffort: "low";
   readonly reflectMode: "smart" | "always";
   readonly maxStepsPerTask: number;
+  /** Optional external cutoff for a bounded observation. Never raises the task budget. */
+  readonly executionStepLimit?: number | null;
   readonly fastBurstMaxSteps: number;
   /** Max executable action lines dispatched within a single Fast turn. */
   readonly fastTurnMaxActions: number;
@@ -127,9 +129,8 @@ export interface LiveParams {
 }
 
 export const LIVE_PARAMS: LiveParams = Object.freeze({
-  fastAxHints: true,
-  // Roll out only to pilots until native redaction and IPC cost are verified.
-  macosAxOnDemand: false,
+  fastAxHints: "auto",
+  macosAxOnDemand: true,
   fastMaxTokens: T.actionMaxTokens,
   fastTemperature: T.fastTemperature,
   slowMaxTokens: T.reflectMaxTokens,
@@ -137,6 +138,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   slowReasoningEffort: "low",
   reflectMode: "smart",
   maxStepsPerTask: T.maxStepsPerTask,
+  executionStepLimit: null,
   fastBurstMaxSteps: T.fastBurstMaxSteps,
   fastTurnMaxActions: 1,
   fastMaxCoalescedClicks: 6,
@@ -219,18 +221,26 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   receiptTimeoutMs: T.receiptTimeoutMs,
 });
 
+export function validateExecutionLimit(limit: number | null | undefined): void {
+  if (limit != null && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw new RangeError("executionStepLimit must be a positive integer");
+  }
+}
+
 /** Read rollout flags at construction. Existing sessions keep their policy. */
 export function resolveLiveParams(overrides?: Partial<LiveParams>): LiveParams {
+  validateExecutionLimit(overrides?.executionStepLimit);
   const defined = Object.entries(overrides ?? {}).filter(
     ([, v]) => v !== undefined,
   );
-  const macosAxOnDemand =
-    overrides?.macosAxOnDemand ?? process.env.SKYDIVE_AX_ON_DEMAND === "1";
+  const demand = process.env.SKYDIVE_AX_ON_DEMAND;
   const hints = process.env.SKYDIVE_FAST_AX_HINTS;
   return Object.freeze({
     ...LIVE_PARAMS,
-    macosAxOnDemand,
-    fastAxHints: hints === "1" || (hints !== "0" && !macosAxOnDemand),
+    macosAxOnDemand:
+      demand === undefined ? LIVE_PARAMS.macosAxOnDemand : demand !== "0",
+    fastAxHints:
+      hints === "1" || hints === "0" ? hints === "1" : LIVE_PARAMS.fastAxHints,
     ...(Object.fromEntries(defined) as Partial<LiveParams>),
   });
 }

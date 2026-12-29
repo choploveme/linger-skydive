@@ -531,6 +531,7 @@ export function afterSlowTurn(input: {
   readonly step: number;
   readonly maxSteps: number;
   readonly plan: string;
+  readonly candidate?: readonly [number, number];
   readonly msSinceLastAction?: number;
   readonly thinkFrames?: readonly FrameDims[];
   readonly mouseHeld?: boolean;
@@ -577,6 +578,13 @@ export function afterSlowTurn(input: {
   }
   lines.push(...liveNotesBlock(input.liveNotes ?? []));
   lines.push(`Follow Arbiter next_plan: ${input.plan}`);
+  if (input.candidate) {
+    lines.push(
+      "Candidate location (" +
+        input.candidate.join(", ") +
+        "). Verify identity and permission on the latest screen before acting.",
+    );
+  }
   if (input.recalled) {
     lines.push("Recalled timeline excerpts:", input.recalled);
   }
@@ -711,7 +719,7 @@ export function slowReflectTurn(
   }
   if (input.singleTarget || needsLocationProtocol(input.goal)) {
     lines.push(
-      'Use goal_met=false and optional JSON field reason="target_not_found" for an unseen control. Continue only with a useful search plan. For ambiguity set reason="needs_clarification", keep_running=false and ask in user_reply unless already asked. Respect no-click instructions. A spoken answer alone does not verify a click.',
+      'Use goal_met=false and optional JSON field reason="target_not_found" for an unseen control. Continue only with a useful search plan. For ambiguity set reason="needs_clarification", keep_running=false and ask in user_reply unless already asked. For clarification, include candidate_labels as an array of exact control names offered to the user, or [] if unknown. Respect no-click instructions. A spoken answer alone does not verify a click.',
     );
   }
   if (input.singleTarget) {

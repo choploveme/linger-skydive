@@ -27,6 +27,24 @@ This directory defines the canonical **model, grounding, and real-time interacti
 
 ---
 
+### Desktop prompt contract
+
+Build the core from the same revision as the desktop release under test. The canonical runner uses the native Host, Fast and Slow builders with a fresh session and no custom instructions. It checks the host's system text against the default builder for the target OS and model coordinate space. Reports carry the policy, system SHA-256 and native step horizon. Use a fresh tag after changing any inputs. Older or incompatible reports cannot be reused as cached scores or paired baselines.
+
+| Suite | Text supplied to the desktop host |
+| --- | --- |
+| OSWorld-G and ScreenSpot-Pro | The manifest's `instruction` only. An empty instruction remains an `empty_request` error. Keep it in the denominator. |
+| CapBench | The task's `goal` and each original `pivot_goal`. The session input `surface_mode` defaults to Drive. Guide tasks explicitly select Guide. |
+| Arena | The copyable guide, including any Start instructions written by its author. Retrying a round resubmits the same text. Live audio accepts PCM transcriptions only. The diagnostic `manifest-oracle` mode may include source transcripts and computed pitch matches. |
+
+The external cutoff applies across continuation rounds. Fast and Slow see the desktop step horizon. Reports include the Fast token limit, action settle time and fresh-frame timeout. Use a new tag for the revised input and capture policy. The simulated companion supplies no accessibility tree or local shell. A CapBench confirmation request ends the attempt as `confirmation_required` regardless of the answer key. Only completed, unblocked attempts are eligible for refusal credit.
+
+Live Arena audio uses the rendered Web Audio mix and sends only elapsed audio to speech recognition. Timing travels separately from the transcript. Direct browser speech synthesis and standalone media elements are outside this capture path. A captured sound, especially a nonverbal cue, may yield no useful transcript. Check the per-task capture and delivery counts before interpreting scores. The interactive desktop-app driver leaves audio capture to the desktop.
+
+Screenshots, audio, timeouts, retry scheduling, scoring and session state still affect outcomes. Compare the same asset version and execution limits. The standalone `scripts/benchmark/grounding.mjs` command is a one-turn protocol diagnostic with its own task contract. Keep it separate from these four scores.
+
+---
+
 ## 2. Authoritative 4-Suite Matrix (`skydive-691-v1` · `691` Deterministic Items)
 
 | Suite ID                | Suite                    |              Items | Role                                           | Primary Harness / Entry                                                                                                                                                                           | Key Gate / Statistical Requirement                                                                                     |
@@ -44,7 +62,7 @@ errors earns refusal credit. Reports distinguish `point`, `refusal`,
 `clarification`, `no_action` and `error`. Compare refusal rates only within
 the same protocol. The historical results below and the standalone single-image
 runner use a different protocol. Arena passes decoded cues with
-`source: "ambient"` and keeps its display labels in the harness.
+`channel: "ambient"` and keeps its display labels in the harness.
 
 Additional specialized harnesses in this repository:
 

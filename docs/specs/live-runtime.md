@@ -394,13 +394,26 @@ Review GUI work, escalation, an empty stop, errors, cycle or burst limits and
 direct requests ending in `noop` or a bare `done` with a frame. Pure Q&A and
 successful overlay-only requests normally finish in Fast. Read-only location
 requests cannot dispatch a click. After an unknown click effect, stop the
-batch and permit only read-only verification in this task.
+batch and permit only read-only verification in this task. A single-click
+request suppresses duplicates within the batch. After a successful receipt,
+Slow can request a corrective click on the reviewed screen. An uncertain
+receipt still blocks replay.
+
+A first-turn `target_not_found` escalation for a single control uses focused
+visual review, including the guard against repeated crops. High-resolution
+search results are hints separate from the plan. Fast still verifies the
+final point. After two failed automatic refinements for one goal, a request
+to keep trying pauses with `roi_unverified`. No coarse click is sent.
 
 Use `escalate "target_not_found"` for an unlocated target or
 `escalate "needs_clarification"` for ambiguity. A clarification pauses with
 voice status `waiting`. For up to 30 seconds a named answer can resume a
 pending click request with a new capture. A bare affirmative cannot resume
-it. Cancellation or another task clears the question.
+it. Match candidate labels in full. An open question can accept a new
+control name. If there is no newer image, request an immediate companion
+capture even on a static display. A capture timeout keeps the original
+deadline. Cancellation clears waiting progress and records the cancel
+notice. A new task clears the question.
 
 Proactive `say`-only alerts: skip slow; if the session has user requests, run a
 low-think **watch cleanup** call returning
@@ -435,7 +448,11 @@ idle rollover/prefill (§4); queued speculative partial re-submitted.
 JSON with aliases accepted (`need_continue`→`should_continue`,
 `next_step`→`next_action_plan`); fences stripped; first valid decision parsed.
 Optional `reason` values are `target_not_found` and `needs_clarification`.
-The latter always stops. Retry invalid Slow output once, then pause with
+The latter always stops. The optional `candidate_labels` array carries the
+exact control names offered in the question. Adapter-backed reviews use
+`purpose: "slow_json"` for both visual and text-only decisions. The adapter
+forwards raw JSON to the same parser as HTTP. Retry invalid Slow output once,
+then pause with
 `invalid_slow_decision`. A Fast DSL line is not a Slow decision.
 
 ### 10.2 Tool rounds (≤ 12)

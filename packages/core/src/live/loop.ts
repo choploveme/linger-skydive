@@ -10,6 +10,7 @@
  */
 import {
   goalRequirement,
+  askForControl,
   isClickVerb,
   locationIssue,
   reviewDecision,
@@ -57,7 +58,6 @@ import {
   DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE,
   detectTargetPatchSwap,
   downscaleJpegWithDimensions,
-  extractRoiTargetObjective,
   formatMotionKinematicsNote,
   isRoiPointClick,
   isSingleTargetClickGoal,
@@ -82,7 +82,12 @@ import {
   type LedgerAppendOptions,
   type LedgerImage,
 } from "./ledger.js";
-import { clampWaitMs, resolveLiveParams, type LiveParams } from "./params.js";
+import {
+  clampWaitMs,
+  resolveLiveParams,
+  validateExecutionLimit,
+  type LiveParams,
+} from "./params.js";
 import {
   MODE_FAST,
   afterSlowTurn,
@@ -133,6 +138,8 @@ import type {
 } from "./types.js";
 
 export interface LivePushUpdate {
+  /** Called when the next Fast message takes this speech note. */
+  readonly onSpeechConsumed?: () => void;
   readonly speech?: string;
   readonly wakeWait?: boolean;
   readonly preempt?: boolean;
@@ -185,6 +192,7 @@ export interface LiveLoopOptions {
   readonly executor: LiveExecutor;
   readonly frames: LiveFrameSource;
   readonly observations?: LoopObservations;
+  readonly onDemandAx?: () => boolean;
   readonly os?: LiveTargetOs;
   readonly customInstructions?: string;
   readonly systemPrompt?: string;
@@ -649,7 +657,8 @@ export class LiveLoop {
   #hasUserRequests = false;
 
   #liveFrames: LiveFrame[] = [];
-  #liveNotes: string[] = [];
+  #liveNotes: Array<{ text: string; consumed?: () => void }> = [];
+  #acceptingSpeech = false;
   #pendingBackgroundNotes: string[] = [];
   #goalAmendments: Array<{ readonly text: string; readonly ts: number }> = [];
   #hasPendingLiveSpeech = false;
@@ -698,6 +707,7 @@ export class LiveLoop {
   readonly #onSoftPauseAutoResume: (() => void) | undefined;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
   readonly #getMode: () => SkydiveMode;
+  readonly #onDemandAx: () => boolean;
   readonly #assessSpeculativeClick:
     | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
     | undefined;
@@ -753,6 +763,7 @@ export class LiveLoop {
     this.#onSoftPauseAutoResume = options.onSoftPauseAutoResume;
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
     this.#getMode = options.getMode ?? (() => "drive");
+    this.#onDemandAx = options.onDemandAx ?? (() => false);
     this.#assessSpeculativeClick = options.assessSpeculativeClick;
     this.#inspectRoi = options.inspectRoi;
     this.#customHasHighConfidenceAxHit = options.hasHighConfidenceAxHit;
@@ -976,6 +987,10 @@ export class LiveLoop {
     this.#slowGear.setTokenBudgetGuard(guard);
   }
 
+  get acceptsLiveSpeech(): boolean {
+    return this.#acceptingSpeech && this.#state === "running";
+  }
+
   get state(): LiveLoopState {
     return this.#state;
   }
@@ -1179,7 +1194,7 @@ export class LiveLoop {
     return release;
   }
 
-  #recordFrameForOnsetAnchor(frame: LiveFrame | undefined): void {
+  recordFrameForOnsetAnchor(frame: LiveFrame | undefined): void {
     if (!frame) return;
     const isSecure = frame.secureInput === true;
     this.#latestAnchorFrameSecure = isSecure;
@@ -1206,6 +1221,7 @@ export class LiveLoop {
       }
     }
     if (isSecure) {
+      this.#recentFrameSeqByCompanionSeq.clear();
       this.#onsetAnchorTracker.reset();
       this.#activeOnsetAnchor = undefined;
       return;
@@ -1225,7 +1241,7 @@ export class LiveLoop {
     ) {
       return note;
     }
-    const cleanCue = note.trim().slice(0, 140);
+    const cleanCue = note.slice(0, 140);
     const stripped = stripVoiceFillers(cleanCue);
     const substantiveCue = stripped.replace(
       /[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a—_()[\]-]/gu,
@@ -1252,14 +1268,12 @@ export class LiveLoop {
       anchorCompanionSeq > 0
     ) {
       const mapped = this.#recentFrameSeqByCompanionSeq.get(anchorCompanionSeq);
-      if (mapped?.secureInput === true) {
-        return note;
-      }
-      if (mapped) {
-        resolvedSeq = mapped.seq;
-        matchedCompanionSeq = anchorCompanionSeq;
-        deltaMs = Math.max(0, Math.round(effectiveOnsetMs - mapped.ts));
-      }
+      // A missing explicit reference cannot be replaced with a nearby
+      // frame from another round or from before a privacy boundary.
+      if (!mapped || mapped.secureInput) return note;
+      resolvedSeq = mapped.seq;
+      matchedCompanionSeq = anchorCompanionSeq;
+      deltaMs = Math.max(0, Math.round(effectiveOnsetMs - mapped.ts));
     }
     if (resolvedSeq === undefined) {
       const locked = this.#onsetAnchorTracker.markSpeechOnset(effectiveOnsetMs);
@@ -1328,7 +1342,7 @@ export class LiveLoop {
   pushLive(update: LivePushUpdate): void {
     if (this.#closed) return;
     if (update.frame !== undefined) {
-      this.#recordFrameForOnsetAnchor(update.frame);
+      this.recordFrameForOnsetAnchor(update.frame);
     }
     if (update.speech !== undefined) {
       const rawNote = update.speech.trim();
@@ -1345,8 +1359,13 @@ export class LiveLoop {
           : rawNote;
       if (note.length > 0) {
         const prev = this.#liveNotes[this.#liveNotes.length - 1];
-        if (prev !== note) {
-          this.#liveNotes.push(note);
+        if (prev?.text !== note || update.onSpeechConsumed) {
+          this.#liveNotes.push({
+            text: note,
+            ...(update.onSpeechConsumed
+              ? { consumed: update.onSpeechConsumed }
+              : {}),
+          });
           if (this.#liveNotes.length > this.#params.liveNoteCap) {
             this.#liveNotes.splice(
               0,
@@ -1394,7 +1413,7 @@ export class LiveLoop {
       }
       if (typeof update.ratio === "number" && update.ratio > 0) {
         const ratioNote = `Live screen changed (${(update.ratio * 100).toFixed(1)}%, seq=${String(frame.seq)})`;
-        this.#liveNotes.push(ratioNote);
+        this.#liveNotes.push({ text: ratioNote });
         if (this.#liveNotes.length > this.#params.liveNoteCap) {
           this.#liveNotes.splice(
             0,
@@ -1516,7 +1535,9 @@ export class LiveLoop {
   async submitTask(
     text: string,
     source: LiveTaskSource = "text",
+    maxTurns?: number,
   ): Promise<LiveTaskCompletedEvent> {
+    validateExecutionLimit(maxTurns);
     if (this.#closed) {
       return this.#syntheticCompletion("task", "cancelled", "closed");
     }
@@ -1578,6 +1599,7 @@ export class LiveLoop {
       kind: "task",
       text: trimmed,
       source,
+      ...(maxTurns !== undefined ? { maxTurns } : {}),
     });
   }
 
@@ -1694,6 +1716,9 @@ export class LiveLoop {
   }
 
   clearObservations(): void {
+    this.#activeOnsetAnchor = undefined;
+    this.#onsetAnchorTracker.reset();
+    this.#recentFrameSeqByCompanionSeq.clear();
     this.#observations?.clear();
     this.clearVisionFrames();
     this.#lastCommittedFrame = undefined;
@@ -2124,6 +2149,7 @@ export class LiveLoop {
     readonly source?: LiveTaskSource;
     readonly watchFrame?: LiveFrame;
     readonly watchRatio?: number;
+    readonly maxTurns?: number;
   }): Promise<LiveTaskCompletedEvent> {
     const taskId = this.#nextTaskId();
     const ac = new AbortController();
@@ -2157,6 +2183,7 @@ export class LiveLoop {
       readonly source?: LiveTaskSource;
       readonly watchFrame?: LiveFrame;
       readonly watchRatio?: number;
+      readonly maxTurns?: number;
     },
   ): Promise<LiveTaskCompletedEvent> {
     const { taskId, kind } = handle;
@@ -2177,6 +2204,7 @@ export class LiveLoop {
     this.#goalAmendments = [];
     this.#lastLiveFrameAt = Number.NEGATIVE_INFINITY;
 
+    this.#acceptingSpeech = kind === "task";
     this.#emit({
       type: "task.started",
       taskId,
@@ -2209,6 +2237,7 @@ export class LiveLoop {
     let hadActiveMotion: boolean | undefined;
     let hadGuiAttempt: boolean | undefined;
     let effectiveGoal: string | undefined;
+    let candidateLabels: readonly string[] | undefined;
 
     this.#executor.beginTask();
     try {
@@ -2272,6 +2301,7 @@ export class LiveLoop {
             initial.frame,
             initial.alreadyAttachedInLedger,
             startedAt,
+            input.maxTurns,
             (at) => {
               firstActionMs ??= Math.max(0, at - startedAt);
             },
@@ -2290,6 +2320,7 @@ export class LiveLoop {
           hadActiveMotion = outcome.hadActiveMotion;
           hadGuiAttempt = outcome.hadGuiAttempt;
           effectiveGoal = outcome.effectiveGoal;
+          candidateLabels = outcome.candidateLabels;
         }
       }
     } catch (err) {
@@ -2304,6 +2335,7 @@ export class LiveLoop {
         finishReason = err instanceof Error ? err.message : "loop_error";
       }
     } finally {
+      this.#acceptingSpeech = false;
       try {
         await this.#executor.releaseAll();
       } catch {
@@ -2409,6 +2441,7 @@ export class LiveLoop {
       ...(hadActiveMotion !== undefined ? { hadActiveMotion } : {}),
       ...(hadGuiAttempt !== undefined ? { hadGuiAttempt } : {}),
       ...(effectiveGoal !== undefined ? { effectiveGoal } : {}),
+      ...(candidateLabels ? { candidateLabels } : {}),
     };
     this.#emit(completed);
     this.#logger?.info("skydive.live.task_finished", {
@@ -2748,6 +2781,7 @@ export class LiveLoop {
     initialFrame: LiveFrame | undefined,
     initialAlreadyAttached: boolean,
     taskStartedAt: number,
+    maxTurns: number | undefined,
     onFirstAction: (atMs: number) => void,
     onStepProgress?: (step: number, ttftMs?: number) => void,
   ): Promise<{
@@ -2759,11 +2793,25 @@ export class LiveLoop {
     hadActiveMotion?: boolean;
     hadGuiAttempt?: boolean;
     effectiveGoal?: string;
+    candidateLabels?: readonly string[];
   }> {
     const signal = handle.abortController.signal;
+    // An external cutoff ends observation without changing the session's
+    // step horizon in the native Fast and Slow messages.
     const maxSteps = this.#params.maxStepsPerTask;
+    const stepLimit = Math.min(
+      maxSteps,
+      this.#params.executionStepLimit ?? maxSteps,
+      maxTurns ?? maxSteps,
+    );
     const maxBurst = this.#params.fastBurstMaxSteps;
     const explicitRepeat = isExplicitRepeatRequest(goal);
+    const singleClickOnly =
+      !explicitRepeat &&
+      isSingleTargetClickGoal(goal.split(" | Live user updates:")[0]) &&
+      goalRequirement(goal) === "click" &&
+      (goal.includes(" | Live user updates:") ||
+        /\bonce\b|点(?:击)?一次|点一下/iu.test(goal));
     const cycleWindow = new SignatureWindow(this.#params.cycleWindow);
     const nearClickWindow = new NearPointClickWindow();
     const staticNoProgressCap = Math.max(
@@ -2804,7 +2852,7 @@ export class LiveLoop {
     const burstActionSignatures: string[] = [];
     const recentBurstSignatures: string[] = [];
     const reportedSteps = (): number => Math.max(step, turnIndex > 0 ? 1 : 0);
-    this.#recordFrameForOnsetAnchor(initialFrame);
+    this.recordFrameForOnsetAnchor(initialFrame);
     let firstStepTtftMs: number | undefined;
     const standaloneInstantGoal = matchStandaloneInstantCommand(goal, this.#os);
 
@@ -2870,7 +2918,10 @@ export class LiveLoop {
     let taskHadReply = false;
     let lastReply: string | undefined;
     let clickReceiptGoal: string | undefined;
-    let rejectedRoiGoal: string | undefined;
+    let rejectedRoi: { goal: string; attempts: number } | undefined;
+    let searchHint:
+      | { goal: string; seq: number; point: readonly [number, number] }
+      | undefined;
     let clickEffectUnknown = false;
     let successfulGuiGoal: string | undefined;
     let taskHadAnyError = false;
@@ -2903,7 +2954,7 @@ export class LiveLoop {
             .join(" -> ")}`;
     };
 
-    while (step < maxSteps && !signal.aborted) {
+    while (step < stepLimit && !signal.aborted) {
       if (!this.#tokenBudgetGuard.checkBudget().allowed) {
         return {
           steps: reportedSteps(),
@@ -2992,6 +3043,14 @@ export class LiveLoop {
       const stepTs = this.#clock();
       const drainedNotes = this.#drainLiveNotes();
       const effectiveGoal = resolveEffectiveGoal();
+      const candidatePoint =
+        justReflected &&
+        searchHint?.goal === effectiveGoal &&
+        searchHint.seq === currentFrame?.seq
+          ? searchHint.point
+          : undefined;
+      searchHint = undefined;
+      if (rejectedRoi?.goal !== effectiveGoal) rejectedRoi = undefined;
       const continuationGoal = resolveContinuationGoal();
       const msSinceLastAction = this.msSinceLastAction;
       const baseFrameDims =
@@ -3087,6 +3146,7 @@ export class LiveLoop {
           step,
           maxSteps,
           plan: activePlan ?? "",
+          ...(candidatePoint ? { candidate: candidatePoint } : {}),
           ...(msSinceLastAction !== undefined ? { msSinceLastAction } : {}),
           thinkFrames: thinkDims,
           ...(executorIsMouseHeld ? { mouseHeld: true } : {}),
@@ -3227,17 +3287,13 @@ export class LiveLoop {
         speculative: false,
         targetGoal: effectiveGoal,
         hasPriorTaskActions: taskHadAnyGuiAction,
-        // A plan by itself does not independently verify a rejected point.
+        // A search hint or a rejected point still requires native verification.
         hasActivePlan:
+          !candidatePoint &&
           activePlan !== undefined &&
-          rejectedRoiGoal !== effectiveGoal &&
+          !rejectedRoi &&
           !isSingleTargetSlowGroundingPlan(activePlan, effectiveGoal),
-        singleClickOnly:
-          !explicitRepeat &&
-          isSingleTargetClickGoal(goal.split(" | Live user updates:")[0]) &&
-          goalRequirement(goal) === "click" &&
-          (goal.includes(" | Live user updates:") ||
-            /\bonce\b|点(?:击)?一次|点一下/iu.test(goal)),
+        singleClickOnly,
         clickAlreadyIssued: clickReceiptGoal === effectiveGoal,
         verificationOnly: clickEffectUnknown,
         skipAuto4KRoiZoom: !!control,
@@ -3384,7 +3440,12 @@ export class LiveLoop {
         (r) => isClickVerb(r.command.verb) && hasUnknownEffect(r),
       );
       if (stepRes.roiZoomUsed && stepRes.sawEscalate && !guiResults.length) {
-        rejectedRoiGoal = effectiveGoal;
+        rejectedRoi = {
+          goal: effectiveGoal,
+          attempts: (rejectedRoi?.attempts ?? 0) + 1,
+        };
+      } else if (guiResults.length > 0) {
+        rejectedRoi = undefined;
       }
       const succeededGuiResults = guiResults.filter((r) => r.ok);
       const hasGuiAction = guiResults.length > 0;
@@ -3443,7 +3504,7 @@ export class LiveLoop {
         this.#history.recordFrame(freshAfterSwap, "preflight_abort");
         preflightSwapWarning =
           "Preflight aborted your stale click because the target control changed appearance in-place after the frame you observed. Inspect this newer screenshot; if the requested target disappeared or expired, do NOT click the replacement and emit done.";
-        if (step < maxSteps) {
+        if (step < stepLimit) {
           flushFastStepTiming();
           nextTurnWarnings.push(preflightSwapWarning);
           pendingFrames =
@@ -4242,7 +4303,7 @@ export class LiveLoop {
       }
 
       if (postFrame) {
-        this.#recordFrameForOnsetAnchor(postFrame);
+        this.recordFrameForOnsetAnchor(postFrame);
       }
       // Fast stop conditions (§9.6).
       const liveAudioStreamActive =
@@ -4279,7 +4340,7 @@ export class LiveLoop {
         !stepHadError &&
         this.#executor.isMouseHeld === true &&
         hasActiveMotionAtLatest &&
-        step < maxSteps &&
+        step < stepLimit &&
         realtimePrematureDoneNudges < 2;
       if (suppressRealtimeHeldDone) {
         realtimePrematureDoneNudges += 1;
@@ -4330,7 +4391,7 @@ export class LiveLoop {
         nextTurnWarnings.push(msg);
       }
       const burstCapReached = burst >= maxBurst;
-      const maxStepsReached = step >= maxSteps;
+      const maxStepsReached = step >= stepLimit;
       const stopFast =
         uncertainType ||
         clickEffectUnknown ||
@@ -4468,7 +4529,8 @@ export class LiveLoop {
         return {
           steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
-          status: "completed",
+          status:
+            maxStepsReached && !stepRes.sawDone ? "max_steps" : "completed",
         };
       }
 
@@ -4531,7 +4593,7 @@ export class LiveLoop {
       }
       if (this.#liveNotes.length > 0) {
         slowWarnings.push(
-          `Pending live stream updates arrived: ${this.#liveNotes.join("; ")}`,
+          `Pending live stream updates arrived: ${this.#liveNotes.map((note) => note.text).join("; ")}`,
         );
       }
       if (consecutiveWaitSteps >= 6) {
@@ -4648,7 +4710,9 @@ export class LiveLoop {
         const singleTarget =
           turnIndex === 1 &&
           handle.kind === "task" &&
-          (bareDoneWithoutAction || gaveUpWithNoop) &&
+          (bareDoneWithoutAction ||
+            gaveUpWithNoop ||
+            issue === "target_not_found") &&
           !prematureProgressDone &&
           !explicitRepeat &&
           !stepHadPreempted &&
@@ -4781,7 +4845,6 @@ export class LiveLoop {
         decision: reviewDecision(slowRes.decision, {
           requirement,
           missingClick,
-          noGuiEvidence,
           clickEffectUnknown,
           hadReply: taskHadReply,
           issue,
@@ -4976,8 +5039,8 @@ export class LiveLoop {
         const askForTarget =
           pauseReason === "needs_clarification" && missingClick && !lastReply
             ? /[\u4e00-\u9fff]/u.test(reviewGoal)
-              ? "请说明要点击的控件名称或位置。"
-              : "Which control should I click? Please give its name or location."
+              ? askForControl.zh
+              : askForControl.en
             : undefined;
         const firstCommand = leadingPlanCommand(
           slowRes.decision.nextActionPlan,
@@ -5042,6 +5105,10 @@ export class LiveLoop {
             ? {
                 reason: pauseReason,
                 effectiveGoal: reviewGoal,
+                ...(pauseReason === "needs_clarification" &&
+                slowRes.decision.candidateLabels
+                  ? { candidateLabels: slowRes.decision.candidateLabels }
+                  : {}),
               }
             : {}),
         };
@@ -5108,7 +5175,7 @@ export class LiveLoop {
         return makeStuckOutcome(finalSignal);
       }
 
-      if (step >= maxSteps) {
+      if (step >= stepLimit) {
         return {
           steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
@@ -5116,18 +5183,46 @@ export class LiveLoop {
         };
       }
 
+      // Allow one automatic correction. A failed crop cannot authorize
+      // a coarse click or prove the target is missing from the entire screen.
+      if (
+        rejectedRoi &&
+        rejectedRoi.attempts >= 2 &&
+        rejectedRoi.goal === reviewGoal
+      ) {
+        return {
+          steps: reportedSteps(),
+          status: "paused",
+          reason: "roi_unverified",
+        };
+      }
       activePlan = sanitizeSlowPlanForFastGear(slowRes.decision.nextActionPlan);
       recalledSummary = slowRes.recalledSummary;
       // Keep Slow's concrete correction and verify it at native resolution.
       // A search can supply a hint, never an executable click.
       const searchFrame = thinkFrames.at(-1) ?? slowPostFrame ?? currentFrame;
       const plannedCommand = leadingPlanCommand(activePlan);
+      // Only a continuing review with visual evidence and a fresh action
+      // plan may reopen a click. An uncertain receipt remains non-replayable.
+      if (
+        singleClickOnly &&
+        slowRes.decision.shouldContinue &&
+        !clickEffectUnknown &&
+        clickReceiptGoal === reviewGoal &&
+        searchFrame &&
+        !searchFrame.secureInput &&
+        (plannedCommand
+          ? isRoiPointClick(plannedCommand)
+          : goalRequirement(activePlan) === "click")
+      ) {
+        clickReceiptGoal = undefined;
+      }
       if (
         !quadrantRescueAttempted &&
         !slowRes.usedRoiZoom &&
-        missingClick &&
+        (missingClick || (noGuiEvidence && requirement === "operation")) &&
         (!plannedCommand || !isRoiPointClick(plannedCommand)) &&
-        step < maxSteps &&
+        step < stepLimit &&
         !taskHadAnyGuiAction &&
         !taskHadAnyOverlayAction &&
         !this.#softPaused &&
@@ -5166,10 +5261,11 @@ export class LiveLoop {
           this.#getMode() === "drive" &&
           (this.#frames.latest()?.seq ?? searchFrame.seq) === searchFrame.seq
         ) {
-          activePlan +=
-            " Candidate location (" +
-            candidate.point.join(", ") +
-            "). Verify identity and permission on the latest screen before acting.";
+          searchHint = {
+            goal: reviewGoal,
+            seq: searchFrame.seq,
+            point: candidate.point,
+          };
         }
       }
       if (slowRes.usedRoiZoom === true) {
@@ -5313,8 +5409,12 @@ export class LiveLoop {
 
     if (input.executionFrame)
       this.#executor.freezeActionBasis?.(input.executionFrame);
+    const useHints =
+      this.#params.fastAxHints === "auto"
+        ? !this.#onDemandAx()
+        : this.#params.fastAxHints;
     const axHint =
-      this.#params.fastAxHints &&
+      useHints &&
       input.executionFrame &&
       !input.localCommand &&
       safeFrames.at(-1) === input.executionFrame
@@ -7067,7 +7167,7 @@ export class LiveLoop {
     readonly point?: readonly [number, number];
     readonly budgetExceeded: boolean;
   }> {
-    const objective = extractRoiTargetObjective(rawGoal);
+    const objective = rawGoal.trim();
     const probeCmd = parseLiveCommand("click 500 500");
     if (!objective || !probeCmd) {
       return { budgetExceeded: false };
@@ -7316,7 +7416,7 @@ export class LiveLoop {
     readonly budgetExceeded: boolean;
     readonly vetoedReason?: "zoomout_noop";
   }> {
-    const objective = extractRoiTargetObjective(targetGoal ?? "");
+    const objective = targetGoal?.trim();
     if (!objective) {
       return { issue: "roi_unverified", budgetExceeded: false };
     }
@@ -7837,8 +7937,12 @@ export class LiveLoop {
       );
     }
     if (this.#liveNotes.length > 0) {
-      out.push(...this.#liveNotes);
+      const notes = this.#liveNotes;
       this.#liveNotes = [];
+      for (const note of notes) {
+        out.push(note.text);
+        note.consumed?.();
+      }
     }
     return out;
   }

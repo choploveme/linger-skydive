@@ -1961,7 +1961,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
       model: "fake-slow-vision",
       scriptedLines: (input) => {
         expect(input.frameJpeg).toBeDefined();
-        expect(input.purpose).toBe("read_screen");
+        expect(input.purpose).toBe("slow_json");
         return ['done "verified"'];
       },
     });

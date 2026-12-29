@@ -2,7 +2,7 @@
  * Slow gear verifier/planner, JSON decision parser, bounded read-only tool
  * loop, and proactive watch cleanup (spec §9.7, §10.1–§10.2).
  */
-import { locationIssue } from "./task-policy.js";
+import { locationIssue, candidateLabels } from "./task-policy.js";
 import os from "node:os";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type {
@@ -467,6 +467,7 @@ export function parseSlowDecisionJson(
         ? rawReply.trim()
         : undefined;
     const reason = locationIssue(obj.reason);
+    const labels = candidateLabels(obj.candidate_labels);
     const progressMade = coerceBoolean(obj.progress_made ?? obj.progressMade);
     const stuck = coerceBoolean(obj.stuck ?? obj.is_stuck ?? obj.isStuck);
 
@@ -474,6 +475,7 @@ export function parseSlowDecisionJson(
       taskCompleted: reason ? false : taskCompleted,
       shouldContinue: reason === "needs_clarification" ? false : shouldContinue,
       ...(reason ? { reason } : {}),
+      ...(labels.length ? { candidateLabels: labels } : {}),
       nextActionPlan,
       ...(userReply !== undefined ? { userReply } : {}),
       ...(progressMade !== undefined ? { progressMade } : {}),
@@ -920,6 +922,9 @@ function formatDecisionWireText(
     next_plan: decision.nextActionPlan,
     user_reply: decision.userReply ?? "",
     ...(decision.reason ? { reason: decision.reason } : {}),
+    ...(decision.candidateLabels
+      ? { candidate_labels: decision.candidateLabels }
+      : {}),
     ...(decision.progressMade !== undefined
       ? { progress_made: decision.progressMade }
       : {}),

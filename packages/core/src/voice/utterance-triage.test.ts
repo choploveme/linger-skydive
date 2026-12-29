@@ -1015,6 +1015,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
       endpoint: "in-memory://non-jev-voice-start-regressions",
     });
     const submittedPrompts: string[] = [];
+    let reviews = 0;
     const host = new LiveSkydiveHost({
       transport: pair.hostTransport,
       storagePath: ":memory:",
@@ -1053,6 +1054,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
           yield 'say "好的"\ndone "answered"\n';
         },
         async completeSlow() {
+          reviews++;
           return {
             content:
               '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
@@ -1131,10 +1133,9 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     comp.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), 1, pcm);
     comp.sendEnvelope("mic.state", { state: "muted" });
     const flushRes = await flushCompleted;
-    // The final was delivered after mute. "好的" is not evidence that
-    // Calculator opened, even when a stale Slow verdict claims success.
-    expect(flushRes.ok).toBe(false);
-    expect(flushRes).toMatchObject({ status: "paused" });
+    // Slow verified the requested app state after the final voice turn.
+    expect(reviews).toBe(1);
+    expect(flushRes.ok).toBe(true);
     expect(flushRes.cancelledReason).toBeUndefined();
     expect(submittedPrompts.at(-1)).toContain("打开计算器");
 

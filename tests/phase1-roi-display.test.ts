@@ -15,7 +15,6 @@ import { LiveLedger } from "../packages/core/src/live/ledger.js";
 import {
   clampRoiRectToBounds,
   computeRoi512Plan,
-  extractRoiTargetObjective,
   LiveFrameStore,
   parseRoiRefinementFallback,
   projectRoiRect,
@@ -485,20 +484,6 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(selectRoiZoomProfile(frame4k).initialCropSize).toBe(768);
     expect(selectRoiZoomProfile(frame4k).refineCropSize).toBe(512);
 
-    expect(
-      extractRoiTargetObjective(
-        "Single-screen check: do not click if missing.\nTarget request: Click the Export button",
-      ),
-    ).toBe(
-      "Single-screen check: do not click if missing.\nTarget request: Click the Export button",
-    );
-    expect(
-      extractRoiTargetObjective(
-        "Target: Click Save\nNote: confirm | Live user updates: Click Cancel instead",
-      ),
-    ).toBe(
-      "Target: Click Save\nNote: confirm | Live user updates: Click Cancel instead",
-    );
     expect(parseRoiRefinementFallback("click [494, 341]", 1000, 1000)).toEqual({
       kind: "point",
       x: 494,
@@ -574,7 +559,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     const runWithStage2Lines = async (
       stage2Lines: readonly string[],
       frame: LiveFrame = frame4k,
-      retry = false,
+      retry: boolean | "unavailable" = false,
     ) => {
       const fastPrompts: ChatMessage[][] = [];
       const inspectRects: Array<readonly [number, number, number, number]> = [];
@@ -584,7 +569,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
         model: {
           async *streamFast(msgs) {
             fastPrompts.push(msgs);
-            if (fastPrompts.length === 1) {
+            if (fastPrompts.length === 1 || retry === "unavailable") {
               yield 'click 500 500\ndone "coarse"\n';
             } else {
               const line =
@@ -595,7 +580,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
           },
           async completeSlow(): Promise<LiveSlowCompletion> {
             if (retry) {
-              retry = false;
+              if (retry !== "unavailable") retry = false;
               return {
                 content: JSON.stringify({
                   goal_met: false,
@@ -634,6 +619,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
         hasHighConfidenceAxHit: () => false,
         inspectRoi: async (params) => {
           inspectRects.push(params.rect);
+          if (retry === "unavailable") return undefined;
           return {
             jpeg: createTestJpeg(512, 512, 44),
             width: 512,
@@ -647,8 +633,10 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
           reflectMode: "smart",
         },
       });
-      await loop.submitTask("Click tiny 4K canvas icon");
+      const outcome = await loop.submitTask("Click tiny 4K canvas icon");
+      await loop.close();
       return {
+        outcome,
         fastCalls: fastPrompts.length,
         fastPrompts,
         inspectCalls: inspectRects.length,
@@ -723,6 +711,14 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     const refusedRun = await runWithStage2Lines(["noop\n", "noop\n"]);
     expect(refusedRun.fastCalls).toBe(3);
     expect(refusedRun.dispatched).toHaveLength(0);
+
+    const unavailable = await runWithStage2Lines([], frame4k, "unavailable");
+    expect(unavailable.outcome).toMatchObject({
+      status: "paused",
+      reason: "roi_unverified",
+    });
+    expect(unavailable.inspectCalls).toBe(2);
+    expect(unavailable.dispatched).toHaveLength(0);
 
     const invalid = await runWithStage2Lines(["garbage\n", "garbage\n"]);
     expect(invalid.dispatched).toHaveLength(0);

@@ -3,7 +3,13 @@
  * grayscale diff, idle persistent-motion filter, motion sampling, and pointer
  * crosshair overlay helper (spec §8 & §15).
  */
-import { goalRequirement } from "./task-policy.js";
+import {
+  goalRequirement,
+  READ_ONLY_QUERY_INTENT_RE,
+  hasPointerVeto,
+  SINGLE_CLICK_INTENT_RE,
+  SINGLE_DRAG_INTENT_RE,
+} from "./task-policy.js";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -617,11 +623,6 @@ export function selectRoiZoomProfile(frame: LiveFrame): RoiZoomProfile {
 const MULTI_STEP_WORKFLOW_RE =
   /\b(?:then|after\s+that|finally)\b|\bnext\s*[,:]|\bnext\s+(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|search|send|select|open|close|save|submit|delete|go)\b|\band\s+(?:then\s+)?(?:click|double[\s-]?click|right[\s-]?click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|delete|run|calculate|compute|check|verify|disable|enable)\b|,\s*(?:then\s+)?(?:click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit)\b|;\s*\S+|\b1[.)]\s+.+\b2[.)]|(?:然后|接着|之后再?|并且|先.+再|第一步|1[.)、]\s*.+2[.)、]|后(?:点击|输入|搜索|发送|关闭|开启|打开|再|按|选)|并(?:输入|点击|发送|保存|删除|关闭|打开|按)|(?:点击|双击|右键|选中).+(?:输入|填写|发送|搜索|提交)|(?:打开|进入|切换到?|前往).+(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
 
-const SINGLE_CLICK_INTENT_RE =
-  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate|point\s+to|check\s+(?:the\s+|this\s+|that\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|check\s*box|box|option|toggle))\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|关闭|最小化|最大化|选中|聚焦|定位)/iu;
-
-const SINGLE_DRAG_INTENT_RE = /\bdrag\b|(?:拖动|拖拽)/iu;
-
 const SLOW_PLAN_STEP_MARKER_RE =
   /(?:^|(?<=[\s.;!?—–。！？]))(?:step\s+\d+\s*:|[1-9][)）、]\s+|[1-9]\.\s+(?=[A-Za-z"'`\u4e00-\u9fff]))/giu;
 
@@ -954,7 +955,13 @@ export function isSingleTargetSlowGroundingPlan(
   activePlan: string | undefined,
   targetGoal: string | undefined,
 ): boolean {
-  if (!isSingleTargetClickGoal(targetGoal, { allowDrag: true })) return false;
+  if (
+    !isSingleTargetClickGoal(targetGoal, {
+      allowDrag: true,
+      hasPointProposal: true,
+    })
+  )
+    return false;
   const trimmed = activePlan?.trim() ?? "";
   if (!trimmed) return true;
   if (trimmed.length > 2_000) return false;
@@ -1030,31 +1037,51 @@ export function isSingleTargetSlowGroundingPlan(
 }
 
 /**
- * Returns `true` when `rawGoal` describes a single UI control click/grounding
- * target rather than a free-form multi-step task (e.g. `"计算 12×12"` or
- * `"Open Settings and disable Bluetooth"`). Stateless global-goal 4K ROI crop
- * refinement and 4K quadrant rescue must ONLY run on single-target goals.
+ * Global-goal refinement needs a single click request. A heading cannot
+ * establish intent or discard instructions elsewhere in the user's text.
  */
 export function isSingleTargetClickGoal(
   rawGoal: string | undefined,
-  options?: { readonly allowDrag?: boolean },
+  options?: {
+    readonly allowDrag?: boolean;
+    readonly hasPointProposal?: boolean;
+  },
 ): boolean {
-  if (rawGoal === undefined) return true;
-  const trimmed = rawGoal.trim();
-  if (!trimmed) return false;
-  if (goalRequirement(trimmed) === "read_only") return false;
+  if (!rawGoal?.trim()) return false;
+  const goal = rawGoal.trim().replaceAll("’", "'");
   if (
-    MULTI_STEP_WORKFLOW_RE.test(trimmed) ||
-    trimmed.includes(" | Live user updates:")
+    goal
+      .split(/[\r\n:：]/u)
+      .some((part) => READ_ONLY_QUERY_INTENT_RE.test(part)) ||
+    MULTI_STEP_WORKFLOW_RE.test(goal.replace(/\s+/gu, " "))
   )
     return false;
-  if (SINGLE_CLICK_INTENT_RE.test(trimmed)) return true;
-  return options?.allowDrag === true && SINGLE_DRAG_INTENT_RE.test(trimmed);
-}
+  if (goalRequirement(goal) === "read_only") return false;
+  // A trailing exclusion can narrow an existing point proposal, but
+  // cannot authorize a fresh search for a different control.
+  if (hasPointerVeto(goal)) return options?.hasPointProposal === true;
+  if (
+    /[?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch|twice|hover)\b|(?:等待|等到|如果|出现时|以后|悬停)/iu.test(
+      goal,
+    )
+  )
+    return false;
+  const [initial] = goal.split(" | Live user updates:", 1);
+  if (!initial?.trim()) return false;
+  if (SINGLE_DRAG_INTENT_RE.test(initial)) return options?.allowDrag === true;
+  if (SINGLE_CLICK_INTENT_RE.test(initial)) return true;
 
-/** Preserve constraints and user corrections when requesting a crop. */
-export function extractRoiTargetObjective(rawGoal: string): string {
-  return rawGoal.trim();
+  // A noun phrase or a goal that may require navigation can describe an
+  // existing point proposal. It cannot by itself justify a recovery click.
+  return (
+    options?.hasPointProposal === true &&
+    !/[\r\n]|\b(?:type|scroll|write|enter|input|send|delete|run|search|explain|describe|tell|inspect|show|check|read|report)\b|(?:输入|滚动|发送|删除|搜索|解释|告诉|检查|查看)/iu.test(
+      initial,
+    ) &&
+    /(?:\b(?:button|icon|tab|menu item|checkbox|slider|switch|toolbar|link|control|option|field|dropdown|save file|zoom (?:in|out))\b|(?:按钮|图标|选项卡|复选框|开关|输入框|菜单项)|(?:^|[:：]\s*)(?:(?:please\s+)?(?:open|change)\s+\S|(?:请)?(?:帮我)?打开\S))/iu.test(
+      initial,
+    )
+  );
 }
 
 const ROI_NOOP_RE = /^noop$/i;
@@ -1122,16 +1149,12 @@ export function parseRoiRefinementFallback(
 export function isSingleTargetReviewGoal(goal: string): boolean {
   const body = goal.trim();
   if (
-    !body ||
+    !isSingleTargetClickGoal(body) ||
     body.includes(" | Live user updates:") ||
-    MULTI_STEP_WORKFLOW_RE.test(body) ||
-    goalRequirement(body) === "read_only" ||
-    /[\r\n?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch)\b|(?:不要|别点|禁止|等待|等到|如果|出现时|以后)/iu.test(
-      body,
-    )
+    /[\r\n]/u.test(body)
   )
     return false;
-  return /^(?:please\s+)?(?:(?:left|right|double)[ -]?)?(?:click|tap|select|choose|toggle|tick|untick)\b|^(?:请)?(?:帮我)?(?:点击|单击|双击|右键|点一下|点选|勾选|选中)/iu.test(
+  return /(?:^|[:：]\s*)(?:please\s+)?(?:(?:left|right|double)[ -]?)?(?:click|tap|select|choose|toggle|tick|untick|turn\s+(?:on|off)|enable|disable)\b|(?:^|[:：]\s*)(?:请)?(?:帮我)?(?:点击|单击|双击|右键|点一下|点选|勾选|选中|开启|启用|停用)/iu.test(
     body,
   );
 }
@@ -1153,7 +1176,7 @@ export function shouldTriggerHighResQuadrantRescue(
     request.mode !== "drive" ||
     !request.shouldContinue ||
     request.issue !== "target_not_found" ||
-    goalRequirement(request.taskGoal) !== "click" ||
+    goalRequirement(request.taskGoal) === "read_only" ||
     !isSingleTargetClickGoal(request.taskGoal)
   )
     return false;
@@ -1201,7 +1224,7 @@ export function isRoiPointClick(command: LiveCommand): boolean {
  * Strictly gated ROI zoom trigger: returns `true` ONLY when ALL conditions hold:
  * (1) frame lost native resolution via downscaling (`downscaleRatio > 1.15`, e.g.
  *     1920x1080/2560x1440/4K/5K/6K -> 1280px) OR `max(sourceWidth, sourceHeight) > 2560`
- *     (so small native frames incur no extra latency),
+ *     (so small, unscaled frames incur no additional latency),
  * (2) no high-confidence AX/UIA control hit at the coarse coordinate,
  * (3) non-motion / non-continuous drag/game turn on a single-action task step, AND
  * (4) not a multi-step sub-action (`!hasPriorTaskActions`, `!hasActivePlan`, and
@@ -1218,7 +1241,10 @@ export function shouldTriggerConditional4KRoiZoom(
   const isDrag = input.command.verb === "drag";
   if (
     input.targetGoal !== undefined &&
-    !isSingleTargetClickGoal(input.targetGoal, { allowDrag: isDrag })
+    !isSingleTargetClickGoal(input.targetGoal, {
+      allowDrag: isDrag,
+      hasPointProposal: !isDrag,
+    })
   ) {
     return false;
   }
@@ -3319,13 +3345,20 @@ export class LiveFrameStore implements LiveFrameSource {
     return this.waitFresh(afterTs, timeoutMs);
   }
 
-  async capture(): Promise<LiveFrame | undefined> {
+  async capture(options?: {
+    forceFresh?: boolean;
+  }): Promise<LiveFrame | undefined> {
     if (this.#captureFrame) {
       return this.#captureFrame();
     }
-    if (this.#requestCompanionCapture) {
+    // A named answer needs a new observation even if the last image
+    // is recent. This must also work after a preflight probe timed out.
+    const request = options?.forceFresh
+      ? (this.#requestPreflightCapture ?? this.#requestCompanionCapture)
+      : this.#requestCompanionCapture;
+    if (request) {
       const { promise, cancel } = this.#waitNextArrival(this.#captureTimeoutMs);
-      const requested = await this.#requestCompanionCapture();
+      const requested = await request();
       if (requested === false) {
         cancel();
         if (this.#latestFrame) return this.#latestFrame;

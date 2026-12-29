@@ -679,7 +679,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
     // Inject an audio cue right after turn 1 finishes so turn 2 sees `liveAudioStreamActive = true`
     loop.on((ev) => {
       if (ev.type === "command.result" && ev.result.command.verb === "wait" && fastCalls === 1) {
-        loop.pushLive({ speech: "[Arena spoken audio cue]: beat 1", preempt: false });
+        loop.pushLive({ speech: "beat 1", preempt: false });
       }
     });
 
@@ -884,7 +884,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
             fastTurns += 1;
             if (fastTurns === 1) {
               loop.pushLive({
-                speech: "[Arena spoken audio cue]: beat 1",
+                speech: "beat 1",
                 preempt: false,
               });
             }
@@ -1010,7 +1010,7 @@ describe("Phase 2 Real-Time Architecture (WHI-1997)", () => {
             fastTurns += 1;
             if (fastTurns === 1) {
               loop.pushLive({
-                speech: "[Arena spoken audio cue]: beat",
+                speech: "beat",
                 preempt: false,
               });
             }

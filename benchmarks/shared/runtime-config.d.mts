@@ -14,6 +14,7 @@ export interface ResolvedVlmEndpoint {
   readonly model: string;
   readonly apiKey: string;
   readonly byokPath?: string;
+  readonly coordinateSpace: "auto" | "pixels" | "norm1000";
   readonly modelOverridden: boolean;
   readonly source: "cli" | "byok" | "env";
 }
@@ -151,3 +152,45 @@ export function groundingOutcome(
   clicks: number,
   actions: number,
 ): "point" | "refusal" | "clarification" | "no_action" | "error";
+export function configuredModel(config?: {
+  readonly model_id?: string;
+  readonly model?: string;
+}): string;
+export function unavailableShell(): Promise<{
+  ok: false;
+  summary: string;
+  reason: string;
+}>;
+export interface DesktopPromptProfile {
+  readonly fastMaxTokens: number;
+  readonly postActionSettleMs: number;
+  readonly postActionFreshTimeoutMs: number;
+  readonly promptPolicy: string;
+  readonly desktopMaxSteps: number;
+  readonly systemPromptSha256: string;
+  readonly targetOs: BenchmarkTargetOs;
+  readonly coordinateSpace: "pixels" | "norm1000";
+}
+export function desktopPromptProfile(
+  core: Pick<
+    typeof import("../../packages/core/dist/index.js"),
+    "buildLiveSystemPrompt" | "resolveEffectiveCoordinateSpace" | "LIVE_PARAMS"
+  >,
+  targetOs: BenchmarkTargetOs,
+  endpoint: {
+    readonly model: string;
+    readonly coordinateSpace?: "auto" | "pixels" | "norm1000";
+  },
+): DesktopPromptProfile;
+export function matchesPromptProfile(
+  report: unknown,
+  expected: DesktopPromptProfile,
+): boolean;
+
+export class DesktopPromptMismatchError extends Error {}
+export function assertDesktopSystemPrompt(
+  host: {
+    readonly loop: { readonly ledger: { readonly systemPrompt: string } };
+  },
+  profile: DesktopPromptProfile,
+): void;

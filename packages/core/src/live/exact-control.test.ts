@@ -1,5 +1,5 @@
 import * as jpegJs from "jpeg-js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BINARY_KIND_JPEG,
   type AxElementEntry,
@@ -24,9 +24,11 @@ const images = [60, 180, 120].map(
 
 interface Scene {
   demand?: boolean;
+  revisionOnly?: boolean;
   checkTemporaryMode?: boolean;
   wrongRequest?: boolean;
   disableDemand?: boolean;
+  useHostDefaults?: boolean;
   frameAgeMs?: number;
   goal?: string;
   count?: number;
@@ -99,7 +101,9 @@ async function runScene(scene: Scene = {}) {
     params: {
       postActionSettleMs: 1,
       postActionFreshTimeoutMs: 20,
-      macosAxOnDemand: !!scene.demand && !scene.disableDemand,
+      ...(scene.useHostDefaults
+        ? {}
+        : { macosAxOnDemand: !!scene.demand && !scene.disableDemand }),
     },
     liveModel: {
       async *streamFast(messages) {
@@ -127,6 +131,7 @@ async function runScene(scene: Scene = {}) {
   try {
     const client = createCompanionClient();
     const count = scene.count ?? 2;
+    const revisions = scene.demand || scene.revisionOnly;
     const permissions = (granted: boolean) =>
       client.sendEnvelope("permissions.status", {
         microphone: "granted",
@@ -245,7 +250,7 @@ async function runScene(scene: Scene = {}) {
             ...(id ? { request_id: id } : {}),
             table_id: "t" + seq,
             frame_seq: seq,
-            ...(scene.demand
+            ...(revisions
               ? {
                   scan: {
                     id: seq,
@@ -271,7 +276,8 @@ async function runScene(scene: Scene = {}) {
               : {}),
             ...scene.ax,
           });
-        if (scene.demand && !scene.disableDemand) publishers.set(seq, publish);
+        if (scene.demand && !scene.disableDemand && scene.mode !== "guide")
+          publishers.set(seq, publish);
         else if (scene.lateAx && seq === 2) setTimeout(publish, 20);
         else publish();
       }
@@ -348,7 +354,8 @@ async function runScene(scene: Scene = {}) {
       capabilities: [
         "protocol.v1.1",
         "lease.actuator_epoch",
-        ...(scene.demand ? ["ax_revision_v1", "ax_on_demand_v1"] : []),
+        ...(revisions ? ["ax_revision_v1"] : []),
+        ...(scene.demand ? ["ax_on_demand_v1"] : []),
       ],
     });
     if (!scene.noPermissions) permissions(true);
@@ -470,6 +477,68 @@ async function runScene(scene: Scene = {}) {
 }
 
 describe("macOS demand-driven AX", () => {
+  it.each([
+    { flag: undefined, compatible: true, lookups: [1, 2] },
+    { flag: "1", compatible: true, lookups: [1, 2] },
+    { flag: "0", compatible: true, lookups: [] },
+    { flag: undefined, compatible: false, lookups: [] },
+  ])(
+    "negotiates AX at startup (flag=$flag, compatible=$compatible)",
+    async ({ flag, compatible, lookups }) => {
+      vi.stubEnv("SKYDIVE_AX_ON_DEMAND", flag);
+      try {
+        const result = await runScene({
+          demand: compatible,
+          disableDemand: flag === "0",
+          useHostDefaults: true,
+        });
+        expect(result.lookups).toEqual(lookups);
+        expect(result.fast).toBe(0);
+        expect(result.turn.status).toBe("completed");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each([
+    { mode: "drive", revisionOnly: false, hint: false },
+    { mode: "drive", revisionOnly: true, hint: true },
+    { mode: "guide", revisionOnly: false, hint: true },
+  ] as const)(
+    "gates Fast hints on negotiated delivery in $mode (revisionOnly=$revisionOnly)",
+    async ({ mode, revisionOnly, hint }) => {
+      vi.stubEnv("SKYDIVE_AX_ON_DEMAND", undefined);
+      vi.stubEnv("SKYDIVE_FAST_AX_HINTS", undefined);
+      try {
+        const result = await runScene({
+          mode,
+          revisionOnly,
+          demand: !revisionOnly,
+          useHostDefaults: true,
+          goal: "Click Other",
+          extra: {
+            role: "AXTextField",
+            name: "Search",
+            actions: [],
+            is_focused_editable: true,
+          },
+        });
+        // An exact-control miss must reach Fast with a real, accepted AX table.
+        expect(result.lookups).toEqual(hint ? [] : [1]);
+        expect(result.observations?.axScans).toBe(1);
+        expect(result.fast).toBeGreaterThan(0);
+        expect(
+          result.requests[0]?.includes(
+            "[AX hints, verify visually] editable focused",
+          ),
+        ).toBe(hint);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it("rejects an unsynchronized temporary mode without changing the next drive turn", async () => {
     const r = await runScene({ demand: true, checkTemporaryMode: true });
     expect(r.lookups).toEqual([1, 2]);

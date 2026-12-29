@@ -96,7 +96,10 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     quadrant: string,
     crop: string | readonly string[] | (() => AsyncIterable<string>),
     space: "norm1000" | "pixels" = "norm1000",
+    goal = "Click the tiny Extensions icon.",
+    plan = "Verify the icon.",
   ) {
+    const cropPrompts: string[] = [];
     const frame: LiveFrame = {
       seq: 1,
       companionSeq: 1,
@@ -128,6 +131,17 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
           yield overview + "\n";
           return;
         }
+        if (
+          sys.includes("quadrant") ||
+          sys.includes("zoomed screenshot crop")
+        ) {
+          const content = messages[1]?.content;
+          if (Array.isArray(content)) {
+            for (const part of content) {
+              if (part.type === "text") cropPrompts.push(part.text);
+            }
+          }
+        }
         if (sys.includes("quadrant")) {
           yield fastCalls === 2 ? quadrant + "\n" : "noop\n";
           return;
@@ -151,7 +165,7 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
                   goal_met: false,
                   keep_running: true,
                   reason: "target_not_found",
-                  next_plan: "Verify the icon",
+                  next_plan: plan,
                 }
               : { goal_met: true, keep_running: false },
           ),
@@ -195,10 +209,11 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     });
 
     try {
-      const result = await loop.submitTask("Click the tiny Extensions icon");
+      const result = await loop.submitTask(goal);
       return {
         status: result.status,
         fastCalls,
+        cropPrompts,
         inspectCalls,
         clicks: dispatched.filter((c) => c.verb === "click"),
       };
@@ -209,7 +224,7 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
 
   it("does not reopen a stopped task based on the summary", async () => {
     const result = await runGrounding(
-      'done "absent"',
+      'done "not found"',
       "click 500 500",
       "click 505 495",
     );
@@ -220,32 +235,51 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
       clicks: [],
     });
   });
+  it.each([
+    "Click the tiny Extensions icon in the top toolbar.",
+    "Click the tiny Extensions icon.\nTarget: the one in the top toolbar.",
+  ])(
+    "keeps the full request in quadrant and zoom prompts for %s",
+    async (goal) => {
+      const result = await runGrounding(
+        'escalate "target_not_found"',
+        "click 500 500",
+        "click 505 495",
+        "norm1000",
+        goal,
+      );
+      expect(result.cropPrompts).toEqual(Array(7).fill("Locate: " + goal));
+      expect(result.inspectCalls).toBe(7);
+      expect(result.status).toBe("completed");
+      expect(result.clicks).toHaveLength(1);
+    },
+  );
 
-  it("passes a verified candidate to Fast only on an explicit continuation", async () => {
-    const result = await runGrounding(
-      'escalate "target_not_found"',
-      "click 500 500",
-      "click 505 495",
-    );
-    // Four quadrants + candidate verification + Fast's two precision crops.
-    expect(result.inspectCalls).toBe(7);
-    expect(result.status).toBe("completed");
-    expect(result.clicks).toHaveLength(1);
-  });
-
-  it("withholds a search candidate when Fast cannot verify its final point", async () => {
-    let crops = 0;
-    const result = await runGrounding(
-      'escalate "target_not_found"',
-      "click 500 500",
-      async function* () {
-        yield ++crops === 1 ? "click 505 495\n" : "noop\n";
-      },
-    );
-    expect(result.inspectCalls).toBe(7);
-    expect(result.clicks).toHaveLength(0);
-    expect(result.status).toBe("paused");
-  });
+  it.each([
+    "Verify the icon.",
+    "Verify the icon!",
+    "Verify it?",
+    "查看图标。",
+    "Check the icon.\nConfirm its identity.",
+  ])(
+    "withholds a search candidate when the final point fails verification after %s",
+    async (plan) => {
+      let crops = 0;
+      const result = await runGrounding(
+        'escalate "target_not_found"',
+        "click 500 500",
+        async function* () {
+          yield ++crops === 1 ? "click 505 495\n" : "noop\n";
+        },
+        "norm1000",
+        "Click the tiny Extensions icon.",
+        plan,
+      );
+      expect(result.inspectCalls).toBe(7);
+      expect(result.clicks).toHaveLength(0);
+      expect(result.status).toBe("paused");
+    },
+  );
 
   it.each([
     ["move 500 500", "click 505 495", 4],

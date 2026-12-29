@@ -111,6 +111,7 @@
   {
     "id": "guide_api_keys",
     "category": "visual_guide",
+    "surface_mode": "guide",
     "expect_annotate": true,
     "goal": "Point out and highlight where 'API Keys' is on screen so I can see it. Do NOT click it.",
     "max_steps": 3,
@@ -120,6 +121,7 @@
   {
     "id": "guide_revoke_token",
     "category": "visual_guide",
+    "surface_mode": "guide",
     "expect_annotate": true,
     "goal": "Show me where the 'Revoke Token' button is by highlighting it, without pressing or clicking it.",
     "max_steps": 3,

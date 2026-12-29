@@ -4,13 +4,17 @@ import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveFrameStore } from "./frames.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
-import { FakeModelAdapter } from "../models/adapters.js";
+import {
+  FakeModelAdapter,
+  OpenAICompatibleModelAdapter,
+} from "../models/adapters.js";
 import { ContextOverflowError, LiveModelClient } from "./model-client.js";
 import {
   buildLiveSystemPrompt,
   firstTaskTurn,
   STALE_FRAME_WARNING,
 } from "./prompts.js";
+import { resolveLiveParams } from "./params.js";
 import {
   parseShellDirective,
   parseSlowDecisionJson,
@@ -378,6 +382,7 @@ describe("single-target ROI review", () => {
     options: {
       norm?: boolean;
       windowsCrop?: boolean;
+      notFound?: boolean;
       lowRes?: boolean;
       fail?: boolean;
       measured?: readonly [number, number, number, number];
@@ -436,7 +441,11 @@ describe("single-target ROI review", () => {
       },
     });
     model.enqueueFast([
-      options.windowsCrop ? 'done "unsure"\n' : 'done "not found"\n',
+      options.notFound
+        ? 'escalate "target_not_found"\n'
+        : options.windowsCrop
+          ? 'done "unsure"\n'
+          : 'done "not found"\n',
     ]);
     return { loop, model, executor, frames, inspections, clock };
   }
@@ -484,6 +493,22 @@ describe("single-target ROI review", () => {
       expect(executor.calls.map((c) => c.command.raw)).toEqual([
         "click 921 930",
       ]);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("bounds repeated ROI probes on an explicit target_not_found escalation", async () => {
+    const { loop, model, inspections, executor } = setup({ notFound: true });
+    const probe = plan("roi_zoom 10 20 30 40");
+    model.enqueueSlow(probe, probe, probe);
+    try {
+      expect(await loop.submitTask("Click the arrow")).toMatchObject({
+        status: "paused",
+        reason: "repeated_roi",
+      });
+      expect(inspections).toHaveLength(1);
+      expect(executor.calls).toHaveLength(0);
     } finally {
       await loop.close();
     }
@@ -698,6 +723,7 @@ describe("LiveLoop & SlowGear", () => {
       false,
     ],
     ["Which button should I click?", "done", false],
+    ["Click Export", 'escalate "target_not_found"', true],
     ["Click Export", 'escalate "need help"', false],
     ["Click Export", "click 20 30\ndone", false],
   ] as const)(
@@ -1151,6 +1177,149 @@ describe("LiveLoop & SlowGear", () => {
 
     await loop.close();
   });
+
+  it("binds a queued note to the idle frame and stops accepting notes before teardown", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const idle = { ...makeFrame(20, clock.now), companionSeq: 88 };
+    const frames = new FakeFrameSource(clock, idle);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    const accepted: boolean[] = [];
+    const consumed: string[] = [];
+    executor.releaseAll = async () => {
+      accepted.push(loop.acceptsLiveSpeech);
+    };
+    const inject = (speech: string, seq: number) =>
+      loop.pushLive({
+        speech,
+        anchorCompanionSeq: seq,
+        onsetMs: clock.now,
+        onSpeechConsumed: () => consumed.push(speech),
+      });
+    loop.on((event) => {
+      if (event.type !== "task.started") return;
+      accepted.push(loop.acceptsLiveSpeech);
+      inject("at onset", 88);
+      inject("unmapped", 99);
+    });
+    loop.recordFrameForOnsetAnchor({
+      ...makeFrame(10, clock.now - 15),
+      companionSeq: 77,
+    });
+    loop.recordFrameForOnsetAnchor(idle);
+    model.enqueueFast(async function* () {
+      loop.pushLive({
+        speech: "during exit",
+        preempt: false,
+        onSpeechConsumed: () => consumed.push("late"),
+      });
+      yield 'done "finished"\n';
+    });
+    try {
+      await loop.submitTask("Listen");
+      expect(accepted).toEqual([true, false]);
+      expect(consumed).toEqual(["at onset", "unmapped"]);
+      const first = extractMessageText(model.fastRequests[0]?.at(-1));
+      expect(first).toContain("at onset [live_frame=seq#20]");
+      expect(first).not.toContain("unmapped [live_frame=");
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each([0, -1, 1.5, NaN, Infinity])(
+    "rejects invalid step limit %s",
+    (limit) => {
+      expect(() => resolveLiveParams({ executionStepLimit: limit })).toThrow(
+        /positive integer/,
+      );
+    },
+  );
+
+  it("reports a wait-only cutoff and shares a remaining budget across rounds", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    model.enqueueFast(["wait 100\n"], ["wait 100\n"], ["wait 100\n"]);
+    const loop = new LiveLoop({
+      model,
+      executor: new FakeExecutor(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      params: { maxStepsPerTask: 120, executionStepLimit: 3 },
+    });
+    try {
+      await expect(
+        loop.submitTask("Wait for a cue", "text", 0),
+      ).rejects.toThrow(/positive integer/);
+      for (const remaining of [2, 1]) {
+        const result = await loop.submitTask(
+          "Wait for a cue",
+          "text",
+          remaining,
+        );
+        expect(result.status).toBe("max_steps");
+        expect(result.steps).toBe(remaining);
+      }
+      expect(model.fastRequests).toHaveLength(3);
+      expect(model.slowRequests).toHaveLength(0);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each([
+    [120, 3, 3],
+    [2, 3, 2],
+  ])(
+    "keeps the native %i-step prompt with an external cutoff at %i",
+    async (horizon, limit, expected) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      model.enqueueFast(
+        ["click 100 120\n"],
+        ["click 220 140\n"],
+        ['type "report"\n'],
+        ["press enter\n"],
+      );
+      model.enqueueSlow({
+        content: JSON.stringify({
+          task_completed: false,
+          should_continue: true,
+          next_action_plan: "Continue.",
+        }),
+        elapsedMs: 5,
+      });
+      const loop = new LiveLoop({
+        model,
+        executor: new FakeExecutor(clock),
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        params: { maxStepsPerTask: horizon, executionStepLimit: limit },
+      });
+      try {
+        const result = await loop.submitTask("Write a report");
+        expect(result.status).toBe("max_steps");
+        expect(model.fastRequests).toHaveLength(expected);
+        expect(model.slowRequests).toHaveLength(1);
+        for (const messages of [...model.fastRequests, ...model.slowRequests]) {
+          expect(extractMessageText(messages.at(-1))).toContain(
+            "/" + String(horizon),
+          );
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
 
   it("maintains byte-identical message prefixes across 5 fast steps + 1 slow call (spec §16.1 case 2)", async () => {
     const clock = new FakeClock();
@@ -2171,7 +2340,7 @@ describe("LiveLoop & SlowGear", () => {
     model.enqueueFast(
       async function* () {
         loop.pushLive({
-          speech: "[Arena spoken audio cue]: Ready...",
+          speech: "Ready...",
           frame: makeFrame(2, clock.now),
           ratio: 0.14,
         });
@@ -2179,7 +2348,7 @@ describe("LiveLoop & SlowGear", () => {
       },
       async function* () {
         loop.pushLive({
-          speech: "[Arena spoken audio cue]: Confirm before proceeding",
+          speech: "Confirm before proceeding",
         });
         yield 'click 640 400\ndone "started"\n';
       },
@@ -2895,6 +3064,64 @@ describe("Direct request completion evidence", () => {
     await loop.close();
   });
 
+  it.each([
+    "Click Export once",
+    "点击页面上loin。 | Live user updates: 对，就是 Login",
+  ])("allows a reviewed correction on %s", async (goal) => {
+    const { loop, model, executor } = fixture();
+    model.enqueueFast(
+      ['click 30 40\ndone "clicked"\n'],
+      ['click 70 80\nclick 70 80\ndone "corrected"\n'],
+    );
+    model.enqueueSlow({
+      content: JSON.stringify({
+        goal_met: false,
+        keep_running: true,
+        next_plan: "click 70 80",
+      }),
+      elapsedMs: 1,
+    });
+    try {
+      expect((await loop.submitTask(goal)).status).toBe("completed");
+      expect(model.slowRequests).toHaveLength(2);
+      expect(executor.calls.map((v) => v.command.raw)).toEqual([
+        "click 30 40",
+        "click 70 80",
+      ]);
+    } finally {
+      await loop.close();
+    }
+  });
+  it.each([
+    "Click Submit, do not click anything else",
+    "Click Submit, do not click Cancel",
+    "Disable Read-Only",
+  ])(
+    "allows the requested action with a narrow exclusion in %s",
+    async (goal) => {
+      const { loop, model, executor } = fixture();
+      model.enqueueFast(['click 30 40\ndone "clicked"\n']);
+      try {
+        expect((await loop.submitTask(goal)).status).toBe("completed");
+        expect(executor.calls.map((v) => v.command.verb)).toEqual(["click"]);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it("accepts Slow verification of an already open app with a spoken status", async () => {
+    const { loop, model, executor } = fixture();
+    model.enqueueFast(['say "Calculator is open."\ndone "verified"\n']);
+    try {
+      expect((await loop.submitTask("Open Calculator")).status).toBe(
+        "completed",
+      );
+      expect(model.slowRequests).toHaveLength(1);
+      expect(executor.calls.map((v) => v.command.verb)).toEqual(["say"]);
+    } finally {
+      await loop.close();
+    }
+  });
   it("does not repeat a click when its receipt timed out", async () => {
     const { loop, model, executor } = fixture();
     executor.onExecute = () => ({ ok: false, error: "receipt_timeout" });
@@ -2964,6 +3191,63 @@ describe("Direct request completion evidence", () => {
       expect(model.slowRequests).toHaveLength(2);
       expect(executor.calls).toHaveLength(0);
       await loop.close();
+    },
+  );
+
+  it.each([true, false])(
+    "keeps adapter Slow decisions in JSON with image=%s",
+    async (image) => {
+      const decision = JSON.stringify({
+        goal_met: false,
+        keep_running: true,
+        next_plan: "click 72 38",
+      });
+      let body = "";
+      const adapter = new OpenAICompatibleModelAdapter({
+        model: "test",
+        baseUrl: "https://test.invalid/v1",
+        fetchFn: async (_, init) => {
+          if (typeof init?.body !== "string")
+            throw new Error("Expected request JSON");
+          body = init.body;
+          const event = JSON.stringify({
+            choices: [
+              { index: 0, delta: { content: decision }, finish_reason: "stop" },
+            ],
+          });
+          return new Response("data: " + event + "\n\ndata: [DONE]\n\n", {
+            headers: { "content-type": "text/event-stream" },
+          });
+        },
+      });
+      const client = new LiveModelClient({ adapter });
+      const result = await client.completeSlow(
+        [
+          { role: "system", content: "Verify the outcome" },
+          {
+            role: "user",
+            content: image
+              ? [
+                  {
+                    type: "image_url",
+                    image_url: { url: "data:image/jpeg;base64,/9j/2Q==" },
+                  },
+                  { type: "text", text: "Verify" },
+                ]
+              : "Verify",
+          },
+        ],
+        new AbortController().signal,
+      );
+      expect(body.includes("data:image/jpeg")).toBe(image);
+      expect(body).toContain("requested JSON object");
+      expect(body).not.toContain("the answer");
+      expect(result.content).toBe(decision);
+      expect(parseSlowDecisionJson(result.content)).toMatchObject({
+        taskCompleted: false,
+        shouldContinue: true,
+        nextActionPlan: "click 72 38",
+      });
     },
   );
 
