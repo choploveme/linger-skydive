@@ -347,6 +347,23 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     }
   });
 
+  it("distinguishes pixel subpositions from normalized fractions independent of crop size", () => {
+    const parse = (pair: string) =>
+      parseRoiRefinementFallback(pair, 1000, 1000, undefined, "pixels");
+    expect(parse("0.5 1")).toBeUndefined();
+    expect(parse("0 0")).toEqual({ kind: "point", x: 0, y: 0 });
+    expect(parse("0.5 250.25")).toEqual({ kind: "point", x: 0.5, y: 250.25 });
+    expect(
+      parseRoiRefinementFallback(
+        "0.5 250.25",
+        1000,
+        1000,
+        undefined,
+        "norm1000",
+      ),
+    ).toBeUndefined();
+  });
+
   it("retains measured sub-grid coordinates for native and Retina crops on offset displays", () => {
     const frame = { width: 1280, height: 720 };
     const base = {

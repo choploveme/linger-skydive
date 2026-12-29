@@ -94,17 +94,18 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
   async function runGrounding(
     overview: string,
     quadrant: string,
-    crop: string | readonly string[],
+    crop: string | readonly string[] | (() => AsyncIterable<string>),
+    space: "norm1000" | "pixels" = "norm1000",
   ) {
-    const frame4k: LiveFrame = {
+    const frame: LiveFrame = {
       seq: 1,
       companionSeq: 1,
       frameGen: 1,
       ts: 1000,
       width: 1280,
       height: 720,
-      sourceWidth: 3840,
-      sourceHeight: 2160,
+      sourceWidth: space === "pixels" ? 1920 : 3840,
+      sourceHeight: space === "pixels" ? 1080 : 2160,
       jpeg: makeJpeg(1280, 720, [20, 30, 40]),
     };
     const roiJpeg = makeJpeg(512, 512, [60, 70, 80]);
@@ -113,9 +114,9 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     let inspectCalls = 0;
 
     const frames: LiveFrameSource = {
-      latest: () => frame4k,
-      capture: async () => frame4k,
-      waitFresh: async () => ({ frame: frame4k, fresh: true }),
+      latest: () => frame,
+      capture: async () => frame,
+      waitFresh: async () => ({ frame, fresh: true }),
     };
 
     const model: LiveModel = {
@@ -133,7 +134,7 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
         }
         if (sys.includes("zoomed screenshot crop")) {
           if (typeof crop === "string") yield crop + "\n";
-          else for (const chunk of crop) yield chunk;
+          else yield* typeof crop === "function" ? crop() : crop;
           return;
         }
         yield overview.startsWith("done")
@@ -160,6 +161,9 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
           jpeg: roiJpeg,
           width: 512,
           height: 512,
+          ...(space === "pixels"
+            ? { actualRect: [0, 0, 512 / 1.5, 512 / 1.5] as const }
+            : {}),
           source: "companion_inspect",
         };
       },
@@ -172,7 +176,7 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
           return { ok: true, command, startedAt: 1000, finishedAt: 1010 };
         },
       },
-      getCoordinateSpace: () => "norm1000",
+      getCoordinateSpace: () => space,
       params: {
         maxStepsPerTask: 3,
         postActionSettleMs: 0,
@@ -239,6 +243,44 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     "ignores incompatible or multiple crop commands without a retry: $reply",
     async ({ reply }) => {
       const result = await runGrounding("click 400 600", "noop", reply);
+      expect(result.clicks.map((c) => [c.args.x, c.args.y])).toEqual([
+        [400, 600],
+      ]);
+      expect(result.inspectCalls).toBe(1);
+    },
+  );
+
+  it("keeps the original pixel point when the crop returns ambiguous fractions", async () => {
+    const result = await runGrounding(
+      "click 40 40",
+      "noop",
+      "click 0.54 0.58",
+      "pixels",
+    );
+    expect(result.clicks.map((c) => [c.args.x, c.args.y])).toEqual([[40, 40]]);
+    expect(result.inspectCalls).toBe(1);
+  });
+
+  it("accepts the same crop point when the stream finishes normally", async () => {
+    const result = await runGrounding("click 400 600", "noop", [
+      "click 540 580\n",
+      " ",
+    ]);
+    expect(result.clicks.map((c) => [c.args.x, c.args.y])).toEqual([
+      [413, 647],
+    ]);
+  });
+
+  it.each(["timeout", "error"])(
+    "keeps the original point on an incomplete crop stream (%s)",
+    async (stop) => {
+      async function* partialReply() {
+        yield "click 540 580\n";
+        if (stop === "error") throw new Error("interrupted");
+        await new Promise((resolve) => setTimeout(resolve, 220));
+        yield "click 300 400\n";
+      }
+      const result = await runGrounding("click 400 600", "noop", partialReply);
       expect(result.clicks.map((c) => [c.args.x, c.args.y])).toEqual([
         [400, 600],
       ]);

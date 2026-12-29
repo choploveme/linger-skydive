@@ -6628,6 +6628,7 @@ export class LiveLoop {
     const prevModelUsage = this.#model.lastUsage;
     let stage2Cmd: LiveCommand | undefined;
     let stage2Raw = "";
+    let streamComplete = false;
     let stage2BudgetExceeded = false;
     let stage2CallMetrics: LiveModelCallMetrics | undefined;
     let stage2StreamHandle: LiveModelStreamHandle | undefined;
@@ -6659,7 +6660,11 @@ export class LiveLoop {
       try {
         while (!stage2Ac.signal.aborted) {
           const next = await nextChunkOrAbort(iterator, stage2Ac.signal);
-          if (next === "aborted" || next.done) break;
+          if (next === "aborted") break;
+          if (next.done) {
+            streamComplete = !stage2Ac.signal.aborted;
+            break;
+          }
           if (next.value) {
             if (stage2Cmd !== undefined) {
               // Extra non-whitespace tokens arrived after line 1 -> abort immediately.
@@ -6717,9 +6722,8 @@ export class LiveLoop {
         }
       }
     } catch {
-      if (!signal.aborted && stage2Cmd === undefined) {
-        stage2Cmd = undefined;
-      }
+      // A transport or parser failure can leave a valid-looking prefix.
+      streamComplete = false;
     } finally {
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       signal.removeEventListener("abort", onAbort);
@@ -6746,13 +6750,20 @@ export class LiveLoop {
       }
     }
 
-    // The stream parser detects end-of-line. Only one complete, compatible
-    // reply may supply coordinates, even when two lines arrive in one chunk.
+    // A parsed line is not proof of completion. Keep the coarse point on
+    // timeout, truncation or interruption without retrying the same crop.
+    const finishReason =
+      stage2CallMetrics?.finishReason ??
+      stage2StreamHandle?.metrics.finishReason;
+    if (!streamComplete || finishReason === "length") {
+      return noopResult("unexpected_action", true, stage2BudgetExceeded, true);
+    }
     const reply = parseRoiRefinementFallback(
       stage2Raw,
       coordSpace === "norm1000" ? 1000 : roiW,
       coordSpace === "norm1000" ? 1000 : roiH,
       cmd,
+      coordSpace,
     );
     if (
       (!reply && stage2Raw.trim()) ||

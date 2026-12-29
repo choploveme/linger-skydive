@@ -695,6 +695,7 @@ export function parseRoiRefinementFallback(
   maxX: number,
   maxY: number,
   expected?: LiveCommand,
+  coordinateSpace: ResolvedCoordinateSpace = "norm1000",
 ):
   | { readonly kind: "point"; readonly x: number; readonly y: number }
   | { readonly kind: "noop" }
@@ -727,9 +728,15 @@ export function parseRoiRefinementFallback(
   }
   const match = ROI_POINT_FALLBACK_RE.exec(pair);
   if (!match) return undefined;
-  if (maxX === 1000 && maxY === 1000 && pair.includes(".")) return undefined;
   const x = Number(match[1]);
   const y = Number(match[2]);
+  // 0..1 fractions are ambiguous even in a pixel crop. Pixel dimensions
+  // alone cannot distinguish a 1000px square from normalized coordinates.
+  if (
+    pair.includes(".") &&
+    (coordinateSpace === "norm1000" || (x <= 1 && y <= 1))
+  )
+    return undefined;
   if (x > maxX || y > maxY) return undefined;
   return { kind: "point", x, y };
 }
