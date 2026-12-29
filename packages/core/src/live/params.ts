@@ -6,8 +6,8 @@
 import { DEFAULT_FULL_DUPLEX_TUNING as T } from "../engine/full-duplex-tuning.js";
 
 export interface LiveParams {
-  /** Optional fixed AX labels in the Fast prompt, independent of actuation. */
-  readonly fastAxHints: boolean;
+  /** Auto follows negotiated table delivery, including after a reconnect. */
+  readonly fastAxHints: boolean | "auto";
   /** Negotiate demand-driven tables with macOS drive companions. */
   readonly macosAxOnDemand: boolean;
   readonly fastMaxTokens: number;
@@ -127,9 +127,8 @@ export interface LiveParams {
 }
 
 export const LIVE_PARAMS: LiveParams = Object.freeze({
-  fastAxHints: true,
-  // Roll out only to pilots until native redaction and IPC cost are verified.
-  macosAxOnDemand: false,
+  fastAxHints: "auto",
+  macosAxOnDemand: true,
   fastMaxTokens: T.actionMaxTokens,
   fastTemperature: T.fastTemperature,
   slowMaxTokens: T.reflectMaxTokens,
@@ -224,13 +223,14 @@ export function resolveLiveParams(overrides?: Partial<LiveParams>): LiveParams {
   const defined = Object.entries(overrides ?? {}).filter(
     ([, v]) => v !== undefined,
   );
-  const macosAxOnDemand =
-    overrides?.macosAxOnDemand ?? process.env.SKYDIVE_AX_ON_DEMAND === "1";
+  const demand = process.env.SKYDIVE_AX_ON_DEMAND;
   const hints = process.env.SKYDIVE_FAST_AX_HINTS;
   return Object.freeze({
     ...LIVE_PARAMS,
-    macosAxOnDemand,
-    fastAxHints: hints === "1" || (hints !== "0" && !macosAxOnDemand),
+    macosAxOnDemand:
+      demand === undefined ? LIVE_PARAMS.macosAxOnDemand : demand !== "0",
+    fastAxHints:
+      hints === "1" || hints === "0" ? hints === "1" : LIVE_PARAMS.fastAxHints,
     ...(Object.fromEntries(defined) as Partial<LiveParams>),
   });
 }

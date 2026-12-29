@@ -181,6 +181,7 @@ export interface LiveLoopOptions {
   readonly executor: LiveExecutor;
   readonly frames: LiveFrameSource;
   readonly observations?: LoopObservations;
+  readonly onDemandAx?: () => boolean;
   readonly os?: LiveTargetOs;
   readonly customInstructions?: string;
   readonly systemPrompt?: string;
@@ -693,6 +694,7 @@ export class LiveLoop {
   readonly #onSoftPauseAutoResume: (() => void) | undefined;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
   readonly #getMode: () => SkydiveMode;
+  readonly #onDemandAx: () => boolean;
   readonly #assessSpeculativeClick:
     | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
     | undefined;
@@ -748,6 +750,7 @@ export class LiveLoop {
     this.#onSoftPauseAutoResume = options.onSoftPauseAutoResume;
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
     this.#getMode = options.getMode ?? (() => "drive");
+    this.#onDemandAx = options.onDemandAx ?? (() => false);
     this.#assessSpeculativeClick = options.assessSpeculativeClick;
     this.#inspectRoi = options.inspectRoi;
     this.#customHasHighConfidenceAxHit = options.hasHighConfidenceAxHit;
@@ -5313,8 +5316,12 @@ export class LiveLoop {
 
     if (input.executionFrame)
       this.#executor.freezeActionBasis?.(input.executionFrame);
+    const useHints =
+      this.#params.fastAxHints === "auto"
+        ? !this.#onDemandAx()
+        : this.#params.fastAxHints;
     const axHint =
-      this.#params.fastAxHints &&
+      useHints &&
       input.executionFrame &&
       !input.localCommand &&
       safeFrames.at(-1) === input.executionFrame
@@ -7000,7 +7007,12 @@ export class LiveLoop {
         (!reply && stage2Raw.trim()) ||
         (stage2Cmd?.kind === "gui" && !isRoiPointClick(stage2Cmd))
       ) {
-        return noopResult("unexpected_action", true, stage2BudgetExceeded, true);
+        return noopResult(
+          "unexpected_action",
+          true,
+          stage2BudgetExceeded,
+          true,
+        );
       }
       explicitNoop = reply?.kind === "noop";
       stage2Noop = explicitNoop;

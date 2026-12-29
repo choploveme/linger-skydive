@@ -1,5 +1,5 @@
 import * as jpegJs from "jpeg-js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BINARY_KIND_JPEG,
   type AxElementEntry,
@@ -27,6 +27,7 @@ interface Scene {
   checkTemporaryMode?: boolean;
   wrongRequest?: boolean;
   disableDemand?: boolean;
+  useHostDefaults?: boolean;
   frameAgeMs?: number;
   goal?: string;
   count?: number;
@@ -99,7 +100,9 @@ async function runScene(scene: Scene = {}) {
     params: {
       postActionSettleMs: 1,
       postActionFreshTimeoutMs: 20,
-      macosAxOnDemand: !!scene.demand && !scene.disableDemand,
+      ...(scene.useHostDefaults
+        ? {}
+        : { macosAxOnDemand: !!scene.demand && !scene.disableDemand }),
     },
     liveModel: {
       async *streamFast(messages) {
@@ -470,6 +473,30 @@ async function runScene(scene: Scene = {}) {
 }
 
 describe("macOS demand-driven AX", () => {
+  it.each([
+    { flag: undefined, compatible: true, lookups: [1, 2] },
+    { flag: "1", compatible: true, lookups: [1, 2] },
+    { flag: "0", compatible: true, lookups: [] },
+    { flag: undefined, compatible: false, lookups: [] },
+  ])(
+    "negotiates AX at startup (flag=$flag, compatible=$compatible)",
+    async ({ flag, compatible, lookups }) => {
+      vi.stubEnv("SKYDIVE_AX_ON_DEMAND", flag);
+      try {
+        const result = await runScene({
+          demand: compatible,
+          disableDemand: flag === "0",
+          useHostDefaults: true,
+        });
+        expect(result.lookups).toEqual(lookups);
+        expect(result.fast).toBe(0);
+        expect(result.turn.status).toBe("completed");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it("rejects an unsynchronized temporary mode without changing the next drive turn", async () => {
     const r = await runScene({ demand: true, checkTemporaryMode: true });
     expect(r.lookups).toEqual([1, 2]);

@@ -256,9 +256,14 @@ describe("admitted observations", () => {
     ).toBeUndefined();
     expect(original.frame_seq).toBe(1);
   });
-  it.each([false, true])(
-    "keeps Fast hints independent of the frozen frame (enabled=%s)",
-    async (enabled) => {
+  it.each([
+    { policy: "auto", demand: true, enabled: false },
+    { policy: "auto", demand: false, enabled: true },
+    { policy: true, demand: true, enabled: true },
+    { policy: false, demand: false, enabled: false },
+  ] as const)(
+    "uses Fast hints based on delivery and override ($policy, demand=$demand)",
+    async ({ policy, demand, enabled }) => {
       const store = new ObservationStore(() => 1100);
       const first = frame(1),
         second = frame(2);
@@ -268,7 +273,8 @@ describe("admitted observations", () => {
       let current = first;
       const loop = new LiveLoop({
         clock: () => 1100,
-        params: { fastAxHints: enabled },
+        params: { fastAxHints: policy },
+        onDemandAx: () => demand,
         observations: store,
         frames: {
           latest: () => current,
@@ -1351,22 +1357,25 @@ describe("macOS AX negotiation and table lifetime", () => {
     vi.stubEnv("SKYDIVE_FAST_AX_HINTS", undefined);
     const baseline = resolveLiveParams();
     expect(baseline).toMatchObject({
-      macosAxOnDemand: false,
-      fastAxHints: true,
+      macosAxOnDemand: true,
+      fastAxHints: "auto",
     });
     vi.stubEnv("SKYDIVE_AX_ON_DEMAND", "1");
-    expect(resolveLiveParams()).toMatchObject({
-      macosAxOnDemand: true,
-      fastAxHints: false,
-    });
+    expect(resolveLiveParams()).toEqual(baseline);
     vi.stubEnv("SKYDIVE_FAST_AX_HINTS", "1");
     expect(resolveLiveParams().fastAxHints).toBe(true);
     vi.stubEnv("SKYDIVE_AX_ON_DEMAND", "0");
     vi.stubEnv("SKYDIVE_FAST_AX_HINTS", "0");
-    expect(resolveLiveParams().fastAxHints).toBe(false);
-    expect(baseline).toMatchObject({
+    expect(resolveLiveParams()).toMatchObject({
       macosAxOnDemand: false,
-      fastAxHints: true,
+      fastAxHints: false,
+    });
+    expect(resolveLiveParams({ macosAxOnDemand: true }).macosAxOnDemand).toBe(
+      true,
+    );
+    expect(baseline).toMatchObject({
+      macosAxOnDemand: true,
+      fastAxHints: "auto",
     });
   });
 

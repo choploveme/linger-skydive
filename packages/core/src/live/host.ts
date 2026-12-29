@@ -1277,6 +1277,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
     this.#loop = new LiveLoop({
       observations: this.#observations,
+      onDemandAx: () => this.#usesOnDemandAx(),
       model: activeModel,
       executor: this.#wrapExecutorForFastStepGuard(
         this.#customExecutor ?? this.#executor,
