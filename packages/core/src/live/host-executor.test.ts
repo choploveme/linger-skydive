@@ -290,6 +290,196 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
     expect(metrics.snapshot().leaseAcquisitions).toBe(2);
   });
 
+  it("preserves intra-control positions and resolves shared boundaries independently of AX order", async () => {
+    const sent: ComputerCommandsData[] = [];
+    const executor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "computer.commands") {
+            const batch = data as unknown as ComputerCommandsData;
+            sent.push(batch);
+            queueMicrotask(() =>
+              executor.onCommandResult({
+                cmd_id: batch.cmd_id,
+                ok: true,
+                status: "succeeded",
+                code: "ok",
+              }),
+            );
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      getCoordinateSpace: () => "pixels",
+    });
+    const frame = makeLiveFrame(1, 1, 1440, 900);
+    executor.onFrameMeta(makeFrameMeta(1));
+    const send = async (line: string, elements: AxElementsData["elements"]) => {
+      executor.onAxElements({
+        table_id: "controls",
+        frame_seq: 1,
+        target_pid: 4242,
+        target_bundle_id: "com.apple.calculator",
+        truncated: false,
+        elements,
+      });
+      const res = await executor.execute(
+        parseLiveCommand(line)!,
+        frame,
+        new AbortController().signal,
+      );
+      expect(res.ok).toBe(true);
+      return { cmd: sent.at(-1)!.cmds[0]!, landing: res.landing };
+    };
+    executor.beginTask();
+    try {
+      const base = {
+        n: 1,
+        role: "AXButton",
+        bounds: [100, 275, 400, 50] as const,
+        actions: ["AXPress"],
+        name: "Control",
+      };
+      for (const role of [
+        "AXSlider",
+        "AXTextField",
+        "AXTextArea",
+        "AXRow",
+        "AXCell",
+        "AXIncrementor",
+        "AXComboBox",
+        "AXSearchField",
+      ]) {
+        for (const y of [284, 316]) {
+          const result = await send("click 200 " + String(y), [
+            { ...base, role },
+          ]);
+          expect(result.cmd.element).toEqual({
+            table_id: "controls",
+            index: 1,
+            preserve_point: true,
+          });
+          expect(result.cmd.target).toMatchObject({
+            x: 200,
+            y,
+            space: "points",
+          });
+          expect(result.landing).toEqual([200, y]);
+        }
+      }
+      const double = await send("double_click 200 300", [
+        { ...base, role: "AXTextArea" },
+      ]);
+      expect(double.cmd.click_count).toBe(2);
+      expect(double.cmd.target).toMatchObject({ x: 200, y: 300 });
+      const left = { ...base, bounds: [100, 275, 200, 50] as const };
+      const right = { ...base, n: 2, bounds: [300, 275, 200, 50] as const };
+      for (const order of [
+        [left, right],
+        [right, left],
+      ]) {
+        for (const x of [299, 300, 301]) {
+          const r = await send("click " + String(x) + " 300", order);
+          expect(r.cmd.element).toEqual({
+            table_id: "controls",
+            index: x < 300 ? 1 : 2,
+          });
+          expect(r.landing).toEqual([x < 300 ? 200 : 400, 300]);
+        }
+      }
+    } finally {
+      await executor.endTask();
+      executor.dispose();
+    }
+  });
+
+  it.each([false, true])(
+    "clips pointer endpoints and feeds back the sent position, multi-display=%s",
+    async (multi) => {
+      const sent: ComputerCommandsData[] = [];
+      const executor = new CompanionExecutor({
+        transport: {
+          isClientConnected: true,
+          sendJson(type, data) {
+            if (type === "computer.commands") {
+              const batch = data as unknown as ComputerCommandsData;
+              sent.push(batch);
+              queueMicrotask(() =>
+                executor.onCommandResult({
+                  cmd_id: batch.cmd_id,
+                  ok: true,
+                  status: "succeeded",
+                  code: "ok",
+                }),
+              );
+            }
+            return true;
+          },
+        },
+        getMode: () => "drive",
+        getCoordinateSpace: () => "norm1000",
+      });
+      const rect = [multi ? -1280 : 0, 0, 1280, 720] as const;
+      const display = { display_id: 1, rect, scale: 1, is_active: true };
+      executor.onFrameMeta(
+        makeFrameMeta(1, {
+          width: 1280,
+          height: 720,
+          scale: 1,
+          active_display_rect: rect,
+          displays: multi
+            ? [
+                display,
+                {
+                  ...display,
+                  display_id: 2,
+                  rect: [0, 0, 1280, 720],
+                  is_active: false,
+                },
+              ]
+            : [display],
+        }),
+      );
+      const f = makeLiveFrame(1, 1, 1280, 720);
+      executor.beginTask();
+      try {
+        for (const line of [
+          "click 1000 1000",
+          "move 1000 1000",
+          "drag 0 0 1000 1000",
+        ]) {
+          const res = await executor.execute(
+            parseLiveCommand(line)!,
+            f,
+            new AbortController().signal,
+          );
+          expect(res.ok).toBe(true);
+          const cmd = sent.at(-1)!.cmds[0]!;
+          expect(cmd.end_target ?? cmd.target).toMatchObject({
+            x: multi ? -1 : 1279,
+            y: 719,
+          });
+          expect(res.landing).toEqual([1279, 719]);
+          if (cmd.verb === "drag")
+            expect(cmd.target).toMatchObject({ x: rect[0], y: 0 });
+        }
+        if (!multi) {
+          await executor.execute(
+            parseLiveCommand("window rect 0 0 1000 1000")!,
+            f,
+            new AbortController().signal,
+          );
+          expect(sent.at(-1)!.cmds[0]!.args).toEqual(["rect", 0, 0, 1280, 720]);
+        }
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
   it("snaps click & double_click onto Calculator AX button center, enforces target-swap pre-down guard, blocks type on secure_input, and sends release all cleanup", async () => {
     const sent: Array<{ type: string; data: unknown }> = [];
     const executorRef: { current?: CompanionExecutor } = {};
