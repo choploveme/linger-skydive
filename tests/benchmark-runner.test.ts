@@ -368,6 +368,11 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
       nextActionPlan: "Click the file type dropdown at 480 260",
       userReply: "The write permission is enabled",
     });
+    trace.add("fast.input", {
+      goal: 'Click the "Paste" button in the toolbar',
+      plan: "Click the 'File Type' dropdown at 480 260",
+      warnings: ["Click Paste (Ctrl+V) in the Edit menu"],
+    });
     trace.add("fast.output", {
       output: "click 100 200\nnoop",
       commands: [
@@ -392,6 +397,11 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
       "Click the file type dropdown at 480 260",
     );
     expect(events[1].userReply).toBe("The write permission is enabled");
+    expect(events[2]).toMatchObject({
+      goal: 'Click the "Paste" button in the toolbar',
+      plan: "Click the 'File Type' dropdown at 480 260",
+      warnings: ["Click Paste (Ctrl+V) in the Edit menu"],
+    });
     expect(raw).not.toContain("private-");
   });
 
@@ -408,7 +418,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
       profile: { coordinateSpace: "norm1000" },
       outcome: { reason: "no_device_action" },
     });
-    expect(JSON.parse(raw).events[2].output).toBe("click 100 200\nnoop");
+    expect(JSON.parse(raw).events[3].output).toBe("click 100 200\nnoop");
     expect(raw).not.toMatch(/test-key-123|Bearer x/);
   });
 

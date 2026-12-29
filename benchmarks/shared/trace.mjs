@@ -41,8 +41,10 @@ function sanitize(value, secrets) {
       /^([ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]*)?(?:type|paste|write|insert_text))[ \t]+.+/gim,
       "$1 [redacted]",
     )
+    // Keep closing quotes on UI labels and spaced shortcut hints such as
+    // "Paste (Ctrl+V)". Inline commands use type "text" or write("text").
     .replace(
-      /\b(type|paste|write|insert_text)[ \t]*["'“‘(].*/gi,
+      /\b(type|paste|write|insert_text)(?:[ \t]+["'“‘]|\().*/gi,
       "$1 [redacted]",
     );
   return text.length > MAX_TEXT
