@@ -298,6 +298,85 @@ function execFileAsync(
 
 const DEFAULT_TASK_LEASE_TTL_MS = 60_000;
 const DEFAULT_CONFIRM_COUNTDOWN_S = 15;
+const AX_GOAL_ASCII_STOPWORDS = new Set([
+  "click",
+  "double",
+  "right",
+  "tap",
+  "press",
+  "hit",
+  "select",
+  "choose",
+  "open",
+  "close",
+  "toggle",
+  "check",
+  "uncheck",
+  "focus",
+  "locate",
+  "the",
+  "this",
+  "that",
+  "on",
+  "in",
+  "at",
+  "to",
+  "for",
+  "and",
+  "or",
+  "button",
+  "icon",
+  "tab",
+  "link",
+  "menu",
+  "item",
+  "bar",
+  "folder",
+  "bookmark",
+  "bookmarks",
+  "please",
+  "now",
+  "here",
+  "there",
+  "inside",
+  "target",
+  "request",
+  "objective",
+]);
+
+function extractGoalAsciiTargetTokens(goal: string): readonly string[] {
+  const lower = goal.toLowerCase();
+  const out: string[] = [];
+  for (const m of lower.matchAll(/[a-z0-9][a-z0-9._-]{1,31}/g)) {
+    const tok = m[0];
+    if (!AX_GOAL_ASCII_STOPWORDS.has(tok) && !/^\d+$/.test(tok)) {
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
+function extractGoalCjkTargetTokens(goal: string): readonly string[] {
+  const cleaned = goal
+    .replace(
+      /(?:请|帮我|给我|把|一下|点开|点击|双击|右键|打开|选中|按一下|点一下|那个|这个|里的|里面|里面的|收藏夹|书签|按钮|图标|菜单|栏|内了|了吧|吧|的|了)/g,
+      " ",
+    )
+    .trim();
+  const out: string[] = [];
+  for (const m of cleaned.matchAll(/[\u4e00-\u9fff]{2,12}/g)) {
+    const phrase = m[0];
+    if (phrase.length <= 4) {
+      out.push(phrase);
+    } else {
+      for (let i = 0; i <= phrase.length - 2; i += 2) {
+        out.push(phrase.slice(i, i + 2));
+      }
+    }
+  }
+  return out;
+}
+
 const DEFAULT_OVERLAY_TTL_MS = 4_000;
 const DEFAULT_STALE_CONTEXT_META_WAIT_MS = 650;
 const DEFAULT_POST_OPEN_META_WAIT_MS = 350;
@@ -2740,6 +2819,19 @@ export class CompanionExecutor implements LiveExecutor {
     const mode = this.#getMode();
     if (local && mode !== "drive") return refuse("mode_changed");
     if (mode === "guide") {
+      if (cmd.verb === "circle" || cmd.verb === "ellipse") {
+        const promoted: LiveCommand = {
+          ...cmd,
+          kind: "overlay",
+          args: {
+            ...cmd.args,
+            color: cmd.args.color ?? "coral",
+            width: cmd.args.width ?? 5,
+            ttlMs: cmd.args.ttlMs ?? 10_000,
+          },
+        };
+        return this.#executeOverlay(promoted, frame, startedAt);
+      }
       const guideVerdict =
         this.assessCommandSafetySync(cmd, frame) ??
         (await this.assessCommandSafety(cmd, frame, signal));
@@ -4784,6 +4876,7 @@ export class CompanionExecutor implements LiveExecutor {
   hasHighConfidenceAxHit(
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
+    targetGoal?: string,
   ): boolean {
     if (
       cmd.kind !== "gui" ||
@@ -4807,12 +4900,35 @@ export class CompanionExecutor implements LiveExecutor {
     const hit = this.#resolveAxHit(pt.gx, pt.gy, undefined, {
       allowVerifiedHintFreshness: true,
     });
-    return (
-      hit !== undefined &&
-      hit.element.enabled !== false &&
-      hit.element.bounds[2] > 0 &&
-      hit.element.bounds[3] > 0
-    );
+    if (
+      hit === undefined ||
+      hit.element.enabled === false ||
+      hit.element.bounds[2] <= 0 ||
+      hit.element.bounds[3] <= 0
+    ) {
+      return false;
+    }
+    if (targetGoal && hit.element.name.trim().length > 0) {
+      const axText =
+        `${hit.element.name} ${hit.element.value ?? ""} ${hit.element.ax_identifier ?? ""}`.toLowerCase();
+      const asciiTargetTokens = extractGoalAsciiTargetTokens(targetGoal);
+      if (
+        asciiTargetTokens.length > 0 &&
+        !asciiTargetTokens.some((tok) => axText.includes(tok))
+      ) {
+        return false;
+      }
+      if (asciiTargetTokens.length === 0 && /[\u4e00-\u9fff]/.test(axText)) {
+        const cjkTargetTokens = extractGoalCjkTargetTokens(targetGoal);
+        if (
+          cjkTargetTokens.length > 0 &&
+          !cjkTargetTokens.some((tok) => axText.includes(tok))
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   #resolveAxHit(

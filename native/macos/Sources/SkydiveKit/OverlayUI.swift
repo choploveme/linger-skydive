@@ -2609,11 +2609,22 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         stopButton?.toolTip = stopShortcutAvailable ? "Command Shift Period to stop" : "Press Escape twice to stop"
     }
 
+    private var lastAudioLevelRedrawMs: Double = 0
+    private var lastAudioLevelMicActive: Bool = false
+
     public func updateAudioLevel(_ level: Double, micActive: Bool) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             // Meter samples can be delivered after mute or pause. Only the state event can open the gate.
             let micActive = micActive && self.isMicActive
+            let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+            let micActiveChanged = micActive != self.lastAudioLevelMicActive
+            if !micActiveChanged && (nowMs - self.lastAudioLevelRedrawMs) < 60.0 {
+                return
+            }
+            self.lastAudioLevelRedrawMs = nowMs
+            self.lastAudioLevelMicActive = micActive
+
             let clamped = CGFloat(max(0.0, min(1.0, level)))
             // Smooth attack / gentle release envelope for organic mic waveform response.
             if micActive {
@@ -2623,12 +2634,14 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
                 self.smoothedAudioLevel = 0.0
             }
 
-            CATransaction.begin()
-            CATransaction.setAnimationDuration(micActive ? 0.08 : 0.14)
-            self.audioRingLayer?.strokeColor = (micActive ? NSColor.systemRed : self.colorForState(self.currentState)).cgColor
-            self.audioRingLayer?.transform = CATransform3DMakeScale(1.0 + clamped * 0.65, 1.0 + clamped * 0.65, 1.0)
-            self.audioRingLayer?.opacity = micActive ? Float(0.35 + clamped * 0.65) : 0.0
-            CATransaction.commit()
+            if let ring = self.audioRingLayer, !ring.isHidden {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                ring.strokeColor = (micActive ? NSColor.systemRed : self.colorForState(self.currentState)).cgColor
+                ring.transform = CATransform3DMakeScale(1.0 + clamped * 0.65, 1.0 + clamped * 0.65, 1.0)
+                ring.opacity = micActive ? Float(0.35 + clamped * 0.65) : 0.0
+                CATransaction.commit()
+            }
 
             if self.isVisible && self.isCompactRecordingMode {
                 self.recordingStatusButton?.update(

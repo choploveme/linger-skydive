@@ -3020,14 +3020,22 @@ export class LiveFrameStore implements LiveFrameSource {
     let currGrid: Float32Array | undefined;
 
     const precomputedGrid = parseLumaGrid64x36Base64(meta.luma_grid_64x36_b64);
+    const metaTileCount =
+      meta.width > 0 && meta.height > 0
+        ? Math.ceil(meta.width / 32) * Math.ceil(meta.height / 32)
+        : Number.POSITIVE_INFINITY;
     const metaFitsMaxEdge =
       meta.width > 0 &&
       meta.height > 0 &&
-      Math.max(meta.width, meta.height) <= this.#params.frameMaxEdge;
+      (Math.max(meta.width, meta.height) <= this.#params.frameMaxEdge ||
+        (this.#params.frameMaxEdge >= 1280 &&
+          metaTileCount <= 1280 &&
+          Math.max(meta.width, meta.height) <= 2048));
 
     if (precomputedGrid && metaFitsMaxEdge) {
       // Zero-decode hot path: native companion already scaled the frame to
-      // <= frameMaxEdge and supplied its CoreGraphics 64x36 grayscale grid.
+      // its tile budget (e.g. 1280x800 on 16:10, 1344x768 on 16:9, 1536x672
+      // on 21:9) and supplied its CoreGraphics 64x36 grayscale grid.
       scaledJpeg = jpeg;
       scaledWidth = Math.round(meta.width);
       scaledHeight = Math.round(meta.height);

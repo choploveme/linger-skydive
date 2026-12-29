@@ -771,7 +771,7 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
 
     private func endRequest(_ request: SFSpeechAudioBufferRecognitionRequest, generation token: UInt64) {
         request.endAudio()
-        timerQueue.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+        timerQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.resolveRelease(token, confirmed: false)
         }
     }

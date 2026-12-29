@@ -906,7 +906,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.stopMicIfNeeded(commit: false)
             if reason == "speech_unconfirmed" {
                 fputs("skydive.voice: native speech unconfirmed; preserving active GUI task\n", stderr)
-                self.overlayController.showBanner("Couldn't confirm what you said. Please try again.")
+                self.overlayController.showBanner("Didn't catch that")
             } else if reason == "speech_recognition_denied" {
                 self.overlayController.showBanner("Enable Speech Recognition in System Settings to use voice")
             } else if reason == "speech_recognition_error" || reason == "speech_recognizer_unavailable" {
@@ -1324,6 +1324,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         // A locked desktop can still produce ScreenCaptureKit frames and AX elements.
         // Reject pending work promptly, then require a new safe frame after unlock.
         let onLock: @Sendable (Notification) -> Void = { [weak self] note in
+            PrivacyPolicy.invalidateDesktopAvailabilityCache()
             guard let self else { return }
             self.stateLock.withLock {
                 self.voicePrivacy.enter(note.name == NSWorkspace.sessionDidResignActiveNotification ? .inactive : .locked)
@@ -1336,6 +1337,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.speechManager.clearAudio()
         }
         let onUnlock: @Sendable (Notification) -> Void = { [weak self] note in
+            PrivacyPolicy.invalidateDesktopAvailabilityCache()
             guard let self else { return }
             self.stateLock.withLock {
                 self.voicePrivacy.leave(note.name == NSWorkspace.sessionDidBecomeActiveNotification ? .inactive : .locked,
@@ -1347,7 +1349,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
             wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
                 forName: name, object: nil, queue: .main
-            ) { [weak self] _ in self?.checkCaptureAfterWake() })
+            ) { [weak self] _ in
+                PrivacyPolicy.invalidateDesktopAvailabilityCache()
+                self?.checkCaptureAfterWake()
+            })
         }
         lockObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: onLock)
@@ -2826,7 +2831,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         let request = stateLock.withLock { () -> AXObservationQueue.Request? in
             guard isStarted, supportsAXRevision, !voicePrivacy.blocked,
-                  (!Self.isTerminalTurnState(taskState) && taskState != .listening && taskState != .paused) || isMicStreaming,
+                  (!Self.isTerminalTurnState(taskState) && taskState != .listening && taskState != .paused)
+                    || axPendingSubmissionUntilMs > now,
                   let request = axObservations.latest, !request.target.background else { return nil }
             let interval = axObserverMonitor.coverageComplete(for: request.target.pid) ? 2000.0 : 500.0
             guard now - axObservations.lastScanMs >= interval else { return nil }
