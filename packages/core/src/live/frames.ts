@@ -6,7 +6,7 @@
 import {
   goalRequirement,
   READ_ONLY_QUERY_INTENT_RE,
-  hasPointerVeto,
+  analyzeGoal,
   SINGLE_CLICK_INTENT_RE,
   SINGLE_DRAG_INTENT_RE,
 } from "./task-policy.js";
@@ -1048,7 +1048,7 @@ export function isSingleTargetClickGoal(
   },
 ): boolean {
   if (!rawGoal?.trim()) return false;
-  const goal = rawGoal.trim().replaceAll("’", "'");
+  const { primary: goal, restricted, requirement } = analyzeGoal(rawGoal);
   if (
     goal
       .split(/[\r\n:：]/u)
@@ -1056,10 +1056,7 @@ export function isSingleTargetClickGoal(
     MULTI_STEP_WORKFLOW_RE.test(goal.replace(/\s+/gu, " "))
   )
     return false;
-  if (goalRequirement(goal) === "read_only") return false;
-  // A trailing exclusion can narrow an existing point proposal, but
-  // cannot authorize a fresh search for a different control.
-  if (hasPointerVeto(goal)) return options?.hasPointProposal === true;
+  if (requirement === "read_only") return false;
   if (
     /[?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch|twice|hover)\b|(?:等待|等到|如果|出现时|以后|悬停)/iu.test(
       goal,
@@ -1069,6 +1066,8 @@ export function isSingleTargetClickGoal(
   const [initial] = goal.split(" | Live user updates:", 1);
   if (!initial?.trim()) return false;
   if (SINGLE_DRAG_INTENT_RE.test(initial)) return options?.allowDrag === true;
+  // A distinct exclusion may refine a proposed point, never start a search.
+  if (restricted && !options?.hasPointProposal) return false;
   if (SINGLE_CLICK_INTENT_RE.test(initial)) return true;
 
   // A noun phrase or a goal that may require navigation can describe an

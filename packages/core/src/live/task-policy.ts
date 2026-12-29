@@ -17,7 +17,7 @@ export const SINGLE_CLICK_INTENT_RE =
 export const SINGLE_DRAG_INTENT_RE = /\bdrag\b|(?:拖动|拖拽)/iu;
 
 const NEGATIVE_CLICK_INTENT_RE =
-  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:(?:double|right|left)[ -])?(?:click|clicking|tap|tapping|press|pressing|interact|operate|turn|toggle|enable|disable|select|choose|open|close|check|uncheck|tick|untick|hit|drag|dismiss|focus|minimize|maximize)\b|(?:不要|别|请勿|切勿|禁止|不用|无需|不准|不可|不能)(?:去|再)?(?:点击|单击|双击|右键|点一下|点按|点选|按下|按|点|操作|执行|开启|打开|启用|停用|关闭|切换|选中|勾选|拖动|拖拽)|(?:不点击|别点|勿点)/iu;
+  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:(?:double|right|left)[ -])?(?:click|clicking|tap|tapping|press|pressing|interact|operate|turn(?:\s+(?:on|off))?|toggle|enable|disable|select|choose|open|close|check|uncheck|tick|untick|hit|drag|dismiss|focus|minimize|maximize)\b|(?:不要|别|请勿|切勿|禁止|不用|无需|不准|不可|不能)(?:去|再)?(?:点击|单击|双击|右键|点一下|点按|点选|按下|按|点|操作|执行|开启|打开|启用|停用|关闭|切换|选中|取消勾选|勾选|拖动|拖拽)|(?:不点击|别点|勿点)/iu;
 const NO_CLICK =
   /\b(?:(?:do\s+not|don['’]t|never|without|avoid|no)\s+(?:\w+[\s-]+){0,2}(?:click(?:ing|s)?|tap(?:ping)?|press(?:ing)?|interact|operate)|read[ -]only)\b|(?:不要|不许|禁止|不准|不能|不用|无需|别|切勿|不可|勿|不)(?:再|去|直接|帮我|实际|进行|任何|用鼠标){0,3}(?:点|双击|单击|右键|按|操作|执行)|只读/iu;
 // Keep prohibitions on the requested action and live corrections binding.
@@ -26,56 +26,87 @@ export function hasPointerVeto(goal: string): boolean {
   const text = goal
     .replaceAll("’", "'")
     .replace(
-      /\b(enable|disable|toggle|click|select) (?:the )?read-only(?=\s*(?:mode|button|checkbox)?[.!]?$)/iu,
+      /\b(enable|disable|toggle|click|tap|press|select|choose|check|uncheck|tick|untick|turn\s+(?:on|off))\s+(?:the\s+)?read[ -]only\b(?=(?:\s+(?:mode|button|checkbox|option|toggle|switch))?(?:\s+(?:in|on|under|from)\b|\s*[,;.!—]|$))/giu,
       "$1 control",
+    )
+    .replace(
+      /(点击|点选|切换|勾选|启用|停用|开启|关闭|选中)\s*只读/gu,
+      "$1控件",
     );
   return NEGATIVE_CLICK_INTENT_RE.test(text) || NO_CLICK.test(text);
 }
 
+// Keep offsets so quoted instructions are inert while original labels can
+// still be compared on either side of a real exclusion.
+function maskQuoted(text: string): string {
+  return text.replace(/"[^"\n]*"|“[^”\n]*”/gu, (label) =>
+    "…".repeat(label.length),
+  );
+}
+
+function controlLabel(text: string): string {
+  return text
+    .normalize("NFC")
+    .toLowerCase()
+    .trim()
+    .replace(/^(?:(?:the|any|this|that)\s+|这个|那个)/u, "")
+    .replace(/\s+(?:if|unless|when)\s+.*$/u, "")
+    .replace(/(?:\s+(?:once|twice|again)|[一两]次)$/u, "")
+    .replace(
+      /(?:\s+(?:button|icon|checkbox|box|option|toggle)|按钮|图标|复选框)$/u,
+      "",
+    )
+    .replace(/["“”]/gu, "")
+    .trim();
+}
+
 // Only a distinct, trailing exclusion may be separated from an affirmative
 // action. Do not discard another prohibition or user amendment in its scope.
-function primaryRequest(goal: string): string | undefined {
-  if (/[\r\n?？]| \| Live user updates:/u.test(goal)) return;
-  const match =
-    /(?:^|[:：]\s*)((?:please\s+)?(?:click|tap|drag)\s+(.+?))\s*(?:[.,;—]\s*|\s+)(?:(if\s+[^,]+),\s*)?(?:do not|don't|never|without|avoid)\s+(?:click(?:ing)?|tap(?:ping)?)\s+([^.,;—]+)[.!]?$/iu.exec(
-      goal,
-    ) ??
-    /((?:请)?(?:点击|点一下|点|拖动|拖拽)(.+?))[，,。]\s*(?:不要|别|禁止)点(?:击)?([^，。]+)[。]?$/u.exec(
-      goal,
-    );
+function primaryRequest(text: string, masked: string) {
+  if (/[\r\n?？]| \| Live user updates:/u.test(masked)) return;
+  const veto = NEGATIVE_CLICK_INTENT_RE.exec(masked);
+  if (!veto || !veto.index) return;
+  const before = masked.slice(0, veto.index);
+  const boundary = /(?:[.,;—，。；]\s*|\s+)(if\s+[^,]+,\s*)?$/iu.exec(before);
+  if (!boundary || hasPointerVeto(before)) return;
+  const primary = before.slice(0, boundary.index).trimEnd();
+  const start = primary.replace(
+    /^(?:[^:：]*[:：]\s*)?(?:please\s+|请|帮我)?/iu,
+    "",
+  );
+  const action = [
+    SINGLE_CLICK_INTENT_RE.exec(start),
+    SINGLE_DRAG_INTENT_RE.exec(start),
+    /^(?:如果.+才)?点/u.exec(start),
+  ].find((match) => match?.index === 0);
+  if (!action) return;
+  // The checkbox detector consumes the label as part of its match.
+  const verb = /^check\b/iu.test(action[0]) ? "check" : action[0];
+  const requested = controlLabel(
+    text.slice(primary.length - start.length + verb.length, primary.length),
+  );
+  const suffix = text
+    .slice(veto.index + veto[0].length)
+    .trim()
+    .replace(/[.!。！]$/u, "");
+  const maskedSuffix = maskQuoted(suffix);
   if (
-    !match ||
-    hasPointerVeto(goal.slice(0, match.index)) ||
-    hasPointerVeto(match[1]!)
+    !requested ||
+    /[.,;—，。；]|\s+(?:and|or)\s+/iu.test(maskedSuffix) ||
+    hasPointerVeto(maskedSuffix)
   )
     return;
-  const normalize = (text: string) =>
-    text
-      .toLowerCase()
-      .replace(/["“”]/gu, "")
-      .trim()
-      .replace(/^(?:the |any )/u, "")
-      .replace(/\s+(?:button|icon)$/u, "");
-  const requested = normalize(match[2]!);
-  const excluded = normalize(match.at(-1)!);
+  const excluded = controlLabel(suffix);
+  if (!excluded || requested === excluded) return;
+  const conditional = Boolean(boundary[1]);
   if (
-    !excluded ||
+    !conditional &&
     /^(?:it|anything|anywhere|button|icon|this|that|here|任何.*|它|这个)$/iu.test(
       excluded,
     )
-  ) {
-    if (!match[4] || !match[3]) return;
-  } else if (
-    requested.includes(excluded) ||
-    excluded.includes(requested) ||
-    hasPointerVeto(excluded)
   )
     return;
-  return (
-    goal.slice(0, match.index) +
-    match[1] +
-    (match[4] && match[3] ? " " + match[3] : "")
-  );
+  return { primary, conditional };
 }
 
 export const READ_ONLY_QUERY_INTENT_RE =
@@ -90,13 +121,25 @@ const CONDITIONAL =
 const QUESTION =
   /^(?:what|which|why|where|when|how|who|did|does|is|are|explain|describe|tell me about)\b|^(?:请问|为什么|如何|怎么|是否|什么|在哪|解释)|(?:是什么|了吗|在哪里)[？?。]*$/iu;
 
-export function goalRequirement(raw: string): GoalRequirement {
+export function analyzeGoal(raw: string) {
   const text = raw.trim().replaceAll("’", "'");
-  const unquoted = text.replace(/"[^"\n]*"|“[^”\n]*”/gu, "…");
-  // Ignore quoted instructions in a typing task, but compare actual
-  // label names when an exclusion appears outside the quotes.
-  const goal = hasPointerVeto(unquoted) ? primaryRequest(text) : unquoted;
-  if (!goal) return "read_only";
+  const masked = maskQuoted(text);
+  const restricted = hasPointerVeto(masked);
+  const request = restricted
+    ? primaryRequest(text, masked)
+    : { primary: masked, conditional: false };
+  const primary = request?.primary ?? "";
+  const requirement: GoalRequirement = request
+    ? classifyRequest(primary, request.conditional)
+    : "read_only";
+  return { primary, restricted, requirement };
+}
+
+export function goalRequirement(raw: string): GoalRequirement {
+  return analyzeGoal(raw).requirement;
+}
+
+function classifyRequest(goal: string, conditional: boolean): GoalRequirement {
   const click = CLICK.test(goal);
   if (
     (LOCATION_ONLY.test(goal) || READ_ONLY_QUERY_INTENT_RE.test(goal)) &&
@@ -105,7 +148,8 @@ export function goalRequirement(raw: string): GoalRequirement {
   )
     return "read_only";
   if (QUESTION.test(goal)) return click ? "read_only" : "other";
-  if (click) return CONDITIONAL.test(goal) ? "conditional" : "click";
+  if (click)
+    return conditional || CONDITIONAL.test(goal) ? "conditional" : "click";
   if (
     OPERATION.test(goal) ||
     SINGLE_CLICK_INTENT_RE.test(goal) ||
@@ -226,6 +270,7 @@ export function clarificationAnswer(
   input: string,
   question: string,
   labels: readonly string[] = [],
+  { allowOpenName = true } = {},
 ): "resume" | "ambiguous" | "cancel" | undefined {
   const text = input
     .trim()
@@ -253,6 +298,7 @@ export function clarificationAnswer(
   // Only our own open question accepts a new name without a list of options.
   // A different task or a generic phrase must not inherit the pending click.
   if (
+    allowOpenName &&
     !options.length &&
     (question === askForControl.en || question === askForControl.zh) &&
     !/^(?:the )?(?:name|location|control|button|it|位置|名字|名称|控件|按钮|那个|这个)$/iu.test(

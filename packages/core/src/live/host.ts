@@ -140,6 +140,8 @@ import {
   routeIntent,
   type IntentRoute,
   isRecentAgentSayEcho,
+  normalizeCompactForEcho,
+  isAmbientBackchannelOrNonCommand,
   type UtteranceTriageContext,
   type VoiceIntentClassifier,
   hasExplicitDesktopActionIntent,
@@ -8452,6 +8454,49 @@ export class LiveSkydiveHost extends EventEmitter {
     },
   ): void {
     const now = this.#clock();
+    const pending = this.#clarification;
+    const answer =
+      pending &&
+      now <= pending.expiresAt &&
+      this.#settings.mode === "drive" &&
+      !this.#intentSuppressed() &&
+      !this.#loop.hasActiveTask &&
+      !this.#executor.hasPendingConfirmation
+        ? clarificationAnswer(
+            trimmed,
+            pending.question,
+            pending.candidateLabels,
+            {
+              // A fragment of an open question or an unrelated filler is not
+              // a control name. A short label such as X can still be an answer.
+              allowOpenName:
+                triage.decision !== "drop" ||
+                (triage.reason === "ambient_backchannel" &&
+                  !isAmbientBackchannelOrNonCommand(trimmed, true)),
+            },
+          )
+        : undefined;
+    // A control name can be part of the question itself, or shorter than
+    // the normal noise threshold. Never accept the whole spoken question
+    // or a progress notification as an answer.
+    if (
+      answer === "resume" &&
+      triage.decision === "drop" &&
+      (triage.reason === "tts_echo" ||
+        triage.reason === "ambient_backchannel") &&
+      normalizeCompactForEcho(trimmed) !==
+        normalizeCompactForEcho(this.#lastAgentSayText ?? "") &&
+      !(
+        this.#progressEcho &&
+        isRecentAgentSayEcho({
+          transcript: trimmed,
+          nowMs: now,
+          ...this.#progressEcho,
+        })
+      )
+    ) {
+      triage = { decision: "clarify", reason: "clarification_answer" };
+    }
     this.#metrics.recordVoiceTriage(triage.decision);
     this.#logger.info("skydive.voice.triage", {
       decision: triage.decision,
@@ -8459,16 +8504,8 @@ export class LiveSkydiveHost extends EventEmitter {
     });
 
     if (
-      this.#clarification &&
-      this.#clock() <= this.#clarification.expiresAt &&
-      !this.#loop.hasActiveTask &&
-      !this.#executor.hasPendingConfirmation &&
-      (triage.decision === "clarify" || triage.decision === "soft_steer") &&
-      clarificationAnswer(
-        trimmed,
-        this.#clarification.question,
-        this.#clarification.candidateLabels,
-      )
+      answer &&
+      (triage.decision === "clarify" || triage.decision === "soft_steer")
     ) {
       this.#releaseSpeechHold("allow");
       this.#sendUserCaption(trimmed, true, "voice");

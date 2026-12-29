@@ -3064,10 +3064,19 @@ describe("Direct request completion evidence", () => {
     await loop.close();
   });
 
+  const resumedLogin = "点击页面上loin。 | Live user updates: 对，就是 Login";
   it.each([
-    "Click Export once",
-    "点击页面上loin。 | Live user updates: 对，就是 Login",
-  ])("allows a reviewed correction on %s", async (goal) => {
+    ["Click Export once", "click 70 80"],
+    [resumedLogin, "click 70 80"],
+    [
+      "Click Export once",
+      'say "Retrying Export"\n# corrected point\nclick 70 80',
+    ],
+    ["Click Export once", "Press Export at (70, 80)"],
+    [resumedLogin, "Select Login at (70, 80)"],
+    [resumedLogin, "Window focused; try Login again"],
+    ["Click Export once", "Retry the click"],
+  ])("allows a reviewed correction on %s with %s", async (goal, nextPlan) => {
     const { loop, model, executor } = fixture();
     model.enqueueFast(
       ['click 30 40\ndone "clicked"\n'],
@@ -3077,7 +3086,7 @@ describe("Direct request completion evidence", () => {
       content: JSON.stringify({
         goal_met: false,
         keep_running: true,
-        next_plan: "click 70 80",
+        next_plan: nextPlan,
       }),
       elapsedMs: 1,
     });
@@ -3092,10 +3101,71 @@ describe("Direct request completion evidence", () => {
       await loop.close();
     }
   });
+  it("does not complete on the old receipt when a Slow correction never ran", async () => {
+    const { loop, model, executor } = fixture();
+    model.enqueueFast(
+      ['click 30 40\ndone "clicked"\n'],
+      ['done "corrected"\n'],
+    );
+    model.enqueueSlow({
+      content: JSON.stringify({
+        goal_met: false,
+        keep_running: true,
+        next_plan: 'say "Retrying Export"\nclick 70 80',
+      }),
+      elapsedMs: 1,
+    });
+    try {
+      expect(await loop.submitTask("Click Export once")).toMatchObject({
+        status: "paused",
+        reason: "missing_action_receipt",
+      });
+      expect(executor.calls.map((v) => v.command.raw)).toEqual(["click 30 40"]);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each([
+    "wait 300",
+    "move 70 80",
+    "scroll down",
+    "press Enter",
+    'say "Click again"',
+    "Verify Export, do not click again",
+    "Retry verification",
+    "Try scrolling again",
+    'say "One moment"\nwait 300\nclick 70 80',
+  ])("keeps the duplicate click guard on %s", async (nextPlan) => {
+    const { loop, model, executor } = fixture();
+    model.enqueueFast(
+      ['click 30 40\ndone "clicked"\n'],
+      ['click 70 80\ndone "corrected"\n'],
+    );
+    model.enqueueSlow({
+      content: JSON.stringify({
+        goal_met: false,
+        keep_running: true,
+        next_plan: nextPlan,
+      }),
+      elapsedMs: 1,
+    });
+    try {
+      await loop.submitTask("Click Export once");
+      expect(model.slowRequests).toHaveLength(2);
+      expect(executor.calls.map((v) => v.command.raw)).toEqual(["click 30 40"]);
+    } finally {
+      await loop.close();
+    }
+  });
   it.each([
     "Click Submit, do not click anything else",
     "Click Submit, do not click Cancel",
     "Disable Read-Only",
+    "Disable Read-Only Mode in Settings",
+    "Toggle Dark Mode, do not click Reset",
+    "点击保存，不要点击保存为",
+    "Click Save As, do not click Save",
   ])(
     "allows the requested action with a narrow exclusion in %s",
     async (goal) => {

@@ -8,6 +8,7 @@ import type {
 } from "../voice/jev-intent.js";
 import { LiveSkydiveHost } from "./host.js";
 import type { LiveSkydiveHostOptions } from "./host/types.js";
+import { askForControl } from "./task-policy.js";
 import { VoiceProgress } from "./voice-progress.js";
 
 const score = (choice: VoiceIntent): IntentScore => ({
@@ -629,16 +630,26 @@ describe("Paused click clarification", () => {
     voiceIntent: VoiceIntentClassifier | false = false,
     nowMs = Date.now,
     labels?: readonly string[],
+    question = "你是指 Login 吗？",
   ) {
     const pair = createInMemoryCompanionTransportPair();
     const issued: string[] = [];
+    const decisions: unknown[] = [];
     const prompts: string[] = [];
     let fast = 0;
     let slow = 0;
     const host = (cleanup = new LiveSkydiveHost({
       transport: pair.hostTransport,
       nowMs,
-      settings: { mode: "drive" },
+      settings: { mode: "drive", spokenRepliesEnabled: false },
+      storagePath: ":memory:",
+      logger: {
+        info(event, data) {
+          if (event === "skydive.voice.triage") decisions.push(data);
+        },
+        warn() {},
+        error() {},
+      },
       enableHostDirectOpen: false,
       enableLocalScreenCaptureFallback: false,
       voiceIntent,
@@ -649,7 +660,7 @@ describe("Paused click clarification", () => {
           prompts.push(text);
           fast++;
           if (fast === 1)
-            yield 'say "你是指 Login 吗？"\ndone "asked for clarification"\n';
+            yield `say ${JSON.stringify(question)}\ndone "asked for clarification"\n`;
           else if (text.includes("Live user updates:"))
             yield 'click 40 40\ndone "clicked"\n';
           else yield 'say "answer"\ndone "answered"\n';
@@ -663,7 +674,7 @@ describe("Paused click clarification", () => {
                     goal_met: false,
                     keep_running: false,
                     reason: "needs_clarification",
-                    user_reply: "你是指 Login 吗？",
+                    user_reply: question,
                     candidate_labels: labels,
                   }
                 : { goal_met: true, keep_running: false },
@@ -674,20 +685,6 @@ describe("Paused click clarification", () => {
         async prefill() {},
         async detectMaxModelLen() {
           return 16000;
-        },
-      },
-      liveExecutor: {
-        beginTask() {},
-        async endTask() {},
-        async releaseAll() {},
-        async execute(command) {
-          issued.push(command.verb);
-          return {
-            command,
-            ok: true,
-            startedAt: Date.now(),
-            finishedAt: Date.now(),
-          };
         },
       },
     }));
@@ -709,6 +706,20 @@ describe("Paused click clarification", () => {
       );
     await host.start();
     const client = pair.createCompanionClient();
+    // Use the real executor so replies populate the host's echo state.
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "say" && msg.data.text === question) issued.push("say");
+      if (msg.type !== "computer.commands") return;
+      issued.push(...msg.data.cmds.map((cmd) => cmd.verb));
+      queueMicrotask(() => {
+        client.sendEnvelope("computer.command.results", {
+          cmd_id: msg.data.cmd_id,
+          ok: true,
+          status: "succeeded",
+          code: "ok",
+        });
+      });
+    });
     client.connect();
     client.sendEnvelope("auth", {
       token: host.authToken,
@@ -734,8 +745,85 @@ describe("Paused click clarification", () => {
       ok: false,
     });
     expect(issued).toEqual(["say"]);
-    return { host, frame, issued, prompts, client };
+    return { host, frame, issued, prompts, client, decisions };
   }
+
+  it.each([
+    [false, "Login", 500],
+    [true, "Login", 500],
+    [false, "OK", 9500],
+    [false, "X", 9500],
+    ["fallback", "OK", 9500],
+  ] as const)(
+    "accepts a spoken label after a real reply (classifier=%s, %s after %d ms)",
+    async (intent, label, delay) => {
+      let now = Date.now();
+      const { frame, client, issued, prompts } = await setup(
+        intent
+          ? async () => {
+              if (intent === "fallback") throw new Error("intent unavailable");
+              return score("CORRECT");
+            }
+          : false,
+        () => now,
+        [label],
+        "Did you mean " + label + "?",
+      );
+      now += delay;
+      frame(2);
+      client.sendEnvelope("input.text", { source: "voice", text: label });
+      await vi.waitFor(() => expect(issued).toEqual(["say", "click"]));
+      expect(prompts[1]).toContain("Live user updates: " + label);
+    },
+  );
+
+  it.each([
+    ["Did you mean Login?", 500, "tts_echo"],
+    ["Logi", 500, "tts_echo"],
+    ["OK", 30001, "ambient_backchannel"],
+  ] as const)(
+    "keeps the voice filter for %s after %d ms",
+    async (text, delay, reason) => {
+      let now = Date.now();
+      const { frame, client, issued, decisions } = await setup(
+        false,
+        () => now,
+        ["Login", "OK"],
+        "Did you mean Login?",
+      );
+      now += delay;
+      frame(2);
+      client.sendEnvelope("input.text", { source: "voice", text });
+      await vi.waitFor(() =>
+        expect(decisions).toContainEqual({ decision: "drop", reason }),
+      );
+      expect(issued).toEqual(["say"]);
+    },
+  );
+
+  it("accepts a single-letter name after an open question but filters filler and echo", async () => {
+    let now = Date.now();
+    const { frame, client, issued, decisions } = await setup(
+      false,
+      () => now,
+      [],
+      askForControl.en,
+    );
+    now += 500;
+    frame(2);
+    for (const [text, reason] of [
+      ["Please", "tts_echo"],
+      ["um", "ambient_backchannel"],
+    ] as const) {
+      client.sendEnvelope("input.text", { source: "voice", text });
+      await vi.waitFor(() =>
+        expect(decisions).toContainEqual({ decision: "drop", reason }),
+      );
+    }
+    client.sendEnvelope("input.text", { source: "voice", text: "X" });
+    await vi.waitFor(() => expect(issued).toEqual(["say", "click"]));
+  });
+
   it("routes a spoken correction through intent triage while the task is waiting", async () => {
     const classify = vi
       .fn<VoiceIntentClassifier>()

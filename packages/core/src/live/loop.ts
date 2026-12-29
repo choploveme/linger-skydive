@@ -586,12 +586,53 @@ function promoteBareAnnotationShape(
   };
 }
 
-function leadingPlanCommand(plan: string): LiveCommand | undefined {
-  const firstLine = plan
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find((l) => l.length > 0);
-  return firstLine ? (parseLiveCommand(firstLine) ?? undefined) : undefined;
+function leadingPlanStep(plan: string, skipReplies = false) {
+  for (const raw of plan.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+    const command = parseLiveCommand(line);
+    if (skipReplies && command?.verb === "say") continue;
+    return { line, command };
+  }
+  return undefined;
+}
+
+// Slow can give Fast a command or describe the correction in prose. Inspect
+// the next action only: a later click after a wait is not a retry yet.
+function requestsClickCorrection(
+  step: ReturnType<typeof leadingPlanStep>,
+  goal: string,
+): boolean {
+  if (!step) return false;
+  const { line, command } = step;
+  if (command && isRoiPointClick(command)) return true;
+  // The grammar can also parse "Press Export at (70, 80)" as a key.
+  if (command && command.verb !== "press") return false;
+  if (goalRequirement(line) === "read_only") return false;
+  if (/^press\s+.+\s+at\s+\(?\d+\s*[, ]\s*\d+/iu.test(line)) return true;
+  if (command) return false;
+  const instruction = line
+    .split(/[.;:!。；：，]\s*/u)
+    .find((part) =>
+      /^(?:please\s+)?(?:(?:(?:double|right)[ -]?)?click\b|(?:tap|select|choose|hit|retry|try|wait|scroll|move|verify|inspect)\b|(?:再|重新)?(?:点击|点一下|选择|按下|重试))/iu.test(
+        part,
+      ),
+    );
+  if (!instruction) return false;
+  const action = instruction.replace(/^please\s+/iu, "");
+  if (/^(?:wait|scroll|move|verify|inspect)\b/iu.test(action)) return false;
+  // "Try Login again" refers to the goal. "Retry verification" does not.
+  const retry = /^(?:try\s+(.+?)\s+again\b|retry\s+(.+)|重试(.+))$/iu.exec(
+    action,
+  );
+  if (retry) {
+    const target = (retry[1] ?? retry[2] ?? retry[3]!).trim().toLowerCase();
+    return (
+      /^(?:(?:the )?(?:click|tap)|点击)$/u.test(target) ||
+      goal.toLowerCase().includes(target)
+    );
+  }
+  return !/^(?:retry|try)\b|^重试/iu.test(action);
 }
 
 async function nextChunkOrAbort(
@@ -5042,9 +5083,9 @@ export class LiveLoop {
               ? askForControl.zh
               : askForControl.en
             : undefined;
-        const firstCommand = leadingPlanCommand(
+        const firstCommand = leadingPlanStep(
           slowRes.decision.nextActionPlan,
-        );
+        )?.command;
         const reply =
           firstCommand?.verb === "say"
             ? firstCommand
@@ -5201,7 +5242,7 @@ export class LiveLoop {
       // Keep Slow's concrete correction and verify it at native resolution.
       // A search can supply a hint, never an executable click.
       const searchFrame = thinkFrames.at(-1) ?? slowPostFrame ?? currentFrame;
-      const plannedCommand = leadingPlanCommand(activePlan);
+      const plannedStep = leadingPlanStep(activePlan, true);
       // Only a continuing review with visual evidence and a fresh action
       // plan may reopen a click. An uncertain receipt remains non-replayable.
       if (
@@ -5211,9 +5252,7 @@ export class LiveLoop {
         clickReceiptGoal === reviewGoal &&
         searchFrame &&
         !searchFrame.secureInput &&
-        (plannedCommand
-          ? isRoiPointClick(plannedCommand)
-          : goalRequirement(activePlan) === "click")
+        requestsClickCorrection(plannedStep, reviewGoal)
       ) {
         clickReceiptGoal = undefined;
       }
@@ -5221,7 +5260,7 @@ export class LiveLoop {
         !quadrantRescueAttempted &&
         !slowRes.usedRoiZoom &&
         (missingClick || (noGuiEvidence && requirement === "operation")) &&
-        (!plannedCommand || !isRoiPointClick(plannedCommand)) &&
+        (!plannedStep?.command || !isRoiPointClick(plannedStep.command)) &&
         step < stepLimit &&
         !taskHadAnyGuiAction &&
         !taskHadAnyOverlayAction &&

@@ -85,6 +85,20 @@ class SequenceFrameSource implements LiveFrameSource {
 }
 
 describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and progress-aware stall Slow", () => {
+  it("refines a drag start even with a separate excluded control", () => {
+    expect(
+      shouldTriggerConditional4KRoiZoom({
+        command: parseLiveCommand("drag 100 100 500 500")!,
+        frame: makeDownscaledRetinaFrame(1, 100),
+        hasHighConfidenceAxHit: false,
+        isMotionTurn: false,
+        isTaskKind: true,
+        isSpeculative: false,
+        targetGoal: "Drag the slider without clicking Reset",
+      }),
+    ).toBe(true);
+  });
+
   it("does not grant ROI zoom or rescue based on a task label", () => {
     const frame = makeDownscaledRetinaFrame(1, 100);
     const command = parseLiveCommand("click 487 429")!;
@@ -108,6 +122,11 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
       ["点击搜索框然后输入天气", false],
       ["Do not click the button", false],
       ["Click Save — do NOT click Cancel", false, true],
+      ["Click Save, do not click Save As", false, true],
+      ["Toggle Dark Mode, do not click Reset", false, true],
+      ["Click Submit twice, do not click Cancel", false],
+      ['Type "do not click" into the search box', false],
+      ["Drag the slider without clicking Reset", false],
       [
         "Click Save. If it is not on screen, do NOT click anything.",
         false,
