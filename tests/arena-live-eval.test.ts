@@ -1349,9 +1349,10 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         };
       }
 
-      // Round 2 (after status === "paused"): verify Web Audio PCM SHA-256 cue + onset frame anchor arrived!
+      // Round 2 (after status === "paused"): only the spoken instruction and its onset anchor survive.
       const serialized = JSON.stringify(req.body.messages);
       expect(serialized).toContain("上一张，帮我留下来。");
+      expect(serialized).not.toMatch(/Yeah\.|Arena spoken audio cue/);
       expect(serialized).toMatch(/live_frame=seq#|Speech-onset anchor/);
       return {
         body: {
@@ -1389,7 +1390,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       let emittedClip = false;
       const sttAdapter = new FakeSttAdapter(() => {
         sttCalls += 1;
-        return "上一张，帮我留下来。";
+        return sttCalls === 1 ? "Yeah." : "上一张，帮我留下来。";
       });
 
       const browserFactory: LiveEvalBrowserFactory = {
@@ -1461,9 +1462,9 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
                 !emittedClip
               ) {
                 emittedClip = true;
-                // Push BOTH a manifest-oracle hash (MUST be ignored in default acoustic-live!)
-                // AND a raw 24kHz PCM16 chunk (transcribed via real VoiceSessionController + sttAdapter!).
+                // Ignore the oracle hash and the first clip's ambient interjection.
                 queuedCues.push(`__pcm_sha256__:${fakeClipSha}@45ms`);
+                queuedCues.push(`__pcm16_24k_b64__:${pcmB64}@100ms`);
                 queuedCues.push(`__pcm16_24k_b64__:${pcmB64}@45ms`);
               }
               return queuedCues.splice(0, queuedCues.length);
@@ -1494,7 +1495,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       expect(b1.score).toBe(820);
       expect(report.summary.avgScore).toBe(820);
       expect(report.summary.audioMode).toBe("acoustic-live");
-      expect(sttCalls).toBe(1);
+      expect(sttCalls).toBe(2);
       expect(slowCalls).toBe(2);
       expect(fastCalls).toBe(3);
     } finally {

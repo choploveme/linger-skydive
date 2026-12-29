@@ -208,12 +208,7 @@ import {
 } from "./model-client.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type { LiveTargetOs } from "./prompts.js";
-import {
-  isAmbientAudioCueFiller,
-  isBackgroundMusicHallucinationPartial,
-  LiveTriggerRouter,
-  stripVoiceFillers,
-} from "./triggers.js";
+import { LiveTriggerRouter, stripVoiceFillers } from "./triggers.js";
 import type {
   ChatMessage,
   LiveActionResult,
@@ -3948,27 +3943,7 @@ export class LiveSkydiveHost extends EventEmitter {
     },
   ): void {
     const trimmed = text.trim();
-    if (!trimmed) return;
-    // Strip optional "[Arena spoken audio cue ...]: " envelope so ambient SFX
-    // filler hallucinations ("嗯。", "啊。", etc.) never bump `#liveSpeechEpoch`
-    // or abort active `wait` / GUI turns into a Slow-gear storm. Scope the
-    // non-CJK/non-Latin music-hallucination filter strictly to audio-cue
-    // envelopes so short Kana/Hangul programmatic pushLiveSpeech calls survive.
-    const isAudioCueEnvelope = /^\[[^\]]*\baudio\s+cue\b[^\]]*\]:\s*/i.test(
-      trimmed,
-    );
-    const payload = isAudioCueEnvelope
-      ? trimmed.replace(/^\[[^\]]*\baudio\s+cue\b[^\]]*\]:\s*/i, "").trim()
-      : trimmed;
-    const cleaned = stripVoiceFillers(payload);
-    if (
-      !cleaned ||
-      (isAudioCueEnvelope &&
-        (isBackgroundMusicHallucinationPartial(cleaned) ||
-          isAmbientAudioCueFiller(cleaned)))
-    ) {
-      return;
-    }
+    if (!stripVoiceFillers(trimmed)) return;
     if (options?.preempt !== false) {
       this.#liveSpeechEpoch += 1;
     }

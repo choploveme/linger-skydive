@@ -88,30 +88,57 @@ class SequenceFrameSource implements LiveFrameSource {
 }
 
 describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and progress-aware stall Slow", () => {
-  it("gates stateless 4K ROI and quadrant rescue away from free-text multi-step goals on Step 1 and Step > 1 while preserving ScreenSpot-Pro / OSWorld-G", () => {
+  it("does not grant ROI zoom or rescue based on a task label", () => {
+    const frame = makeDownscaledRetinaFrame(1, 100);
+    const command = parseLiveCommand("click 487 429")!;
+    for (const [request, eligible] of [
+      ["Click the Export icon", true],
+      ["点击自动保存开关", true],
+      ["打开自动保存", false],
+      ["Export icon", false],
+      ["Open Settings then click Export", false],
+      ["点击搜索框然后输入天气", false],
+      ["Do not click the button", false],
+      ["Do not click anything.\nTarget request: Click Save", false],
+      ["Click Save\nTarget: then click Exit", false],
+      ["不要点击这个按钮", false],
+      ["Click Save | Live user updates: never click it", false],
+    ] as const) {
+      for (const prefix of [
+        "",
+        "Target request: ",
+        "Target: ",
+        "Objective: ",
+        "Locate: ",
+      ]) {
+        const goal = prefix + request;
+        expect(isSingleTargetClickGoal(goal), goal).toBe(eligible);
+        expect(
+          shouldTriggerConditional4KRoiZoom({
+            command,
+            frame,
+            hasHighConfidenceAxHit: false,
+            isMotionTurn: false,
+            isTaskKind: true,
+            isSpeculative: false,
+            targetGoal: goal,
+          }),
+          goal,
+        ).toBe(eligible);
+        expect(
+          shouldTriggerHighResQuadrantRescue(frame, "not found", undefined, {
+            mode: "drive",
+            taskGoal: goal,
+          }),
+          goal,
+        ).toBe(eligible);
+      }
+    }
+  });
+
+  it("gates stateless 4K ROI and quadrant rescue away from multi-step goals and later actions", () => {
     const frameRetina = makeDownscaledRetinaFrame(1, 100);
     const clickCmd = parseLiveCommand("click 487 429")!;
-
-    // Explicit single-target grounding prompts (ScreenSpot-Pro / OSWorld-G) MUST stay enabled on Step 1.
-    expect(
-      isSingleTargetClickGoal(
-        "Single-screen desktop grounding check: click once.\nTarget request: 12x12 grid button",
-      ),
-    ).toBe(true);
-    expect(
-      shouldTriggerConditional4KRoiZoom({
-        command: clickCmd,
-        frame: frameRetina,
-        hasHighConfidenceAxHit: false,
-        isMotionTurn: false,
-        isTaskKind: true,
-        isSpeculative: false,
-        hasPriorTaskActions: false,
-        hasActivePlan: false,
-        targetGoal:
-          "Single-screen desktop grounding check.\nTarget request: Export icon",
-      }),
-    ).toBe(true);
 
     // Direct single-click free-text goals stay enabled on Step 1 (including buttons named "Next").
     expect(isSingleTargetClickGoal("Click tiny hidden 4K icon")).toBe(true);
@@ -165,7 +192,7 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
         isTaskKind: true,
         isSpeculative: false,
         hasPriorTaskActions: true,
-        targetGoal: "Target request: Export icon",
+        targetGoal: "Click the Export icon",
       }),
     ).toBe(false);
     expect(

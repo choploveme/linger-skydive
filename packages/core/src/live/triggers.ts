@@ -189,7 +189,7 @@ const AMBIENT_AUDIO_CUE_FILLERS = new Set<string>([
  * Rejects standalone interjection/filler ASR hallucinations emitted over
  * background game music or SFX (e.g. `"Yeah."`, `"嗯。"`) while preserving
  * actionable short replies (`"yes"`, `"no"`, `"ok"`, `"stop"`, `"停"`, `"好"`).
- * Scope callers strictly to ambient audio-cue envelopes.
+ * Apply only to transcripts from ambient system audio.
  */
 export function isAmbientAudioCueFiller(cleaned: string): boolean {
   if (!cleaned) return true;

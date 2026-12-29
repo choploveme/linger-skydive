@@ -3579,6 +3579,8 @@ export async function runArenaLiveEval(
 
               if (resolvedCue.length > 0) {
                 if (!isPitchCue) {
+                  // Filter ambient ASR at capture time. A user's words never
+                  // tell the desktop host which channel produced them.
                   const cleanedCue = stripVoiceFillers(resolvedCue);
                   if (
                     !cleanedCue ||

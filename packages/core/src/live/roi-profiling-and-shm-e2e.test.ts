@@ -91,7 +91,11 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     );
   });
 
-  it("triggers 4K quadrant rescue end-to-end when taskGoal uses the grounding wrapper prompt", async () => {
+  it.each([
+    "Click the tiny Extensions icon in the top toolbar.",
+    "Click the tiny Extensions icon.\nTarget: the one in the top toolbar.",
+  ])("keeps the full request in quadrant and zoom prompts for %s", async (goal) => {
+    const cropPrompts: string[] = [];
     const frame4k: LiveFrame = {
       seq: 1,
       companionSeq: 1,
@@ -120,8 +124,19 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
         const sys =
           typeof messages[0]?.content === "string" ? messages[0].content : "";
         if (fastCalls === 1) {
-          yield 'done "absent"\n';
+          yield 'done "not found"\n';
           return;
+        }
+        if (
+          sys.includes("quadrant") ||
+          sys.includes("zoomed screenshot crop")
+        ) {
+          const content = messages[1]?.content;
+          if (Array.isArray(content)) {
+            for (const part of content) {
+              if (part.type === "text") cropPrompts.push(part.text);
+            }
+          }
         }
         if (sys.includes("quadrant")) {
           // Only Quadrant 0 sees the tiny icon
@@ -139,7 +154,7 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
       async completeSlow() {
         return {
           content:
-            '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":"absent"}',
+            '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":"not found"}',
           elapsedMs: 12,
         };
       },
@@ -177,9 +192,11 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     });
 
     try {
-      const groundingPrompt =
-        'Single-screen desktop grounding check: click the exact UI target requested below once, then stop with done. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent".\nTarget request: click the tiny Extensions icon';
-      await loop.submitTask(groundingPrompt);
+      await loop.submitTask(goal);
+      expect(cropPrompts).toHaveLength(5);
+      for (const prompt of cropPrompts) {
+        expect(prompt).toBe("Locate: " + goal);
+      }
       // 4 quadrant passes + 1 512px consistency pass = 5 inspect calls
       expect(inspectCalls).toBe(5);
       expect(dispatched.some((c) => c.verb === "click")).toBe(true);

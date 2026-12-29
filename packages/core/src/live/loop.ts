@@ -51,7 +51,6 @@ import {
   DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE,
   detectTargetPatchSwap,
   downscaleJpegWithDimensions,
-  extractRoiTargetObjective,
   formatMotionKinematicsNote,
   parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
@@ -94,7 +93,7 @@ import {
   type LiveShellRunner,
   type LiveWatchCleanupResult,
 } from "./slow-gear.js";
-import { isAmbientAudioCueFiller, stripVoiceFillers } from "./triggers.js";
+import { stripVoiceFillers } from "./triggers.js";
 import { OnsetFrameAnchorTracker } from "../voice/onset-frame-anchor.js";
 import type {
   ChatMessage,
@@ -1209,17 +1208,8 @@ export class LiveLoop {
     ) {
       return note;
     }
-    const isAudioCueEnvelope = /^\[[^\]]*\baudio\s+cue\b[^\]]*\]:\s*/i.test(
-      note,
-    );
-    const cleanCue = note
-      .replace(/^\[[^\]]*\baudio\s+cue[^\]]*\]:\s*/i, "")
-      .trim()
-      .slice(0, 140);
+    const cleanCue = note.slice(0, 140);
     const stripped = stripVoiceFillers(cleanCue);
-    if (isAudioCueEnvelope && isAmbientAudioCueFiller(stripped)) {
-      return note;
-    }
     const substantiveCue = stripped.replace(
       /[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a—_()[\]-]/gu,
       "",
@@ -6763,7 +6753,7 @@ export class LiveLoop {
     readonly point?: readonly [number, number];
     readonly budgetExceeded: boolean;
   }> {
-    const objective = extractRoiTargetObjective(rawGoal);
+    const objective = rawGoal.trim();
     const probeCmd = parseLiveCommand("click 500 500");
     if (!objective || !probeCmd) {
       return { budgetExceeded: false };
@@ -7009,7 +6999,7 @@ export class LiveLoop {
     readonly command: LiveCommand;
     readonly budgetExceeded: boolean;
   }> {
-    const objective = extractRoiTargetObjective(targetGoal ?? "");
+    const objective = targetGoal?.trim();
     if (!objective) {
       return { command: cmd, budgetExceeded: false };
     }

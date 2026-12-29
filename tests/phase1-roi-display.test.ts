@@ -15,7 +15,6 @@ import { LiveLedger } from "../packages/core/src/live/ledger.js";
 import {
   clampRoiRectToBounds,
   computeRoi512Plan,
-  extractRoiTargetObjective,
   LiveFrameStore,
   parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
@@ -396,16 +395,6 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(selectRoiZoomProfile(frame4k).initialCropSize).toBe(768);
     expect(selectRoiZoomProfile(frame4k).refineCropSize).toBe(512);
 
-    expect(
-      extractRoiTargetObjective(
-        "Single-screen check: do not click if missing.\nTarget request: Click the Export button",
-      ),
-    ).toBe("Click the Export button");
-    expect(
-      extractRoiTargetObjective(
-        "Target: Click Save\nNote: confirm | Live user updates: Click Cancel instead",
-      ),
-    ).toBe("Click Save | Live user updates: Click Cancel instead");
     expect(parseRoiRefinementFallback("click [494, 341]", 1000, 1000)).toEqual({
       kind: "point",
       x: 494,
@@ -731,15 +720,14 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
         taskGoal: "Check if button exists; do NOT click anything",
       }),
     ).toBe(false);
-    // Grounding wrapper prompts contain conditional refusal boilerplate ("do NOT click anything"),
-    // which must NOT suppress quadrant rescue when the extracted `Target request:` wants a click.
+    // A label cannot hide restrictions from any part of the request.
     expect(
       shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
         mode: "drive",
         taskGoal:
           'Single-screen desktop grounding check: click the exact UI target requested below once, then stop with done. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent".\nTarget request: click the Extensions icon',
       }),
-    ).toBe(true);
+    ).toBe(false);
     // Inner negative-click target, multi-line read-only directives, or live user amendment must still block quadrant rescue.
     expect(
       shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {

@@ -585,72 +585,28 @@ export function selectRoiZoomProfile(frame: LiveFrame): RoiZoomProfile {
   };
 }
 
-const EXPLICIT_ROI_TARGET_LINE_RE =
-  /^\s*(?:target\s+request|target|locate|objective)\s*:\s*(.+?)\s*$/i;
-const STRICT_SINGLE_TARGET_LABEL_RE =
-  /^\s*(?:target\s+request|target|locate)\s*:\s*(.+?)\s*$/i;
-
-/**
- * Returns `true` when `rawGoal` explicitly wraps a single grounding target
- * (e.g. `Target request: ...` / `Target: ...` / `Locate: ...`).
- */
-export function hasExplicitRoiTargetLabel(rawGoal: string): boolean {
-  const trimmed = rawGoal.trim();
-  if (!trimmed) return false;
-  const updateSep = trimmed.indexOf(" | Live user updates:");
-  const body = updateSep >= 0 ? trimmed.slice(0, updateSep) : trimmed;
-  for (const line of body.split(/\r?\n/)) {
-    const m = STRICT_SINGLE_TARGET_LABEL_RE.exec(line);
-    if (m && m[1]?.trim()) return true;
-  }
-  return false;
-}
-
 const MULTI_STEP_WORKFLOW_RE =
   /\b(?:then|after\s+that|finally)\b|\bnext\s*[,:]|\bnext\s+(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|search|send|select|open|close|save|submit|delete|go)\b|\band\s+(?:then\s+)?(?:click|double[\s-]?click|right[\s-]?click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|delete|run|calculate|compute|check|verify|disable|enable)\b|,\s*(?:then\s+)?(?:click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit)\b|;\s*\S+|\b1[.)]\s+.+\b2[.)]|(?:然后|接着|之后再?|并且|先.+再|第一步|1[.)、]\s*.+2[.)、]|后(?:点击|输入|搜索|发送|关闭|开启|打开|再|按|选)|并(?:输入|点击|发送|保存|删除|关闭|打开|按)|(?:点击|双击|右键|选中).+(?:输入|填写|发送|搜索|提交)|(?:打开|进入|切换到?|前往).+(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
 
 const SINGLE_CLICK_INTENT_RE =
-  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|check|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate|point\s+to)\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|关闭|最小化|最大化|选中|聚焦|定位)/iu;
+  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|check|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate(?!\s*:)|point\s+to)\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|关闭|最小化|最大化|选中|聚焦|定位)/iu;
+
+const NEGATIVE_CLICK_INTENT_RE =
+  /\b(?:do\s+not|don't|never)\s+click\b|(?:不要|禁止|别)(?:点击|双击|点选|点开|点一下)/iu;
 
 /**
- * Returns `true` when `rawGoal` describes a single UI control click/grounding
- * target rather than a free-form multi-step task (e.g. `"计算 12×12"` or
- * `"Open Settings and disable Bluetooth"`). Stateless global-goal 4K ROI crop
- * refinement and 4K quadrant rescue must ONLY run on single-target goals.
+ * Global-goal refinement needs a single click request. A heading cannot
+ * establish intent or discard instructions elsewhere in the user's text.
  */
 export function isSingleTargetClickGoal(rawGoal: string | undefined): boolean {
   if (rawGoal === undefined) return true;
-  const trimmed = rawGoal.trim();
-  if (!trimmed) return false;
-  if (hasExplicitRoiTargetLabel(trimmed)) return true;
-  const core = extractRoiTargetObjective(trimmed)
-    .split(" | Live user updates:")[0]!
-    .trim();
-  if (!core) return false;
-  if (MULTI_STEP_WORKFLOW_RE.test(core)) return false;
-  return SINGLE_CLICK_INTENT_RE.test(core);
-}
-
-/**
- * Extracts a concise single-line target objective from multi-line task wrappers
- * (e.g. trailing `Target request: ...` / `Target: ...` / `Objective: ...`).
- */
-export function extractRoiTargetObjective(rawGoal: string): string {
-  const trimmed = rawGoal.trim();
-  if (!trimmed) return "";
-  const updateSep = trimmed.indexOf(" | Live user updates:");
-  const updateSuffix = updateSep >= 0 ? trimmed.slice(updateSep) : "";
-  const body = updateSep >= 0 ? trimmed.slice(0, updateSep) : trimmed;
-  const lines = body.split(/\r?\n/);
-  let matched: string | undefined;
-  for (const line of lines) {
-    const m = EXPLICIT_ROI_TARGET_LINE_RE.exec(line);
-    if (m && m[1]) {
-      matched = m[1].trim();
-    }
-  }
-  const core = matched && matched.length > 0 ? matched : body.trim();
-  return `${core}${updateSuffix}`.trim();
+  const goal = rawGoal.trim();
+  if (!goal || NEGATIVE_CLICK_INTENT_RE.test(goal)) return false;
+  if (MULTI_STEP_WORKFLOW_RE.test(goal)) return false;
+  // A live amendment may constrain the original request, but cannot turn
+  // an unrelated workflow into a single-click task.
+  const [initial] = goal.split(" | Live user updates:", 1);
+  return SINGLE_CLICK_INTENT_RE.test(initial ?? "");
 }
 
 const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)\b/i;
@@ -710,16 +666,8 @@ export function parseRoiRefinementFallback(
 
 const ABSENT_CLAIM_RE =
   /\b(?:absent|not\s+found|not\s+visible|not\s+present|missing|does\s+not\s+exist|doesn't\s+exist|cannot\s+find|can't\s+find|couldn't\s+find|no\s+such|unavailable|unable\s+to\s+locate|not\s+on\s+(?:this|the)\s+screen)\b/i;
-const NEGATIVE_CLICK_INTENT_RE = /\b(?:do\s+not|don't|never)\s+click\b/i;
-const GROUNDING_WRAPPER_PREAMBLE_RE =
-  /^\s*Single-screen\s+desktop\s+grounding\s+check:[^\n]*\r?\n(?=\s*Target\s+request\s*:)/i;
 
-/**
- * Returns `true` ONLY when a drive-mode click task ended with an "absent /
- * not found" claim without clicking on a heavily downscaled >=2x
- * high-resolution (>=2560px) screenshot (never fires on 1280x720 CapBench/Arena,
- * 1920x1080 OSWorld-G, guide mode, or read-only "do not click" checks).
- */
+/** Recheck a missing target on a heavily downscaled display in drive mode. */
 export function shouldTriggerHighResQuadrantRescue(
   frame: LiveFrame | undefined,
   doneSummary?: string,
@@ -731,18 +679,7 @@ export function shouldTriggerHighResQuadrantRescue(
 ): boolean {
   if (!frame || frame.secureInput === true) return false;
   if (options?.mode !== undefined && options.mode !== "drive") return false;
-  if (options?.taskGoal !== undefined) {
-    const inspectGoal = options.taskGoal.replace(
-      GROUNDING_WRAPPER_PREAMBLE_RE,
-      "",
-    );
-    if (
-      NEGATIVE_CLICK_INTENT_RE.test(inspectGoal) ||
-      !isSingleTargetClickGoal(options.taskGoal)
-    ) {
-      return false;
-    }
-  }
+  if (!isSingleTargetClickGoal(options?.taskGoal)) return false;
   const srcW = Math.max(1, frame.sourceWidth ?? frame.width);
   const srcH = Math.max(1, frame.sourceHeight ?? frame.height);
   if (Math.max(srcW, srcH) < DEFAULT_4K_ROI_MIN_SOURCE_EDGE) return false;
@@ -779,7 +716,7 @@ const ROI_POINT_CLICK_VERBS = new Set(["click", "double_click", "right_click"]);
  * Strictly gated ROI zoom trigger: returns `true` ONLY when ALL conditions hold:
  * (1) frame lost native resolution via downscaling (`downscaleRatio > 1.15`, e.g.
  *     1920x1080/2560x1440/4K/5K/6K -> 1280px) OR `max(sourceWidth, sourceHeight) > 2560`
- *     (so non-downscaled 1280x720 CapBench/Arena frames pay zero latency cost),
+ *     (so small, unscaled frames incur no additional latency),
  * (2) no high-confidence AX/UIA control hit at the coarse coordinate,
  * (3) non-motion / non-continuous drag/game turn on a single-action task step, AND
  * (4) not a multi-step sub-action (`!hasPriorTaskActions`, `!hasActivePlan`, and
@@ -793,12 +730,7 @@ export function shouldTriggerConditional4KRoiZoom(
   if (input.hasQueuedGuiFollowup) return false;
   if (input.hasPriorTaskActions) return false;
   if (input.hasActivePlan) return false;
-  if (
-    input.targetGoal !== undefined &&
-    !isSingleTargetClickGoal(input.targetGoal)
-  ) {
-    return false;
-  }
+  if (!isSingleTargetClickGoal(input.targetGoal)) return false;
   if (input.hasHighConfidenceAxHit) return false;
   if (input.isMotionTurn) return false;
 

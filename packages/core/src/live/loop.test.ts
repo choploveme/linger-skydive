@@ -1768,7 +1768,7 @@ describe("LiveLoop & SlowGear", () => {
     model.enqueueFast(
       async function* () {
         loop.pushLive({
-          speech: "[Arena spoken audio cue]: Ready...",
+          speech: "Ready...",
           frame: makeFrame(2, clock.now),
           ratio: 0.14,
         });
@@ -1776,7 +1776,7 @@ describe("LiveLoop & SlowGear", () => {
       },
       async function* () {
         loop.pushLive({
-          speech: "[Arena spoken audio cue]: Confirm before proceeding",
+          speech: "Confirm before proceeding",
         });
         yield 'click 640 400\ndone "started"\n';
       },

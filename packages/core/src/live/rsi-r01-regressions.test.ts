@@ -431,13 +431,9 @@ describe("RSI Round 1 regressions", () => {
           seenUserTexts.push(JSON.stringify(msgs));
           fastTurn += 1;
           if (fastTurn === 1) {
-            holder.host?.pushLiveSpeech(
-              "[Arena spoken audio cue (voice_onset_frame=seq#4)]: 嗯。",
-            );
+            holder.host?.pushLiveSpeech("嗯。");
             holder.host?.pushLiveSpeech("やめて");
-            holder.host?.pushLiveSpeech(
-              "[Arena spoken audio cue (voice_onset_frame=seq#5)]: 现在开始配音",
-            );
+            holder.host?.pushLiveSpeech("现在开始配音");
             await Promise.resolve();
             yield "wait 50\n";
             return;
@@ -481,9 +477,7 @@ describe("RSI Round 1 regressions", () => {
       try {
         await host.start();
         // Push filler hallucination BEFORE and DURING wait, plus a real cue mid-wait.
-        host.pushLiveSpeech(
-          "[Arena spoken audio cue (voice_onset_frame=seq#3)]: 嗯。",
-        );
+        host.pushLiveSpeech("嗯。");
         host.pushLiveSpeech("啊。");
         host.pushLiveSpeech("um...");
         const turn = await host.runTurn("Play foley task");

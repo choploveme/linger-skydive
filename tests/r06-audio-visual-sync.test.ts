@@ -107,8 +107,7 @@ describe("Round 6 Audio-Visual Sync & Speculative Beat Timing", () => {
           loop.pushLive({ frame: f3, ratio: 0.25 });
           nowMs = 1_450;
           loop.pushLive({
-            speech:
-              "[Arena spoken audio cue (voice_onset_frame=seq#3)]: 上一张，帮我留下来",
+            speech: "上一张，帮我留下来",
             onsetMs: 1_320,
             anchorCompanionSeq: 3,
           });
@@ -199,7 +198,7 @@ describe("Round 6 Audio-Visual Sync & Speculative Beat Timing", () => {
     });
     loop.pushLive({ frame: frames.current, ratio: 0.1 });
     loop.pushLive({
-      speech: "[Arena spoken audio cue]: secret",
+      speech: "secret",
       onsetMs: 1_100,
       anchorCompanionSeq: 1,
     });
@@ -278,7 +277,7 @@ describe("Round 6 Audio-Visual Sync & Speculative Beat Timing", () => {
           loop.pushLive({ frame: m2, ratio: 0.2 });
           loop.pushLive({ frame: m3, ratio: 0.2 });
           loop.pushLive({
-            speech: "[Arena spoken audio cue]: 上一张！",
+            speech: "上一张！",
             onsetMs: 1_300,
             anchorCompanionSeq: m2.companionSeq,
           });
@@ -327,7 +326,7 @@ describe("Round 6 Audio-Visual Sync & Speculative Beat Timing", () => {
     // Pure multi-char filler must NOT lock an anchor.
     loop.pushLive({ frame: frames.current, ratio: 0.1 });
     loop.pushLive({
-      speech: "[Arena spoken audio cue]: 嗯嗯啊啊。",
+      speech: "嗯嗯啊啊。",
       onsetMs: 1_050,
       anchorCompanionSeq: 1,
     });
@@ -338,7 +337,7 @@ describe("Round 6 Audio-Visual Sync & Speculative Beat Timing", () => {
     frames.current = secFrame;
     loop.pushLive({ frame: secFrame, ratio: 0.1 });
     loop.pushLive({
-      speech: "[Arena spoken audio cue]: secret password cue",
+      speech: "secret password cue",
       onsetMs: 1_070,
       anchorCompanionSeq: secFrame.companionSeq,
     });
@@ -423,7 +422,7 @@ describe("Round 6 Audio-Visual Sync & Speculative Beat Timing", () => {
           // Speech cue arrives mid-click on Step 1 (after Step 1 prompt was built).
           nowMs = 1_150;
           loop.pushLive({
-            speech: "[Arena spoken audio cue]: 就这张照片",
+            speech: "就这张照片",
             onsetMs: 1_120,
             anchorCompanionSeq: 1,
           });
