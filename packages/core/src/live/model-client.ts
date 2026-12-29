@@ -39,7 +39,6 @@ import {
   isValidVisionShmDescriptor,
   type VisionShmDescriptor,
 } from "../protocol/types.js";
-import { parseLiveText } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
   ChatContentPart,
@@ -3224,21 +3223,7 @@ export class LiveModelClient implements LiveModel {
         }
         collected += delta;
       }
-      if (
-        !hasJsonObject(collected) &&
-        parseLiveText(collected).commands.some((c) => c.verb === "done")
-      ) {
-        yield {
-          contentDelta: JSON.stringify({
-            goal_met: true,
-            keep_running: false,
-            next_plan: "",
-            user_reply: "",
-          }),
-          reasoningDelta: "",
-        };
-        return;
-      }
+      // Keep invalid Slow replies intact for the bounded JSON retry in SlowGear.
       if (collected.length > 0) {
         yield { contentDelta: collected, reasoningDelta: "" };
       }

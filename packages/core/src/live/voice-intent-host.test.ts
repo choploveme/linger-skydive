@@ -623,3 +623,176 @@ describe("automatic voice routing", () => {
     expect(fetchFn).toHaveBeenCalledOnce();
   });
 });
+
+describe("Paused click clarification", () => {
+  async function setup(
+    voiceIntent: VoiceIntentClassifier | false = false,
+    nowMs = Date.now,
+  ) {
+    const pair = createInMemoryCompanionTransportPair();
+    const issued: string[] = [];
+    const prompts: string[] = [];
+    let fast = 0;
+    let slow = 0;
+    const host = (cleanup = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      nowMs,
+      settings: { mode: "drive" },
+      enableHostDirectOpen: false,
+      enableLocalScreenCaptureFallback: false,
+      voiceIntent,
+      params: { postActionSettleMs: 0, postActionFreshTimeoutMs: 1 },
+      liveModel: {
+        async *streamFast(messages) {
+          const text = JSON.stringify(messages.at(-1));
+          prompts.push(text);
+          fast++;
+          if (fast === 1)
+            yield 'say "你是指 Login 吗？"\ndone "asked for clarification"\n';
+          else if (text.includes("Live user updates:"))
+            yield 'click 40 40\ndone "clicked"\n';
+          else yield 'say "answer"\ndone "answered"\n';
+        },
+        async completeSlow() {
+          slow++;
+          return {
+            content: JSON.stringify(
+              slow === 1
+                ? {
+                    goal_met: false,
+                    keep_running: false,
+                    reason: "needs_clarification",
+                    user_reply: "你是指 Login 吗？",
+                  }
+                : { goal_met: true, keep_running: false },
+            ),
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 16000;
+        },
+      },
+      liveExecutor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(command) {
+          issued.push(command.verb);
+          return {
+            command,
+            ok: true,
+            startedAt: Date.now(),
+            finishedAt: Date.now(),
+          };
+        },
+      },
+    }));
+    const frame = (seq: number) =>
+      host.frameStore.ingestCompanionFrame(
+        {
+          seq,
+          frame_gen: 1,
+          display_id: 1,
+          width: 1280,
+          height: 720,
+          scale: 1,
+          active_display_rect: [0, 0, 1280, 720],
+          displays: [],
+          cursor: { x: 1, y: 2 },
+          capture_monotonic_ms: seq * 10,
+        },
+        new Uint8Array([255, 216, seq, 255, 217]),
+      );
+    await host.start();
+    const client = pair.createCompanionClient();
+    client.connect();
+    client.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "test",
+      pid: 1234,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    client.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    frame(1);
+    const result = await host.runTurn("点击页面上loin。", {
+      fromSpeech: !!voiceIntent,
+    });
+    expect(result).toMatchObject({
+      status: "paused",
+      reason: "needs_clarification",
+      ok: false,
+    });
+    expect(issued).toEqual(["say"]);
+    return { host, frame, issued, prompts, client };
+  }
+  it("routes a spoken correction through intent triage while the task is waiting", async () => {
+    const classify = vi
+      .fn<VoiceIntentClassifier>()
+      .mockResolvedValue(score("CORRECT"));
+    const { frame, issued, client } = await setup(classify);
+    frame(2);
+    client.sendEnvelope("input.text", {
+      source: "voice",
+      text: "对，就是 Login",
+    });
+    await vi.waitFor(() => expect(classify).toHaveBeenCalled());
+    expect(classify.mock.calls[0]?.[0]).toMatchObject({ status: "waiting" });
+    await vi.waitFor(() => expect(issued).toEqual(["say", "click"]));
+  });
+  it.each([false, true])(
+    "resumes a named correction only against a newer frame (speech=%s)",
+    async (fromSpeech) => {
+      const { host, issued, prompts, frame } = await setup();
+      frame(2);
+      const result = await host.runTurn("对，就是 Login", { fromSpeech });
+      expect(prompts[1]).toContain(
+        "点击页面上loin。 | Live user updates: 对，就是 Login",
+      );
+      expect(result.status).toBe("completed");
+      expect(issued).toEqual(["say", "click"]);
+    },
+  );
+  it("does not act on a named confirmation after the question expires", async () => {
+    let now = Date.now();
+    const { host, issued, frame, prompts } = await setup(false, () => now);
+    now += 30_001;
+    frame(2);
+    await host.runTurn("对，就是 Login");
+    expect(prompts.at(-1)).not.toContain("Live user updates:");
+    expect(issued).not.toContain("click");
+  });
+  it("does not treat yes as permission, and cancellation clears the question", async () => {
+    const { host, issued, frame, prompts } = await setup();
+    frame(2);
+    expect((await host.runTurn("对")).status).toBe("paused");
+    expect((await host.runTurn("算了")).status).toBe("cancelled");
+    await host.runTurn("对，就是 Login");
+    expect(prompts.at(-1)).not.toContain("Live user updates:");
+    expect(issued).not.toContain("click");
+  });
+  it("does not reuse the pre-question image", async () => {
+    const { host, issued } = await setup();
+    expect(await host.runTurn("对，就是 Login")).toMatchObject({
+      status: "paused",
+      reason: "stale_context",
+    });
+    expect(issued).toEqual(["say"]);
+  });
+  it("does not bind an unrelated request to the previous goal", async () => {
+    const { host, issued, prompts, frame } = await setup();
+    frame(2);
+    await host.runTurn("今天天气如何？");
+    await host.runTurn("对，就是 Login");
+    expect(prompts.slice(1).join(" ")).not.toContain("Live user updates:");
+    expect(issued).not.toContain("click");
+  });
+});

@@ -1131,7 +1131,10 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     comp.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), 1, pcm);
     comp.sendEnvelope("mic.state", { state: "muted" });
     const flushRes = await flushCompleted;
-    expect(flushRes.ok).toBe(true);
+    // The final was delivered after mute. "好的" is not evidence that
+    // Calculator opened, even when a stale Slow verdict claims success.
+    expect(flushRes.ok).toBe(false);
+    expect(flushRes).toMatchObject({ status: "paused" });
     expect(flushRes.cancelledReason).toBeUndefined();
     expect(submittedPrompts.at(-1)).toContain("打开计算器");
 

@@ -38,6 +38,14 @@ This directory defines the canonical **model, grounding, and real-time interacti
 
 **Unified one-command orchestrator:** [`benchmarks/run-all.mjs`](run-all.mjs) (`pnpm bench`).
 
+The live grounding runner records `scoring_protocol: explicit-refusal-v2`. Only
+a paused `target_not_found` turn with zero commands and no execution or parse
+errors earns refusal credit. Reports distinguish `point`, `refusal`,
+`clarification`, `no_action` and `error`. Compare refusal rates only within
+the same protocol. The historical results below and the standalone single-image
+runner use a different protocol. Arena passes decoded cues with
+`source: "ambient"` and keeps its display labels in the harness.
+
 Additional specialized harnesses in this repository:
 
 - [`benchmarks/ambient-eval/`](ambient-eval/) — Ambient screen-watch scenarios (`scenarios.json`, `inject.mjs`, `score.mjs`).

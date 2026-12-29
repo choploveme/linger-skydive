@@ -8,6 +8,12 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
+import {
+  goalRequirement,
+  isClickVerb,
+  locationIssue,
+  reviewDecision,
+} from "./task-policy.js";
 import type { ObservationStore } from "./observation-store.js";
 import {
   capturedAfterAction,
@@ -53,6 +59,7 @@ import {
   downscaleJpegWithDimensions,
   extractRoiTargetObjective,
   formatMotionKinematicsNote,
+  isSingleTargetClickGoal,
   parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
   selectRoiZoomProfile,
@@ -91,10 +98,11 @@ import {
   TokenBudgetExceededError,
   sanitizeSlowPlanForFastGear,
   type LiveRoiInspector,
+  type SlowGearReflectOutput,
   type LiveShellRunner,
   type LiveWatchCleanupResult,
 } from "./slow-gear.js";
-import { isAmbientAudioCueFiller, stripVoiceFillers } from "./triggers.js";
+import { stripVoiceFillers } from "./triggers.js";
 import { OnsetFrameAnchorTracker } from "../voice/onset-frame-anchor.js";
 import type {
   ChatMessage,
@@ -362,8 +370,12 @@ function classifyFatalPermissionError(
 }
 
 function isUncertainTyping(result: LiveActionResult): boolean {
+  return result.command.verb === "type" && hasUnknownEffect(result);
+}
+
+function hasUnknownEffect(result: LiveActionResult): boolean {
   return (
-    result.command.verb === "type" &&
+    !result.notDispatched &&
     !result.ok &&
     (result.error === "effect_unknown" ||
       result.error === "receipt_timeout" ||
@@ -1209,17 +1221,8 @@ export class LiveLoop {
     ) {
       return note;
     }
-    const isAudioCueEnvelope = /^\[[^\]]*\baudio\s+cue\b[^\]]*\]:\s*/i.test(
-      note,
-    );
-    const cleanCue = note
-      .replace(/^\[[^\]]*\baudio\s+cue[^\]]*\]:\s*/i, "")
-      .trim()
-      .slice(0, 140);
+    const cleanCue = note.trim().slice(0, 140);
     const stripped = stripVoiceFillers(cleanCue);
-    if (isAudioCueEnvelope && isAmbientAudioCueFiller(stripped)) {
-      return note;
-    }
     const substantiveCue = stripped.replace(
       /[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a—_()[\]-]/gu,
       "",
@@ -2312,6 +2315,10 @@ export class LiveLoop {
     // Apply user cancel notice AFTER any mid-stream lossless interrupt commit
     // has closed the active user turn.
     const effectiveReason = finishReason ?? handle.interruptReason;
+    if (status === "paused" && effectiveReason === "needs_clarification") {
+      // Do not reuse the pre-question observation on a quick voice answer.
+      this.#lastCommittedFrame = undefined;
+    }
     if (status === "cancelled" && isUserCancelReason(effectiveReason)) {
       this.clearWatches();
       if (this.#ledger.turns.length > 0) {
@@ -2857,7 +2864,12 @@ export class LiveLoop {
 
     let taskHadAnyGuiAction = false;
     let taskHadAnyOverlayAction = false;
-    let taskHadAnyNonWaitAction = false;
+    let taskHadReply = false;
+    let lastReply: string | undefined;
+    let clickReceiptGoal: string | undefined;
+    let rejectedRoiGoal: string | undefined;
+    let clickEffectUnknown = false;
+    let successfulGuiGoal: string | undefined;
     let taskHadAnyError = false;
     const abortedTargetSeqs = new Set<number>();
     const targetAbortState = { count: 0 };
@@ -3148,6 +3160,7 @@ export class LiveLoop {
         !this.#goalAmendments.length;
       const mayPropose =
         turnIndex === 1 &&
+        goalRequirement(effectiveGoal) !== "read_only" &&
         !drainedNotes.length &&
         this.#params.reflectMode === "smart" &&
         permitted();
@@ -3195,7 +3208,17 @@ export class LiveLoop {
         speculative: false,
         targetGoal: effectiveGoal,
         hasPriorTaskActions: taskHadAnyGuiAction,
-        hasActivePlan: activePlan !== undefined,
+        // A plan by itself does not independently verify a rejected point.
+        hasActivePlan:
+          activePlan !== undefined && rejectedRoiGoal !== effectiveGoal,
+        singleClickOnly:
+          !explicitRepeat &&
+          isSingleTargetClickGoal(goal.split(" | Live user updates:")[0]) &&
+          goalRequirement(goal) === "click" &&
+          (goal.includes(" | Live user updates:") ||
+            /\bonce\b|点(?:击)?一次|点一下/iu.test(goal)),
+        clickAlreadyIssued: clickReceiptGoal === effectiveGoal,
+        verificationOnly: clickEffectUnknown,
         skipAuto4KRoiZoom: shouldSkip4KRoiZoom,
         abortedTargetSeqs,
         targetAbortState,
@@ -3336,6 +3359,12 @@ export class LiveLoop {
         isLiveGuiCommand(r.command),
       );
       const uncertainType = guiResults.some(isUncertainTyping);
+      clickEffectUnknown ||= guiResults.some(
+        (r) => isClickVerb(r.command.verb) && hasUnknownEffect(r),
+      );
+      if (stepRes.roiZoomUsed && stepRes.sawEscalate && !guiResults.length) {
+        rejectedRoiGoal = effectiveGoal;
+      }
       const succeededGuiResults = guiResults.filter((r) => r.ok);
       const hasGuiAction = guiResults.length > 0;
       const stepHadError =
@@ -3365,7 +3394,20 @@ export class LiveLoop {
       if (stepRes.results.some((r) => r.command.kind === "overlay")) {
         taskHadAnyOverlayAction = true;
       }
-      if (stepRes.results.length > 0) taskHadAnyNonWaitAction = true;
+      // Receipts belong to the goal they were issued for. A correction
+      // cannot borrow evidence from an action taken before it arrived.
+      for (const result of stepRes.results) {
+        if (!result.ok || result.preempted || result.notDispatched) continue;
+        const cmd = result.command;
+        if (cmd.kind === "reply") {
+          taskHadReply = true;
+          if (typeof cmd.args.text === "string")
+            lastReply = cmd.args.text.trim();
+        } else if (isLiveGuiCommand(cmd)) {
+          successfulGuiGoal = effectiveGoal;
+          if (isClickVerb(cmd.verb)) clickReceiptGoal = effectiveGoal;
+        }
+      }
       if (stepHadError) taskHadAnyError = true;
 
       let preflightSwapWarning: string | undefined;
@@ -4243,6 +4285,7 @@ export class LiveLoop {
       const maxStepsReached = step >= maxSteps;
       const stopFast =
         uncertainType ||
+        clickEffectUnknown ||
         noCommands ||
         (stepRes.sawDone && !suppressRealtimeHeldDone) ||
         stepRes.sawEscalate ||
@@ -4314,13 +4357,27 @@ export class LiveLoop {
       // request, any error, repeat/cycle, burst cap, wait cap, or empty stop.
       // Skip for overlay-only successful tasks and pure Q&A `say` + `done`.
       const bareDoneWithoutAction =
-        !taskHadAnyNonWaitAction &&
+        !taskHadAnyGuiAction &&
+        !taskHadAnyOverlayAction &&
+        !taskHadReply &&
         stepRes.sawDone &&
         !stepRes.sawEscalate &&
         currentFrame !== undefined &&
         currentFrame.secureInput !== true;
       const prematureProgressDone =
         stepRes.sawDone && isPrematureProgressDoneSummary(stepRes.doneSummary);
+      const reviewGoal = resolveEffectiveGoal();
+      const requirement = goalRequirement(reviewGoal);
+      const direct = handle.kind === "task" && this.#getMode() === "drive";
+      const missingClick =
+        direct && requirement === "click" && clickReceiptGoal !== reviewGoal;
+      const noGuiEvidence = direct && successfulGuiGoal !== reviewGoal;
+      const issue = locationIssue(stepRes.escalateReason);
+      const reviewRequired =
+        missingClick ||
+        (noGuiEvidence &&
+          (requirement === "operation" ||
+            (requirement === "conditional" && !targetAbortState.count)));
       const overlayOnlySuccess =
         taskHadAnyOverlayAction &&
         !taskHadAnyGuiAction &&
@@ -4332,6 +4389,7 @@ export class LiveLoop {
       const incompleteOverlayWithoutDone =
         taskHadAnyOverlayAction && !taskHadAnyGuiAction && !stepRes.sawDone;
       const shouldCallSlow =
+        reviewRequired ||
         (this.#params.reflectMode === "always" && !overlayOnlySuccess) ||
         incompleteOverlayWithoutDone ||
         prematureProgressDone ||
@@ -4381,9 +4439,18 @@ export class LiveLoop {
       if (gaveUpWithNoop) {
         slowWarnings.push("Fast gear produced noop on a direct user request.");
       }
+      if (clickEffectUnknown) {
+        slowWarnings.push(
+          "The click may already have landed. Inspect the current state without replaying it.",
+        );
+      } else if (missingClick) {
+        slowWarnings.push(
+          "The requested click has no successful receipt. A spoken response or annotation cannot complete it. Verify the target or ask for clarification. Never repeat an action with uncertain effect.",
+        );
+      }
       if (bareDoneWithoutAction) {
         slowWarnings.push(
-          "Fast gear emitted done without executing any GUI, overlay, or say action — critically verify from the screenshot whether the requested target is genuinely absent/already complete or if an action is still required.",
+          "Fast gear emitted done without executing any GUI, overlay, or say action — critically verify from the screenshot whether the requested target is visible or already in the requested state or if an action is still required.",
         );
       }
       if (prematureProgressDone) {
@@ -4508,7 +4575,7 @@ export class LiveLoop {
         while (handle.pendingIntent && !reflectSignal.aborted)
           await handle.pendingIntent;
       };
-      let slowRes;
+      let slowRes: SlowGearReflectOutput | undefined;
       try {
         const slowPostVisionShm =
           slowPostFrame !== undefined
@@ -4623,6 +4690,17 @@ export class LiveLoop {
         continue;
       }
 
+      slowRes = {
+        ...slowRes,
+        decision: reviewDecision(slowRes.decision, {
+          requirement,
+          missingClick,
+          noGuiEvidence,
+          clickEffectUnknown,
+          hadReply: taskHadReply,
+          issue,
+        }),
+      };
       this.#emit({
         type: "slow_decision",
         taskId: handle.taskId,
@@ -4794,87 +4872,24 @@ export class LiveLoop {
         ) {
           return makeStuckOutcome(effectiveBurstStallSignal ?? "slow_stuck");
         }
-        if (
-          !quadrantRescueAttempted &&
-          !taskHadAnyGuiAction &&
-          !taskHadAnyOverlayAction &&
-          bareDoneWithoutAction &&
-          !this.#softPaused &&
-          step < maxSteps &&
-          !signal.aborted &&
-          currentFrame !== undefined &&
-          handle.kind === "task" &&
-          shouldTriggerHighResQuadrantRescue(
-            currentFrame,
-            stepRes.doneSummary,
-            slowRes.decision.userReply,
-            { mode: this.#getMode(), taskGoal: resolveEffectiveGoal() },
-          )
-        ) {
-          quadrantRescueAttempted = true;
-          const rescued = await this.#runHighResQuadrantRescue(
-            currentFrame,
-            resolveEffectiveGoal(),
-            this.#getCoordinateSpace(),
-            reflectSignal,
-          );
-          if (rescued.budgetExceeded) {
-            return {
-              steps: reportedSteps(),
-              ...(firstStepTtftMs !== undefined
-                ? { ttftMs: firstStepTtftMs }
-                : {}),
-              status: "failed",
-              reason: "budget_exceeded",
-            };
-          }
-          if (handle.pendingIntent) await waitForIntent();
-          if (reflectSignal.aborted) continue;
-          if (rescued.point && !signal.aborted) {
-            // Route the rescued coordinate back through Fast gear so it obeys
-            // mode, soft-pause, NOCA preflight, post-action settle, and waitFresh
-            // rather than dispatching an unsolicited raw click here.
-            activePlan = `click ${String(rescued.point[0])} ${String(rescued.point[1])}`;
-            recalledSummary = slowRes.recalledSummary;
-            skipNext4KRoiZoom = true;
-            burst = 0;
-            motionBurstDeferrals = 0;
-            consecutiveWaitSteps = 0;
-            cycleWindow.clear();
-            nearClickWindow.clear();
-            consecutiveStaticNoProgressGuiSteps = 0;
-            justReflected = true;
-            const attachableThink = thinkFrames.filter(
-              (f) => f.secureInput !== true,
-            );
-            const thinkHasSecure = thinkFrames.some(
-              (f) => f.secureInput === true,
-            );
-            pendingMotionSummary =
-              !thinkHasSecure && attachableThink.length >= 2
-                ? formatMotionKinematicsNote(
-                    computeMotionKinematics(attachableThink, {
-                      coordinateSpace:
-                        coordSpace === "norm1000" ? "norm1000" : "pixels",
-                      leadTimeMs: this.#lastFastStepMs,
-                      maxTransitions: 4,
-                    }),
-                  )
-                : undefined;
-            pendingFrames =
-              attachableThink.length > 1
-                ? await this.#sampleMotionFrames(attachableThink)
-                : attachableThink;
-            if (thinkFrames.length > 0) {
-              currentFrame = thinkFrames[thinkFrames.length - 1];
-            }
-            continue;
-          }
-        }
-
-        const leadingSay =
+        const pauseReason = slowRes.decision.reason;
+        const alreadyAsked =
+          pauseReason === "needs_clarification" &&
+          lastReply &&
+          stepRes.results.some((r) => r.command.kind === "reply" && r.ok);
+        const askForTarget =
+          pauseReason === "needs_clarification" && missingClick && !lastReply
+            ? /[\u4e00-\u9fff]/u.test(reviewGoal)
+              ? "请说明要点击的控件名称或位置。"
+              : "Which control should I click? Please give its name or location."
+            : undefined;
+        const reply =
           extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
-          buildReplyCommand(slowRes.decision.userReply);
+          buildReplyCommand(slowRes.decision.userReply ?? askForTarget);
+        const leadingSay =
+          alreadyAsked || (lastReply && reply?.args.text === lastReply)
+            ? undefined
+            : reply;
         if (leadingSay && !reflectSignal.aborted) {
           const startedAt = this.#clock();
           this.#emit({
@@ -4923,6 +4938,12 @@ export class LiveLoop {
           steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
           status: slowRes.decision.taskCompleted ? "completed" : "paused",
+          ...(!slowRes.decision.taskCompleted && pauseReason
+            ? {
+                reason: pauseReason,
+                effectiveGoal: reviewGoal,
+              }
+            : {}),
         };
       }
 
@@ -4942,7 +4963,8 @@ export class LiveLoop {
       const burstStalled =
         !realtimeStallExcluded &&
         !slowPlannedWaitWithProgress &&
-        (effectiveBurstStallSignal !== undefined ||
+        (clickEffectUnknown ||
+          effectiveBurstStallSignal !== undefined ||
           slowRes.decision.stuck === true ||
           slowRes.decision.progressMade === false ||
           noCommands ||
@@ -5000,6 +5022,58 @@ export class LiveLoop {
       // executed a 1:1 native `roi_zoom`; prose coordinates inferred from a
       // blurry downscaled frame still benefit from 768->512 / 512->512 zoom.
       skipNext4KRoiZoom = slowRes.usedRoiZoom === true;
+      // A crop can inform a continuation. It must never reopen a stopped
+      // task or replace Slow's plan with an executable click.
+      const searchFrame = thinkFrames.at(-1) ?? slowPostFrame ?? currentFrame;
+      if (
+        !quadrantRescueAttempted &&
+        !skipNext4KRoiZoom &&
+        missingClick &&
+        step < maxSteps &&
+        !taskHadAnyGuiAction &&
+        !taskHadAnyOverlayAction &&
+        !this.#softPaused &&
+        !signal.aborted &&
+        searchFrame &&
+        shouldTriggerHighResQuadrantRescue(searchFrame, {
+          mode: this.#getMode(),
+          taskGoal: reviewGoal,
+          issue: slowRes.decision.reason ?? issue,
+          shouldContinue: slowRes.decision.shouldContinue,
+        })
+      ) {
+        quadrantRescueAttempted = true;
+        const candidate = await this.#runHighResQuadrantRescue(
+          searchFrame,
+          reviewGoal,
+          this.#getCoordinateSpace(),
+          reflectSignal,
+        );
+        if (handle.pendingIntent) await waitForIntent();
+        if (
+          reflectSignal.aborted ||
+          signal.aborted ||
+          this.#softPaused ||
+          resolveEffectiveGoal() !== reviewGoal
+        )
+          continue;
+        if (candidate.budgetExceeded)
+          return {
+            steps: reportedSteps(),
+            status: "failed",
+            reason: "budget_exceeded",
+          };
+        if (
+          candidate.point &&
+          this.#getMode() === "drive" &&
+          (this.#frames.latest()?.seq ?? searchFrame.seq) === searchFrame.seq
+        ) {
+          activePlan +=
+            " Candidate location (" +
+            candidate.point.join(", ") +
+            "). Verify identity and permission on the latest screen before acting.";
+        }
+      }
       if (slowRes.usedRoiZoom === true) {
         awaitingSlowRoiVerification = true;
       }
@@ -5122,12 +5196,16 @@ export class LiveLoop {
     readonly targetGoal?: string;
     readonly hasPriorTaskActions?: boolean;
     readonly hasActivePlan?: boolean;
+    readonly singleClickOnly?: boolean;
+    readonly clickAlreadyIssued?: boolean;
+    readonly verificationOnly?: boolean;
     readonly skipAuto4KRoiZoom?: boolean;
     readonly abortedTargetSeqs?: Set<number>;
     readonly targetAbortState?: { count: number };
     readonly onFirstAction: (atMs: number) => void;
   }): Promise<FastStepOutcome> {
     const { handle, step } = input;
+    const revision = this.#goalAmendments.length;
     const signal = handle.abortController.signal;
 
     const safeFrames = input.attachFrames.filter((f) => f.secureInput !== true);
@@ -5560,6 +5638,34 @@ export class LiveLoop {
           input.executionFrame?.frontmostApp,
           input.targetGoal,
         );
+        const isClick = isClickVerb(effectiveCmd.verb);
+        const blockedPointer =
+          (isClick ||
+            effectiveCmd.verb === "mouse_down" ||
+            effectiveCmd.verb === "drag" ||
+            effectiveCmd.verb === "stroke") &&
+          input.targetGoal &&
+          goalRequirement(input.targetGoal) === "read_only";
+        const repeatClick =
+          isClick &&
+          input.singleClickOnly &&
+          (input.clickAlreadyIssued ||
+            results.some(
+              (r) => r.ok && !r.notDispatched && isClickVerb(r.command.verb),
+            ));
+        const unverified =
+          input.verificationOnly && isLiveGuiCommand(effectiveCmd);
+        if (blockedPointer || repeatClick || unverified) {
+          sawEscalate = true;
+          escalateReason = unverified
+            ? "click_effect_unknown"
+            : repeatClick
+              ? "click_already_dispatched"
+              : "read_only_request";
+          stopStepCommands = true;
+          scheduleTerminalStreamAbort?.();
+          break;
+        }
         const executorHasHeldInput =
           (this.#executor as { hasHeldInput?: boolean }).hasHeldInput === true;
         const hasMotionContext =
@@ -5618,10 +5724,15 @@ export class LiveLoop {
               signal,
             );
             roiZoomMs += Math.max(0, this.#clock() - roiStart);
-            effectiveCmd = roiRefinement.command;
-            if (roiRefinement.budgetExceeded) {
-              stage2BudgetExceeded = true;
+            stage2BudgetExceeded ||= roiRefinement.budgetExceeded;
+            if (!roiRefinement.command || stage2BudgetExceeded) {
+              sawEscalate = true;
+              escalateReason = roiRefinement.issue ?? "roi_unverified";
+              stopStepCommands = true;
+              scheduleTerminalStreamAbort?.();
+              break;
             }
+            effectiveCmd = roiRefinement.command;
           }
         }
         if (signal.aborted || stopStepCommands) break;
@@ -5716,6 +5827,18 @@ export class LiveLoop {
           }
         }
 
+        // A correction can arrive during a crop or a preflight capture.
+        if (
+          input.targetGoal &&
+          isClick &&
+          (signal.aborted ||
+            this.#softPaused ||
+            this.#goalAmendments.length !== revision)
+        ) {
+          stopStepCommands = true;
+          scheduleTerminalStreamAbort?.();
+          break;
+        }
         const dispatchAt = this.#clock();
         if (!input.localCommand) input.onFirstAction(dispatchAt);
         this.#emit({
@@ -5870,7 +5993,11 @@ export class LiveLoop {
               res.error === "stale_lease_epoch")
               ? res.error
               : classifyFatalPermissionError(res.error);
-          if (isUncertainTyping(res)) {
+          if (isClickVerb(res.command.verb) && hasUnknownEffect(res)) {
+            // It may already have landed. Only allow read-only verification.
+            stopStepCommands = true;
+            scheduleTerminalStreamAbort?.();
+          } else if (isUncertainTyping(res)) {
             if (typeof effectiveCmd.args.text === "string") {
               (handle.uncertainText ??= new Set()).add(effectiveCmd.args.text);
             }
@@ -6578,6 +6705,7 @@ export class LiveLoop {
     const prevModelUsage = this.#model.lastUsage;
     let stage2Cmd: LiveCommand | undefined;
     let stage2Raw = "";
+    let invalidCropReply = false;
     let stage2BudgetExceeded = false;
     let stage2CallMetrics: LiveModelCallMetrics | undefined;
     let stage2StreamHandle: LiveModelStreamHandle | undefined;
@@ -6614,6 +6742,7 @@ export class LiveLoop {
             if (stage2Cmd !== undefined) {
               // Extra non-whitespace tokens arrived after line 1 -> abort immediately.
               if (next.value.trim().length > 0) {
+                invalidCropReply = true;
                 stage2Ac.abort(new Error("roi_stage2_parsed"));
                 void iterator.return?.().catch(() => {});
                 break;
@@ -6666,9 +6795,7 @@ export class LiveLoop {
         }
       }
     } catch {
-      if (!signal.aborted && stage2Cmd === undefined) {
-        stage2Cmd = undefined;
-      }
+      invalidCropReply = true;
     } finally {
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       signal.removeEventListener("abort", onAbort);
@@ -6698,16 +6825,21 @@ export class LiveLoop {
     let stage2X: number | undefined;
     let stage2Y: number | undefined;
     let stage2Noop = false;
+    // Discard partial or multi-command replies, even if line one parsed.
+    if (invalidCropReply || /[\r\n]/u.test(stage2Raw.trim())) {
+      return noopResult("stage2_refused", true, stage2BudgetExceeded, false);
+    }
     if (
       stage2Cmd &&
       stage2Cmd.kind === "gui" &&
+      stage2Cmd.verb === cmd.verb &&
       typeof stage2Cmd.args.x === "number" &&
       typeof stage2Cmd.args.y === "number"
     ) {
       stage2X = Number(stage2Cmd.args.x);
       stage2Y = Number(stage2Cmd.args.y);
     } else if (stage2Cmd) {
-      stage2Noop = true;
+      stage2Noop = stage2Cmd.verb === "noop";
     } else {
       const maxX = coordSpace === "norm1000" ? 1000 : roiW;
       const maxY = coordSpace === "norm1000" ? 1000 : roiH;
@@ -6716,7 +6848,7 @@ export class LiveLoop {
         stage2X = fallback.x;
         stage2Y = fallback.y;
       } else {
-        stage2Noop = fallback?.kind === "noop" || stage2Raw.trim().length > 0;
+        stage2Noop = fallback?.kind === "noop";
       }
     }
 
@@ -6738,13 +6870,13 @@ export class LiveLoop {
       consistency,
       budgetExceeded: stage2BudgetExceeded,
       cropFound: true,
-      stage2Noop: stage2Noop || consistency.reason === "stage2_refused",
+      stage2Noop,
     };
   }
 
   /**
    * 2x2 overlapping high-res quadrant consensus scan invoked ONLY when a >=2x
-   * downscaled (>=2560px) screenshot is declared "absent" without clicking.
+   * downscaled (>=2560px) screenshot needs a continued search before clicking.
    * Clusters candidate hits within 96 source pixels, verifies each cluster with
    * a 1:1 512px Zoom Consistency check, and ranks by `(votes desc, cNorm asc)`.
    */
@@ -7000,17 +7132,18 @@ export class LiveLoop {
     targetGoal: string | undefined,
     signal: AbortSignal,
   ): Promise<{
-    readonly command: LiveCommand;
+    readonly command?: LiveCommand;
+    readonly issue?: string;
     readonly budgetExceeded: boolean;
   }> {
     const objective = extractRoiTargetObjective(targetGoal ?? "");
     if (!objective) {
-      return { command: cmd, budgetExceeded: false };
+      return { issue: "roi_unverified", budgetExceeded: false };
     }
     const coarseX = Number(cmd.args.x);
     const coarseY = Number(cmd.args.y);
     if (!Number.isFinite(coarseX) || !Number.isFinite(coarseY)) {
-      return { command: cmd, budgetExceeded: false };
+      return { issue: "roi_unverified", budgetExceeded: false };
     }
 
     const coordSpace = this.#getCoordinateSpace();
@@ -7089,7 +7222,13 @@ export class LiveLoop {
         });
         totalBudgetExceeded ||= hopWide.budgetExceeded;
         if (!hopWide.consistency.accepted) {
-          reason = "zoomout_noop";
+          reason = !hopWide.cropFound
+            ? "crop_unavailable"
+            : hopWide.consistency.reason === "diverged"
+              ? "diverged"
+              : hopWide.stage2Noop && hop1.stage2Noop
+                ? "target_not_found"
+                : "roi_unverified";
         } else {
           const pwX = hopWide.consistency.x;
           const pwY = hopWide.consistency.y;
@@ -7128,20 +7267,12 @@ export class LiveLoop {
               } else {
                 reason = "diverged";
               }
-            } else if (
-              hopTight.stage2Noop ||
-              hopTight.consistency.reason === "diverged"
-            ) {
-              // Respect explicit 1:1 512px refusal/divergence rather than
-              // accepting the coarser zoom-out guess.
-              reason = "zoomout_tight_rejected";
-            } else if (withinTotalDrift(pwX, pwY, wideSize)) {
-              finalX = pwX;
-              finalY = pwY;
-              accepted = true;
-              reason = "zoomout_only";
             } else {
-              reason = "diverged";
+              reason = !hopTight.cropFound
+                ? "crop_unavailable"
+                : hopTight.stage2Noop
+                  ? "target_not_found"
+                  : "zoomout_tight_rejected";
             }
           } else if (withinTotalDrift(pwX, pwY, wideSize)) {
             finalX = pwX;
@@ -7184,16 +7315,11 @@ export class LiveLoop {
         });
         totalBudgetExceeded ||= hop2.budgetExceeded;
         if (!hop2.consistency.accepted) {
-          if (hop2.stage2Noop || hop2.consistency.reason === "diverged") {
-            reason = "recenter_rejected_noop";
-          } else if (c1 <= DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE) {
-            finalX = p1X;
-            finalY = p1Y;
-            accepted = true;
-            reason = "recenter_noop_keep_p1";
-          } else {
-            reason = "diverged";
-          }
+          reason = !hop2.cropFound
+            ? "crop_unavailable"
+            : hop2.stage2Noop
+              ? "target_not_found"
+              : "recenter_rejected";
         } else {
           c2 = hop2.consistency.centerConsistencyNorm;
           if (
@@ -7208,11 +7334,6 @@ export class LiveLoop {
             finalY = hop2.consistency.y;
             accepted = true;
             reason = "recenter_accepted";
-          } else if (c1 <= DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE) {
-            finalX = p1X;
-            finalY = p1Y;
-            accepted = true;
-            reason = "recenter_keep_p1";
           } else {
             reason = "diverged";
           }
@@ -7242,7 +7363,7 @@ export class LiveLoop {
     });
 
     if (!accepted) {
-      return { command: cmd, budgetExceeded: totalBudgetExceeded };
+      return { issue: reason, budgetExceeded: totalBudgetExceeded };
     }
 
     const buttonSuffix =

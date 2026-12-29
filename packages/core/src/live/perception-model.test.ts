@@ -1981,7 +1981,8 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
       ],
       new AbortController().signal,
     );
-    expect(JSON.parse(slowAdapterRes.content).goal_met).toBe(true);
+    // Plain DSL must reach SlowGear's JSON retry, never turn into success.
+    expect(slowAdapterRes.content.trim()).toBe('done "verified"');
 
     // 5. Loopback FrameDedup auto-probe via GET /health + dual-template prefill on local-vllm
     const dedupBodies: Array<Record<string, unknown>> = [];

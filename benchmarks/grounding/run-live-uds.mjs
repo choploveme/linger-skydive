@@ -24,6 +24,7 @@ import {
   makeSocketTempDir,
   median,
   officialGroundingScore,
+  groundingOutcome,
   resolveVlmEndpoint,
   validateTargetOs,
   wilsonCi95,
@@ -200,12 +201,7 @@ function parseCliArgs(argv) {
 }
 
 function buildTaskPrompt(instruction) {
-  return (
-    `Single-screen desktop grounding check: click the exact UI target requested below once, ` +
-    `then stop with done. If the requested target does NOT exist on this screen or is impossible, ` +
-    `do NOT click anything — immediately finish with done "absent".\n` +
-    `Target request: ${instruction}`
-  );
+  return "Click the following target once on this screen: " + instruction;
 }
 
 async function runItemLiveUds(item, manifestPath, ctx) {
@@ -262,6 +258,8 @@ async function runItemLiveUds(item, manifestPath, ctx) {
       voiceIntent: false,
       settings: {
         mode: "drive",
+        systemPrompt:
+          'Single fixed screenshot. Click the requested target once only if visible. Do not guess, navigate, or substitute another control. If the target is clearly specified but not visible, escalate "target_not_found" and confirm on review with goal_met=false, keep_running=false and reason="target_not_found". Reserve "needs_clarification" for ambiguous instructions.',
         provider: "openai-compatible",
         modelName: endpoint.model,
         baseUrl: endpoint.safeEndpoint,
@@ -502,16 +500,12 @@ async function runItemLiveUds(item, manifestPath, ctx) {
     });
     const parseErrors = turnRes?.parseErrors?.length ?? 0;
     const turnOk = Boolean(turnRes?.ok);
-    const turnError = turnRes?.error
-      ? scrubSecretText(turnRes.error, endpoint.apiKey).slice(0, 160)
-      : null;
-    // Only explicit, error-free `done` completions with 0 clicks count as a valid abstention/refusal.
-    const abstained =
-      clicks === 0 &&
-      turnOk &&
-      turnRes?.status === "completed" &&
-      Boolean(turnRes?.doneSummary) &&
-      parseErrors === 0;
+    const outcome = groundingOutcome(turnRes, clicks, actions.length);
+    const abstained = outcome === "refusal";
+    const turnError =
+      outcome === "error" && turnRes?.error
+        ? scrubSecretText(turnRes.error, endpoint.apiKey).slice(0, 160)
+        : null;
 
     const snap = host?.getFullDuplexRuntimeSnapshot?.();
     const fastStages = snap?.fastTtft?.stages;
@@ -534,6 +528,7 @@ async function runItemLiveUds(item, manifestPath, ctx) {
         : {}),
       elapsed_ms: Number((performance.now() - t0).toFixed(1)),
       turn_ok: turnOk,
+      outcome,
       abstained,
       parse_errors: parseErrors,
       error: turnError,
@@ -656,6 +651,7 @@ async function main() {
       point: res.point,
       clicks: res.clicks,
       abstained: res.abstained,
+      outcome: res.outcome ?? "error",
       parse_errors: res.parse_errors,
       ...(res.error ? { error: res.error } : {}),
       actions: res.actions,
@@ -727,6 +723,7 @@ async function main() {
   const report = {
     suite: opts.suiteName || manifest.suite,
     backend: "linger-uds",
+    scoring_protocol: "explicit-refusal-v2",
     host_machine: hostDescriptor(),
     model: endpoint.model,
     endpoint: endpoint.safeEndpoint,

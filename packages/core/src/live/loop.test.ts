@@ -3,8 +3,13 @@ import { TokenBudgetGuard } from "../models/provider-matrix.js";
 import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
-import { ContextOverflowError } from "./model-client.js";
-import { buildLiveSystemPrompt, STALE_FRAME_WARNING } from "./prompts.js";
+import { FakeModelAdapter } from "../models/adapters.js";
+import { ContextOverflowError, LiveModelClient } from "./model-client.js";
+import {
+  buildLiveSystemPrompt,
+  firstTaskTurn,
+  STALE_FRAME_WARNING,
+} from "./prompts.js";
 import {
   parseShellDirective,
   parseSlowDecisionJson,
@@ -1307,8 +1312,11 @@ describe("LiveLoop & SlowGear", () => {
       model.enqueueFast(['escalate "looping shell test"\n']);
       for (let i = 0; i < 15; i += 1) {
         model.enqueueSlow({
-          content:
-            '{"task_completed": false, "should_continue": false, "next_action_plan": "run_shell echo cap"}',
+          content: JSON.stringify({
+            task_completed: false,
+            should_continue: i < 12,
+            next_action_plan: "run_shell echo cap",
+          }),
           elapsedMs: 10,
         });
       }
@@ -2308,5 +2316,228 @@ describe("LiveLoop & SlowGear", () => {
       ),
     ).toBe(true);
     await overflowLoop.close();
+  });
+});
+
+describe("Direct request completion evidence", () => {
+  it("scopes target escalation instructions to the relevant task", () => {
+    const prompt = (request: string) =>
+      firstTaskTurn({
+        ts: 1,
+        request,
+        source: "voice",
+        frame: undefined,
+        step: 1,
+        maxSteps: 10,
+      });
+    expect(prompt("点击登录")).toContain('escalate "target_not_found"');
+    expect(prompt("Click Send")).toContain('escalate "needs_clarification"');
+    expect(prompt("Drag the handle to the right")).not.toContain(
+      "target_not_found",
+    );
+    expect(prompt("What is this?")).not.toContain("needs_clarification");
+  });
+
+  function fixture() {
+    const clock = new FakeClock();
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      getMode: () => "drive",
+    });
+    return { loop, model, executor };
+  }
+
+  it.each([
+    [
+      "点击页面上loin。",
+      'say "你是指登录 Login 吗？"\ndone "asked for clarification"',
+    ],
+    ["Click Export", 'say "Not visible"'],
+    ["点击导出按钮", 'done "成功"'],
+    ["Click Save", 'circle 20 20 4 color=coral\ndone "highlighted"'],
+    ["Click Export", 'scroll 100 100 -3\ndone "ok"'],
+    ["请点击导出", 'escalate "target_not_found"'],
+  ])("does not credit unsupported success for %s / %s", async (goal, reply) => {
+    const { loop, model } = fixture();
+    model.enqueueFast([reply + "\n"]);
+    const res = await loop.submitTask(goal);
+    expect(model.slowRequests).toHaveLength(1);
+    expect(res.status).toBe("paused");
+    await loop.close();
+  });
+
+  it("pauses for clarification and does not speak the same question twice", async () => {
+    const { loop, model, executor } = fixture();
+    model.enqueueFast([
+      'say "你是指 Login 吗？"\ndone "asked for clarification"\n',
+    ]);
+    model.enqueueSlow({
+      content:
+        '{"goal_met":false,"keep_running":false,"user_reply":"你是指 Login 吗？"}',
+      elapsedMs: 1,
+    });
+    const res = await loop.submitTask("点击页面上loin。");
+    expect(res).toMatchObject({
+      status: "paused",
+      reason: "needs_clarification",
+    });
+    expect(executor.calls.map((c) => c.command.verb)).toEqual(["say"]);
+    await loop.close();
+  });
+
+  it("asks for the target when a structured clarification has no reply", async () => {
+    const { loop, model, executor } = fixture();
+    model.enqueueFast(['escalate "needs_clarification"\n']);
+    expect(await loop.submitTask("点登录")).toMatchObject({
+      status: "paused",
+      reason: "needs_clarification",
+    });
+    expect(executor.calls.map((c) => c.command.verb)).toEqual(["say"]);
+    await loop.close();
+  });
+
+  it("continues an authorized search, then reviews the executed click", async () => {
+    const { loop, model, executor } = fixture();
+    model.enqueueFast(
+      ['escalate "target_not_found"\n'],
+      ["click 30 40\n"],
+      ['done "verified"\n'],
+    );
+    model.enqueueSlow({
+      content:
+        '{"goal_met":false,"keep_running":true,"next_plan":"Check Export on the right"}',
+      elapsedMs: 1,
+    });
+    expect((await loop.submitTask("Click Export")).status).toBe("completed");
+    expect(model.slowRequests).toHaveLength(2);
+    expect(executor.calls.map((c) => c.command.verb)).toEqual(["click"]);
+    await loop.close();
+  });
+
+  it.each([
+    "不要点击导出按钮，只告诉我位置",
+    "Locate the Export button",
+    "Please don't click Save",
+    "Point to Login",
+  ])("blocks a proposed click for %s", async (goal) => {
+    const { loop, model, executor } = fixture();
+    model.enqueueFast(["click 30 40\n"]);
+    model.enqueueSlow({
+      content: '{"goal_met":false,"keep_running":false}',
+      elapsedMs: 1,
+    });
+    await loop.submitTask(goal);
+    expect(executor.calls).toHaveLength(0);
+    await loop.close();
+  });
+
+  it("keeps pure Q&A fast and permits an already satisfied state", async () => {
+    const { loop, model } = fixture();
+    model.enqueueFast(
+      ['say "右上角"\ndone "answered"\n'],
+      ['done "Already enabled"\n'],
+    );
+    expect((await loop.submitTask("在哪里点击登录按钮？")).status).toBe(
+      "completed",
+    );
+    expect(model.slowRequests).toHaveLength(0);
+    expect((await loop.submitTask("Ensure Bluetooth is enabled")).status).toBe(
+      "completed",
+    );
+    expect(model.slowRequests).toHaveLength(1);
+    await loop.close();
+  });
+
+  it("does not repeat a click when its receipt timed out", async () => {
+    const { loop, model, executor } = fixture();
+    executor.onExecute = () => ({ ok: false, error: "receipt_timeout" });
+    model.enqueueFast(["click 30 40\nclick 30 40\n"]);
+    model.enqueueSlow({
+      content:
+        '{"goal_met":false,"keep_running":true,"next_plan":"click again"}',
+      elapsedMs: 1,
+    });
+    expect(await loop.submitTask("Click Export")).toMatchObject({
+      status: "paused",
+      reason: "click_effect_unknown",
+    });
+    expect(executor.calls).toHaveLength(1);
+    expect(model.slowRequests).toHaveLength(1);
+    await loop.close();
+  });
+
+  it("withholds repeated clicks in a one-click request, including in a single batch", async () => {
+    const { loop, model, executor } = fixture();
+    model.enqueueFast(["click 30 40\nclick 30 40\n"]);
+    expect((await loop.submitTask("Click Export once")).status).toBe(
+      "completed",
+    );
+    expect(executor.calls).toHaveLength(1);
+    expect(model.slowRequests).toHaveLength(1);
+    await loop.close();
+  });
+
+  it("treats a verified conditional skip as complete", async () => {
+    const { loop, model, executor } = fixture();
+    model.enqueueFast(['done "already signed in"\n']);
+    expect(
+      (await loop.submitTask("如果已经登录就不用点击登录按钮")).status,
+    ).toBe("completed");
+    expect(model.slowRequests).toHaveLength(1);
+    expect(executor.calls).toHaveLength(0);
+    await loop.close();
+  });
+
+  it("does not run a residual tool plan on stop", async () => {
+    const { loop, model } = fixture();
+    model.enqueueFast(['escalate "target_not_found"\n']);
+    model.enqueueSlow({
+      content:
+        '{"goal_met":false,"keep_running":false,"next_plan":"roi_zoom 12 34 56 78","reason":"target_not_found"}',
+      elapsedMs: 1,
+    });
+    expect(await loop.submitTask("Click Export")).toMatchObject({
+      status: "paused",
+      reason: "target_not_found",
+    });
+    expect(model.slowRequests).toHaveLength(1);
+    await loop.close();
+  });
+
+  it.each(['done "absent"', '{"goal_met":"broken"}', "not json"])(
+    "retries an invalid review once, then pauses for %s",
+    async (content) => {
+      const { loop, model, executor } = fixture();
+      model.enqueueFast(['done "ok"\n']);
+      model.enqueueSlow({ content, elapsedMs: 1 }, { content, elapsedMs: 1 });
+      expect(await loop.submitTask("Click Export")).toMatchObject({
+        status: "paused",
+        reason: "invalid_slow_decision",
+      });
+      expect(model.slowRequests).toHaveLength(2);
+      expect(executor.calls).toHaveLength(0);
+      await loop.close();
+    },
+  );
+
+  it.each([
+    'done "我没找到"',
+    'done "asked for clarification"',
+    'done "absent"',
+  ])("does not synthesize Slow success from %s", async (line) => {
+    const client = new LiveModelClient({
+      adapter: new FakeModelAdapter({ scriptedLines: [line] }),
+    });
+    const reply = await client.completeSlow(
+      [{ role: "user", content: "verify" }],
+      new AbortController().signal,
+    );
+    expect(reply.content.trim()).toBe(line);
   });
 });

@@ -91,7 +91,7 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     );
   });
 
-  it("triggers 4K quadrant rescue end-to-end when taskGoal uses the grounding wrapper prompt", async () => {
+  it("never reopens a stopped task for quadrant search even if the summary reports a missing target", async () => {
     const frame4k: LiveFrame = {
       seq: 1,
       companionSeq: 1,
@@ -177,12 +177,11 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     });
 
     try {
-      const groundingPrompt =
-        'Single-screen desktop grounding check: click the exact UI target requested below once, then stop with done. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent".\nTarget request: click the tiny Extensions icon';
-      await loop.submitTask(groundingPrompt);
-      // 4 quadrant passes + 1 512px consistency pass = 5 inspect calls
-      expect(inspectCalls).toBe(5);
-      expect(dispatched.some((c) => c.verb === "click")).toBe(true);
+      const res = await loop.submitTask("Click the tiny Extensions icon");
+      expect(res.status).toBe("paused");
+      expect(fastCalls).toBe(1);
+      expect(inspectCalls).toBe(0);
+      expect(dispatched.some((c) => c.verb === "click")).toBe(false);
     } finally {
       await loop.close();
     }
@@ -599,6 +598,7 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
       model,
       metrics,
       clock: () => nowMs,
+      getCoordinateSpace: () => "norm1000",
       executor: {
         beginTask: () => undefined,
         endTask: async () => undefined,

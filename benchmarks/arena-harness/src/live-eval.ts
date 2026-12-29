@@ -3625,7 +3625,8 @@ export async function runArenaLiveEval(
                 if (host.isRunning) {
                   // Spoken task updates preempt stale queued Fast actions in real time,
                   // whereas continuous musical pitch observations wake `wait` non-destructively.
-                  host.pushLiveSpeech(formatted, {
+                  host.pushLiveSpeech(resolvedCue, {
+                    source: "ambient",
                     preempt: !isPitchCue,
                     ...(!isPitchCue && cueOnsetMs !== undefined
                       ? { onsetMs: cueOnsetMs }

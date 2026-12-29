@@ -572,8 +572,11 @@ const POKE_SURVIVOR_CONTEXT = [
 ].join(" ");
 
 export function isPokeSurvivorTask(text: string): boolean {
-  return /(?:poke\s*survivor|pokesurvivor\.com|pokemon|pokémon|\u5b9d\u53ef\u68a6)/iu.test(
-    text,
+  return (
+    /\b(?:poke\s*survivor|pokesurvivor\.com)\b/iu.test(text) &&
+    /(?:\b(?:play|survive|dodge|steer|collect|wasd)\b|玩|躲避|走位|存活|拾取)/iu.test(
+      text,
+    )
   );
 }
 
@@ -1696,7 +1699,7 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
           ? "Use the correct element number prefixed by #, e.g. circle #42. Then bare done."
           : effectiveSpace === "norm1000"
             ? "First line: circle X1 Y1 X2 Y2 using the tight bounding box of the target. Second line: done. No other text."
-            : "Output circle X Y R (center and radius, exactly three numbers), then bare done. If absent say so.",
+            : "Output circle X Y R (center and radius, exactly three numbers), then bare done. If you cannot identify it, explain briefly.",
       );
     }
     userLines.push(

@@ -4,6 +4,7 @@
  * `CompanionExecutor`, `LiveMetrics`) (spec §13).
  */
 
+import { clarificationAnswer, goalRequirement } from "./task-policy.js";
 import { randomUUID } from "node:crypto";
 import {
   buildSanitizedHandoffReceipts,
@@ -647,6 +648,14 @@ export class LiveSkydiveHost extends EventEmitter {
   readonly #activeHandoffs = new Map<symbol, number>();
   #stopEpoch = 0;
   #turnEpoch = 0;
+  // One foreground question only. Never persist it or reuse a confirmation.
+  #clarification?: {
+    goal: string;
+    question: string;
+    expiresAt: number;
+    frameSeq: number;
+    companionSeq: number;
+  };
   #temporaryModeOwner: symbol | undefined;
   #temporaryModeRestoreTo: SkydiveMode | undefined;
   readonly #grantedWorkspaceRoots: (() => readonly string[]) | undefined;
@@ -1951,6 +1960,7 @@ export class LiveSkydiveHost extends EventEmitter {
   ): void {
     const activeHandoffIds = this.getActiveHandoffIds();
     this.#stopEpoch += 1;
+    this.#clarification = undefined;
     this.#activeHandoffs.clear();
     this.#cancelVoiceWork();
     this.#cancelIntent(reason === "shutdown");
@@ -3942,6 +3952,7 @@ export class LiveSkydiveHost extends EventEmitter {
   pushLiveSpeech(
     text: string,
     options?: {
+      readonly source?: "speech" | "ambient";
       readonly preempt?: boolean;
       readonly onsetMs?: number;
       readonly anchorCompanionSeq?: number;
@@ -3949,21 +3960,10 @@ export class LiveSkydiveHost extends EventEmitter {
   ): void {
     const trimmed = text.trim();
     if (!trimmed) return;
-    // Strip optional "[Arena spoken audio cue ...]: " envelope so ambient SFX
-    // filler hallucinations ("嗯。", "啊。", etc.) never bump `#liveSpeechEpoch`
-    // or abort active `wait` / GUI turns into a Slow-gear storm. Scope the
-    // non-CJK/non-Latin music-hallucination filter strictly to audio-cue
-    // envelopes so short Kana/Hangul programmatic pushLiveSpeech calls survive.
-    const isAudioCueEnvelope = /^\[[^\]]*\baudio\s+cue\b[^\]]*\]:\s*/i.test(
-      trimmed,
-    );
-    const payload = isAudioCueEnvelope
-      ? trimmed.replace(/^\[[^\]]*\baudio\s+cue\b[^\]]*\]:\s*/i, "").trim()
-      : trimmed;
-    const cleaned = stripVoiceFillers(payload);
+    const cleaned = stripVoiceFillers(trimmed);
     if (
       !cleaned ||
-      (isAudioCueEnvelope &&
+      (options?.source === "ambient" &&
         (isBackgroundMusicHallucinationPartial(cleaned) ||
           isAmbientAudioCueFiller(cleaned)))
     ) {
@@ -5598,6 +5598,35 @@ export class LiveSkydiveHost extends EventEmitter {
   ): Promise<LiveHostTurnResult> {
     const stopEpochAtStart = this.#stopEpoch;
     const turnEpochAtStart = ++this.#turnEpoch;
+    const pending = this.#clarification;
+    this.#clarification = undefined;
+    const answer =
+      pending &&
+      !options.handoffPacket &&
+      options.allowPreObservationDelegation !== false &&
+      (options.mode ?? this.#settings.mode) === "drive" &&
+      !this.#executor.hasPendingConfirmation &&
+      !this.#privacyHoldActive &&
+      !this.#composition.secureInput &&
+      !this.#screenSuspended &&
+      this.#clock() <= pending.expiresAt
+        ? clarificationAnswer(text, pending.question)
+        : undefined;
+    if (pending && (answer === "cancel" || answer === "ambiguous")) {
+      if (answer === "ambiguous") this.#clarification = pending;
+      return {
+        turnId: randomUUID(),
+        ok: false,
+        ...(answer === "cancel"
+          ? { status: "cancelled" as const, cancelledReason: "user_stop" }
+          : { status: "paused" as const, reason: "needs_clarification" }),
+        records: [],
+        parseErrors: [],
+      };
+    }
+    if (pending && answer === "resume") {
+      text = pending.goal + " | Live user updates: " + text.trim();
+    }
     const ownedHandoffToken =
       options.handoffToken ??
       (options.handoffPacket
@@ -5648,7 +5677,7 @@ export class LiveSkydiveHost extends EventEmitter {
         !options.handoffPacket &&
         this.#backgroundDelegationBridge !== undefined &&
         (this.#isBackgroundDelegationReady?.() ?? true);
-      if (delegationReady) {
+      if (delegationReady && !answer) {
         const explicitIntent = detectExplicitBackgroundDelegationIntent(text);
         if (explicitIntent) {
           const res = await this.delegateBackgroundTask({
@@ -5816,6 +5845,36 @@ export class LiveSkydiveHost extends EventEmitter {
         }
       }
 
+      if (pending && answer === "resume") {
+        const latest = this.#frameStore.latest();
+        // Identical pixels can retain their image seq on a fresh capture.
+        const isNew = (frame: LiveFrame) =>
+          frame.seq > pending.frameSeq ||
+          (frame.seq === pending.frameSeq &&
+            frame.companionSeq > pending.companionSeq);
+        const fresh =
+          latest && isNew(latest) ? latest : await this.#frameStore.capture();
+        if (
+          !fresh ||
+          fresh.secureInput ||
+          !isNew(fresh) ||
+          this.#turnEpoch !== turnEpochAtStart ||
+          this.#stopEpoch !== stopEpochAtStart ||
+          this.#privacyHoldActive ||
+          this.#screenSuspended ||
+          this.#executor.hasPendingConfirmation
+        ) {
+          if (this.#voiceStart === voiceStart) this.#voiceStart = undefined;
+          return {
+            turnId: randomUUID(),
+            ok: false,
+            status: "paused",
+            reason: "stale_context",
+            records: [],
+            parseErrors: [],
+          };
+        }
+      }
       // Recheck after asynchronous display alignment, before dispatch.
       if (this.#voiceStart === voiceStart) this.#voiceStart = undefined;
       if (this.#stopEpoch !== stopEpochAtStart || this.#retiring) {
@@ -6369,22 +6428,57 @@ export class LiveSkydiveHost extends EventEmitter {
         );
       }
 
+      const paused = effectiveStatus === "paused";
       this.#hostEvents.publish({
-        kind: ok ? "turn.completed" : "turn.failed",
-        summary: ok ? "Turn completed" : "Turn failed",
+        kind: paused ? "turn.progress" : ok ? "turn.completed" : "turn.failed",
+        summary: paused ? "Turn paused" : ok ? "Turn completed" : "Turn failed",
         metadata: {
           turnId,
           ok,
+          status: effectiveStatus,
           mode: effectiveMode,
           actionsExecuted: collector.records.filter((r) => r.executed).length,
           ...(cancelledReason ? { cancelledReason } : {}),
         },
       });
 
+      const question = collector.replies.at(-1);
+      const requestedGoal = completedEvent.effectiveGoal ?? text;
+      if (
+        effectiveStatus === "paused" &&
+        completedEvent.reason === "needs_clarification" &&
+        effectiveMode === "drive" &&
+        question &&
+        !onProtectedSurface &&
+        !options.handoffPacket &&
+        options.allowPreObservationDelegation !== false &&
+        !this.#privacyHoldActive &&
+        !this.#screenSuspended &&
+        !this.#executor.hasPendingConfirmation &&
+        !this.#composition.secureInput &&
+        this.#turnEpoch === turnEpochAtStart &&
+        this.#stopEpoch === stopEpochAtStart &&
+        goalRequirement(requestedGoal) === "click" &&
+        collector.actionReceipts.every(
+          (r) => r.verb === "scroll" || r.verb === "move",
+        )
+      ) {
+        const frame = this.#frameStore.latest();
+        this.#clarification = {
+          goal: requestedGoal,
+          question,
+          expiresAt: this.#clock() + 30_000,
+          frameSeq: frame?.seq ?? -1,
+          companionSeq: frame?.companionSeq ?? -1,
+        };
+      }
       const result: LiveHostTurnResult = {
         turnId,
         ok,
         status: effectiveStatus,
+        ...(effectiveStatus === "paused" && completedEvent.reason
+          ? { reason: completedEvent.reason }
+          : {}),
         ...(collector.doneSummary !== undefined
           ? { doneSummary: collector.doneSummary }
           : {}),
@@ -8057,6 +8151,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#intentRequest?.abort();
     this.#intentRequest = undefined;
     if (clear) {
+      this.#clarification = undefined;
       this.#cancelVoiceWork();
       this.#progress?.clear();
       this.#progressEcho = undefined;
@@ -8237,6 +8332,20 @@ export class LiveSkydiveHost extends EventEmitter {
       reason: triage.reason,
     });
 
+    if (
+      this.#clarification &&
+      this.#clock() <= this.#clarification.expiresAt &&
+      !this.#loop.hasActiveTask &&
+      !this.#executor.hasPendingConfirmation &&
+      (triage.decision === "clarify" || triage.decision === "soft_steer") &&
+      clarificationAnswer(trimmed, this.#clarification.question)
+    ) {
+      this.#releaseSpeechHold("allow");
+      this.#sendUserCaption(trimmed, true, "voice");
+      this.emit("voiceTranscript", trimmed);
+      this.#submitVoice(trimmed);
+      return;
+    }
     if (triage.decision === "queue_task" || triage.decision === "clarify") {
       this.#sendUserCaption(trimmed, true, "voice");
       const taskId = this.#progress?.taskId;

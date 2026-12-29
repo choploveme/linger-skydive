@@ -504,7 +504,9 @@ describe("C3A: SkydiveCompanionTransport freeze, Protocol v1.0/v1.1 compat, and 
         if (input.frameJpeg) {
           observedFrames.push(input.frameJpeg.byteLength);
         }
-        yield 'done "verified"\n';
+        yield input.enableThinking
+          ? '{"goal_met":true,"keep_running":false}\n'
+          : 'done "verified"\n';
       },
     });
     const afterWake = engine.runTurn("Inspect the new screen", {

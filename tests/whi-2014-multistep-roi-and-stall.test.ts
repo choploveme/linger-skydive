@@ -92,27 +92,17 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
     const frameRetina = makeDownscaledRetinaFrame(1, 100);
     const clickCmd = parseLiveCommand("click 487 429")!;
 
-    // Explicit single-target grounding prompts (ScreenSpot-Pro / OSWorld-G) MUST stay enabled on Step 1.
-    expect(
-      isSingleTargetClickGoal(
-        "Single-screen desktop grounding check: click once.\nTarget request: 12x12 grid button",
-      ),
-    ).toBe(true);
-    expect(
-      shouldTriggerConditional4KRoiZoom({
-        command: clickCmd,
-        frame: frameRetina,
-        hasHighConfidenceAxHit: false,
-        isMotionTurn: false,
-        isTaskKind: true,
-        isSpeculative: false,
-        hasPriorTaskActions: false,
-        hasActivePlan: false,
-        targetGoal:
-          "Single-screen desktop grounding check.\nTarget request: Export icon",
-      }),
-    ).toBe(true);
-
+    for (const prefix of [
+      "Target request:",
+      "Target:",
+      "Locate:",
+      "Objective:",
+    ]) {
+      expect(
+        isSingleTargetClickGoal(prefix + " Click Save then click Close"),
+      ).toBe(false);
+      expect(isSingleTargetClickGoal(prefix + " Export icon")).toBe(false);
+    }
     // Direct single-click free-text goals stay enabled on Step 1 (including buttons named "Next").
     expect(isSingleTargetClickGoal("Click tiny hidden 4K icon")).toBe(true);
     expect(isSingleTargetClickGoal("Click the 'Next' button")).toBe(true);
@@ -148,7 +138,9 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
         }),
       ).toBe(false);
       expect(
-        shouldTriggerHighResQuadrantRescue(frameRetina, "absent", undefined, {
+        shouldTriggerHighResQuadrantRescue(frameRetina, {
+          issue: "target_not_found",
+          shouldContinue: true,
           mode: "drive",
           taskGoal: goal,
         }),
@@ -165,7 +157,7 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
         isTaskKind: true,
         isSpeculative: false,
         hasPriorTaskActions: true,
-        targetGoal: "Target request: Export icon",
+        targetGoal: "Click Export icon",
       }),
     ).toBe(false);
     expect(

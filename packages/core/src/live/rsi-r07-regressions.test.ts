@@ -171,12 +171,8 @@ describe("Round 7 RSI regressions — multi-action chunking, ambient filler supp
       makeFrameMeta(1),
       makeSolidJpeg(160, 90, 20, 20, 20),
     );
-    host.pushLiveSpeech(
-      "[Arena spoken audio cue (voice_onset_frame=seq#1)]: Yeah。",
-    );
-    host.pushLiveSpeech(
-      "[Arena spoken audio cue (voice_onset_frame=seq#1)]: Yeah.",
-    );
+    host.pushLiveSpeech("Yeah。", { source: "ambient", anchorCompanionSeq: 1 });
+    host.pushLiveSpeech("Yeah.", { source: "ambient", anchorCompanionSeq: 1 });
     const res = await host.runTurn("Wait for penguin cue");
     expect(res.ok).toBe(true);
     expect(seenTexts.join("\n")).not.toContain("Yeah");
@@ -792,9 +788,10 @@ describe("Round 7 RSI regressions — multi-action chunking, ambient filler supp
           if (fastCalls === 1) {
             firstWaitStartedAt = Date.now();
             setTimeout(() => {
-              hostRef.current?.pushLiveSpeech(
-                "[Arena spoken audio cue (voice_onset_frame=seq#1)]: 这张把它留下来。",
-              );
+              hostRef.current?.pushLiveSpeech("这张把它留下来。", {
+                source: "ambient",
+                anchorCompanionSeq: 1,
+              });
             }, 90);
             yield "wait 2500\n";
           } else {
