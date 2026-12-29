@@ -40,7 +40,7 @@ interface Scene {
   meta?: Partial<MediaFrameMetaData>;
   noAx?: boolean;
   arrival?: "matching" | "other" | "different-action" | "after-inspect";
-  post?: "unchanged" | "missing" | "replaced" | "nack";
+  post?: "unchanged" | "missing" | "replaced" | "nack" | "stale-nack";
   interrupt?:
     | "stop"
     | "changed"
@@ -51,6 +51,16 @@ interface Scene {
     | "speech";
   mode?: "drive" | "guide";
   noPermissions?: boolean;
+  beforeInput?:
+    | "frame"
+    | "table"
+    | "privacy"
+    | "permission"
+    | "speech"
+    | "pause"
+    | "timeout"
+    | "invalidate";
+  displayMismatch?: boolean;
   modelClick?: boolean;
 }
 
@@ -252,11 +262,14 @@ async function runScene(scene: Scene = {}) {
       wireMs ??= performance.now() - start;
       sent.push(m.data);
       queueMicrotask(() => {
-        if (scene.post === "nack") {
+        if (scene.post === "nack" || scene.post === "stale-nack") {
           client.sendEnvelope("computer.command.results", {
             cmd_id: m.data.cmd_id,
             ok: false,
-            error: "unknown_element_ref",
+            error:
+              scene.post === "stale-nack"
+                ? "stale_control_target"
+                : "unknown_element_ref",
             code: "unknown_element_ref",
           });
           return;
@@ -292,6 +305,56 @@ async function runScene(scene: Scene = {}) {
       capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
     });
     if (!scene.noPermissions) permissions(true);
+    if (scene.beforeInput) {
+      host.setBeforePhysicalInputHook(async () => {
+        await Promise.resolve();
+        switch (scene.beforeInput) {
+          case "frame":
+            push(2, true);
+            break;
+          case "table":
+            client.sendEnvelope("ax.elements", {
+              ...host.executor.latestAxElements!,
+            });
+            break;
+          case "pause":
+            host.loop.softPause(true);
+            break;
+          case "timeout":
+            offsetMs += 2100;
+            break;
+          case "privacy":
+            client.sendEnvelope("privacy.suppressed", { active: true });
+            break;
+          case "permission":
+            permissions(false);
+            break;
+          case "speech":
+            client.sendEnvelope("voice.speech_onset", {
+              seq: 7,
+              monotonic_ms: 1000,
+            });
+            break;
+          case "invalidate":
+            host.executor.invalidateCapture();
+            break;
+        }
+        return { allowed: true };
+      });
+    }
+    if (scene.displayMismatch) {
+      const begin = host.executor.beginTask.bind(host.executor);
+      host.executor.beginTask = () => {
+        begin();
+        // A second display's metadata can precede its JPEG while display 1 is locked.
+        client.sendEnvelope("media.frame.meta", {
+          ...host.executor.latestFrameMeta!,
+          seq: 2,
+          display_id: 2,
+          displays: [{ display_id: 2, rect, scale: 1, is_active: true }],
+        });
+      };
+    }
     push(1);
     await new Promise((resolve) => setImmediate(resolve));
     let interrupted = false;
@@ -341,6 +404,39 @@ describe("exact AX tab activation", () => {
       index: 2,
     });
     expect(result.fast + result.slow).toBe(0);
+  });
+
+  it.each([
+    "frame",
+    "table",
+    "privacy",
+    "permission",
+    "speech",
+    "pause",
+    "timeout",
+    "invalidate",
+  ] as const)(
+    "rejects an exact click invalidated by %s while waiting for input permission",
+    async (beforeInput) => {
+      const result = await runScene({ beforeInput, post: "nack" });
+      expect(result.sent).toHaveLength(0);
+      expect(result.turn.status).not.toBe("completed");
+      if (beforeInput === "frame" || beforeInput === "table") {
+        expect(result.turn).toMatchObject({
+          status: "paused",
+          steps: 0,
+          reason: "stale_control_target",
+        });
+        expect(result.turn.firstActionMs).toBeUndefined();
+      }
+      expect(result.fast + result.slow).toBe(0);
+    },
+  );
+
+  it("does not plan an exact click after a suppressed display switch", async () => {
+    const result = await runScene({ displayMismatch: true, post: "nack" });
+    expect(result.sent).toHaveLength(0);
+    expect(result.fast).toBeGreaterThan(0);
   });
 
   const view = { role: "AXRadioButton", name: "图表", selection_group: 7 };
@@ -500,13 +596,15 @@ describe("exact AX tab activation", () => {
     if (!scene.meta?.secure_input) expect(r.fast).toBeGreaterThan(0);
     expect(r.sent).toHaveLength(0);
   });
-  it.each(["unchanged", "missing", "replaced", "nack"] as const)(
+  it.each(["unchanged", "missing", "replaced", "nack", "stale-nack"] as const)(
     "does not credit/replay %s",
     async (post) => {
       const r = await runScene({ post });
       expect(r.fast).toBe(0);
       expect(r.sent).toHaveLength(1);
       expect(r.turn.status).not.toBe("completed");
+      expect(r.turn.steps).toBe(1);
+      if (post === "stale-nack") expect(r.turn.status).toBe("failed");
     },
   );
   it("invalidates an old click when a live goal amendment arrives", async () => {

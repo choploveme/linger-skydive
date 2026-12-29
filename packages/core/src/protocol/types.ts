@@ -898,7 +898,10 @@ export interface CapturePowerData {
 
 export interface CaptureStateData {
   readonly state: SkydiveCaptureLifecycleState;
+  /** Power lifecycle generation, independent of the frame fence. */
   readonly generation: number;
+  /** Minimum valid frame generation after wake_refresh (newer companions). */
+  readonly frame_gen?: number;
   readonly drained_commands: number;
   readonly drained_inspects: number;
   readonly reason?: string;

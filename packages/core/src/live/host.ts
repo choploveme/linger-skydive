@@ -701,6 +701,7 @@ export class LiveSkydiveHost extends EventEmitter {
   #explicitAdapter: ModelAdapter | undefined;
   #proactiveWatchEnabled = false;
   #lastIngestedCompanionSeq = -1;
+  #rejectedCaptureThrough = -1;
   #lastPointerLanding:
     | {
         readonly point: [number, number];
@@ -4892,6 +4893,8 @@ export class LiveSkydiveHost extends EventEmitter {
     if (
       this.#speechHeld ||
       this.#nativeComputerHeld ||
+      this.#loop.isSoftPaused ||
+      this.#loop.activeGoalAmendments.length > 0 ||
       this.#privacyHoldActive ||
       this.#screenSuspended ||
       this.#pendingSpeechSeq !== undefined ||
@@ -4945,15 +4948,20 @@ export class LiveSkydiveHost extends EventEmitter {
       freezeActionBasis: (frame) => baseExecutor.freezeActionBasis?.(frame),
       planExactControl: (goal, frame) => {
         if (this.#customExecutor || !this.#canActOnControl()) return;
-        const plan = this.#executor.planExactControl(goal, frame);
-        if (!plan) return;
-        this.#beginFastStep();
         const epoch = this.#liveSpeechEpoch;
         const hold = this.#speechHoldEpoch;
         const current = () =>
           this.#canActOnControl() &&
           this.#liveSpeechEpoch === epoch &&
           this.#speechHoldEpoch === hold;
+        const plan = this.#executor.planExactControl(goal, frame, () => {
+          const age = this.#clock() - frame.ts;
+          return (
+            current() && age >= 0 && age < this.#params.finalVoiceFrameReuseMs
+          );
+        });
+        if (!plan) return;
+        this.#beginFastStep();
         return {
           command: plan.command,
           waitForPostAx: (latest, signal) =>
@@ -4972,19 +4980,15 @@ export class LiveSkydiveHost extends EventEmitter {
       prepareScroll: (goal, frame) => {
         if (baseExecutor !== this.#executor) return;
         const epoch = this.#liveSpeechEpoch;
-        const plan = this.#executor.prepareScroll(goal, frame, () => {
-          const { known, status } = this.#resolveEffectivePermissions();
-          return (
-            known &&
-            status.accessibility === "granted" &&
-            status.screen_recording === "granted" &&
-            !status.relaunch_required &&
-            !this.#speechHeld &&
+        const hold = this.#speechHoldEpoch;
+        const plan = this.#executor.prepareScroll(
+          goal,
+          frame,
+          () =>
+            this.#canActOnControl() &&
             this.#liveSpeechEpoch === epoch &&
-            !this.#privacyHoldActive &&
-            !this.#screenSuspended
-          );
-        });
+            this.#speechHoldEpoch === hold,
+        );
         if (plan) this.#beginFastStep();
         return plan;
       },
@@ -6056,7 +6060,10 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#lastError = undefined;
           } else {
             this.#lastError =
-              res.error ?? res.rejectionCode ?? completedEvent.reason ?? "stuck";
+              res.error ??
+              res.rejectionCode ??
+              completedEvent.reason ??
+              "stuck";
           }
         }
         if (memoryTurn && this.#memory) {
@@ -6456,6 +6463,7 @@ export class LiveSkydiveHost extends EventEmitter {
         }
 
         case "command.result": {
+          if (event.result.notDispatched) break;
           if (event.result.landing) {
             const settledSeq = event.result.settledFrameSeq;
             const minFrameSeq =
@@ -6617,6 +6625,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#companionConnected = true;
       this.#captureFramesClosed = false;
       this.#lastIngestedCompanionSeq = -1;
+      this.#rejectedCaptureThrough = -1;
       this.#lastPointerLanding = undefined;
       this.#frameStore.resetPreflightProbe();
       this.#companionCapabilities = new Set(auth.capabilities ?? []);
@@ -6762,9 +6771,9 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#speechHeld = false;
       this.#nativeComputerHeld = false;
       this.#pendingSpeechSeq = undefined;
-      this.#releaseSpeechHold();
-      this.#abortStreamingTts();
       this.#cancelIntent(true);
+      this.#releaseSpeechHold("discard");
+      this.#abortStreamingTts();
       this.#voice.resetSession();
       void this.#loop.stop("companion_disconnected");
       this.#executor.onDisconnected();
@@ -6807,6 +6816,7 @@ export class LiveSkydiveHost extends EventEmitter {
       }
       this.emit("frame", frame);
     } else if (frame.kind === BINARY_KIND_ROI_JPEG) {
+      if (this.#privacyHoldActive) return;
       if (
         isProtectedBundleId(this.#composition.frontmostBundleId) ||
         this.#composition.secureInput
@@ -6839,7 +6849,13 @@ export class LiveSkydiveHost extends EventEmitter {
     switch (msg.type) {
       case "media.frame.meta": {
         if (this.#screenSuspended || this.#captureFramesClosed) return;
-        if (msg.data.frame_gen < this.#minimumWakeFrameGen) return;
+        if (msg.data.frame_gen < this.#minimumWakeFrameGen) {
+          this.#rejectedCaptureThrough = Math.max(
+            this.#rejectedCaptureThrough,
+            msg.data.seq,
+          );
+          return;
+        }
         if (
           (this.#exclusionEpoch ||
             this.#excludedWindowIds.length ||
@@ -6867,15 +6883,31 @@ export class LiveSkydiveHost extends EventEmitter {
           isProtectedBundleId(msg.data.frontmost_bundle_id) ||
           isProtectedBundleId(msg.data.capture_bundle_id);
 
-        this.#updatePrivacyState(
-          isPrivacyProtected,
-          Boolean(msg.data.secure_input),
-        );
-
+        // A cached image can get a new sequence but keep its original
+        // timestamp. It must not advance the input target or lift a hold.
+        if (isPrivacyProtected)
+          this.#updatePrivacyState(true, Boolean(msg.data.secure_input));
+        // A crop only answers an inspect request. It cannot clear a privacy hold.
+        const crop =
+          msg.data.roi_native_1x === true || msg.data.roi_rect !== undefined;
+        if (
+          (crop && this.#privacyHoldActive) ||
+          this.#isStaleCapture(msg.data)
+        ) {
+          this.#rejectedCaptureThrough = Math.max(
+            this.#rejectedCaptureThrough,
+            msg.data.seq,
+          );
+          this.#frameRing.recordDrop("seq_stale");
+          this.#executor.invalidateAx();
+          this.#frameRing.invalidateAx();
+          break;
+        }
         const { ignoredStaleGeneration } = this.#composition.updateFromMeta(
           msg.data,
         );
         if (ignoredStaleGeneration) break;
+        if (!isPrivacyProtected) this.#updatePrivacyState(false, false);
 
         this.#executor.onFrameMeta(msg.data);
         this.#frameRing.pushMeta(msg.data, msg.ts);
@@ -6896,7 +6928,10 @@ export class LiveSkydiveHost extends EventEmitter {
         if (
           this.#privacyHoldActive ||
           this.#screenSuspended ||
-          !this.#acceptsCapturePart(msg.data.frame_seq)
+          !this.#acceptsCapturePart(
+            msg.data.frame_seq,
+            this.#minimumWakeFrameGen > 0,
+          )
         ) {
           return;
         }
@@ -7091,9 +7126,21 @@ export class LiveSkydiveHost extends EventEmitter {
         if (msg.data.generation < this.#lastCompanionCaptureGeneration) {
           break;
         }
+        const refresh =
+          msg.data.state === "active" && msg.data.reason === "wake_refresh";
+        // A duplicate refresh within one power generation must not fence
+        // out the first valid frame. A new power transition always invalidates.
+        if (
+          refresh &&
+          msg.data.generation === this.#lastCompanionCaptureGeneration &&
+          msg.data.frame_gen !== undefined &&
+          this.#minimumWakeFrameGen > 0 &&
+          msg.data.frame_gen <= this.#minimumWakeFrameGen
+        )
+          break;
         this.#lastCompanionCaptureGeneration = msg.data.generation;
         this.#companionCaptureState = msg.data;
-        if (msg.data.state === "active" && msg.data.reason === "wake_refresh") {
+        if (refresh) {
           // The native stream may still exist, but its pre-sleep observations
           // cannot authorize an action, even if the next JPEG is identical.
           // Native bumps frame_gen before sending this control message. An
@@ -7101,6 +7148,7 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#minimumWakeFrameGen = Math.max(
             this.#minimumWakeFrameGen,
             (this.#executor.latestFrameMeta?.frame_gen ?? 0) + 1,
+            msg.data.frame_gen ?? 0,
           );
           this.#needsPostWakeInspect = true;
           this.#directActionAbort?.abort();
@@ -7558,20 +7606,27 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
+  #isStaleCapture(meta: MediaFrameMetaData): boolean {
+    // The previous JPEG may still be in flight or cleared for privacy.
+    const previousCapture = Math.max(
+      this.#frameStore.latest()?.captureMonotonicMs ?? -Infinity,
+      this.#executor.latestFrameMeta?.capture_monotonic_ms ?? -Infinity,
+    );
+    return (
+      meta.seq <= this.#lastIngestedCompanionSeq ||
+      (meta.capture_monotonic_ms !== undefined &&
+        meta.capture_monotonic_ms < previousCapture)
+    );
+  }
+
   #ingestCompleteCompanionFrame(completed: CompleteFrame): void {
     if (this.#retiring) return;
     if (completed.meta.peek_static === true) {
       this.emit("peekFrame", completed);
       return;
     }
-    if (completed.seq <= this.#lastIngestedCompanionSeq) return;
-    const previousCapture = this.#frameStore.latest()?.captureMonotonicMs;
-    if (
-      previousCapture !== undefined &&
-      completed.meta.capture_monotonic_ms !== undefined &&
-      completed.meta.capture_monotonic_ms < previousCapture
-    )
-      return;
+    // JPEG and metadata may arrive separately. Recheck at completion.
+    if (this.#isStaleCapture(completed.meta)) return;
     this.#lastIngestedCompanionSeq = completed.seq;
     if (this.#capturePowerState === "active") {
       this.#needsPostWakeInspect = false;
@@ -7703,7 +7758,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#memory?.setPrivacyHold(true);
       if (enteringHold) {
         this.#loop.clearObservations();
-        this.#releaseSpeechHold();
+        this.#releaseSpeechHold("discard");
         this.#voice.handleAudioClear("voice_reconfigure");
       }
       if (!isSecureInput) {
@@ -9051,15 +9106,21 @@ export class LiveSkydiveHost extends EventEmitter {
     return [...set].sort((a, b) => a - b);
   }
 
-  #acceptsCapturePart(seq: number): boolean {
+  #acceptsCapturePart(seq: number, requireMeta = false): boolean {
     if (this.#captureFramesClosed) return false;
-    if (!this.#exclusionEpoch && !this.#excludedWindowIds.length) return true;
+    const checkExclusion =
+      this.#exclusionEpoch > 0 || this.#excludedWindowIds.length > 0;
+    // A rejected capture's JPEG or legacy AX table can still arrive later.
+    // After wake, require an admitted anchor for AX even on legacy peers.
+    if (!requireMeta && !checkExclusion && seq > this.#rejectedCaptureThrough)
+      return true;
     return this.#frameRing
       .snapshot()
       .some(
-        (entry) =>
-          entry.seq === seq &&
-          entry.meta?.exclusion_epoch === this.#exclusionEpoch,
+        ({ meta }) =>
+          meta?.seq === seq &&
+          meta.frame_gen >= this.#minimumWakeFrameGen &&
+          (!checkExclusion || meta.exclusion_epoch === this.#exclusionEpoch),
       );
   }
 

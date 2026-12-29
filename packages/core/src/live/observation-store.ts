@@ -20,6 +20,7 @@ export class ObservationStore {
   #reviewSeq?: number;
   #bytes = 0;
   #scope = "";
+  #scopeRevision = 0;
   #pid: number | undefined;
   #bundle: string | undefined;
   #generation = 0;
@@ -40,6 +41,7 @@ export class ObservationStore {
   ) {}
 
   clear(): void {
+    this.#scopeRevision++;
     this.#reviewSeq = undefined;
     this.#frames = [];
     this.#scope = "";
@@ -71,6 +73,9 @@ export class ObservationStore {
       frame.frameGen,
       meta.display_id,
       meta.active_display_rect,
+      meta.scale,
+      meta.interruption_revision,
+      meta.frontmost_bundle_id,
       meta.width,
       meta.height,
       meta.exclusion_epoch,
@@ -189,17 +194,33 @@ export class ObservationStore {
 
   /** Only advance a normal, full-sized observation inside the current scope. */
   select(frame: LiveFrame): LiveFrame {
-    const latest = this.#frames.at(-1);
+    return this.contains(frame)
+      ? (this.#newerCompatible(frame) ?? frame)
+      : frame;
+  }
+
+  // Eviction only removes history. A reset (including A -> B -> A) revokes
+  // the selection even if the new scope happens to have the same fields.
+  scopeOf(frame: LiveFrame): number | undefined {
+    return this.contains(frame) ? this.#scopeRevision : undefined;
+  }
+
+  resolveJoin(selected: LiveFrame, revision: number): LiveFrame | undefined {
+    if (revision !== this.#scopeRevision) return;
+    if (this.contains(selected)) return this.select(selected);
+    if (this.#pid && this.#bundle) return this.#newerCompatible(selected);
+  }
+
+  #newerCompatible(frame: LiveFrame): LiveFrame | undefined {
+    const latest = this.latest();
     if (
-      !latest ||
-      !this.#frames.includes(frame) ||
-      latest === frame ||
-      this.monotonic() - this.#latestAt > MAX_AGE_MS ||
-      latest.width !== frame.width ||
-      latest.height !== frame.height
+      latest &&
+      latest.companionSeq > frame.companionSeq &&
+      this.monotonic() - this.#latestAt <= MAX_AGE_MS &&
+      latest.width === frame.width &&
+      latest.height === frame.height
     )
-      return frame;
-    return latest;
+      return latest;
   }
 
   /** The one-shot marker may already be followed by an unmarked motion frame.

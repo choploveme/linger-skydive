@@ -141,6 +141,100 @@ struct CaptureRecoveryTests {
         #expect(manager.beginWakeRefresh() == nil)
     }
 
+    @Test func foregroundFailureFencesHostAndArmsOnlyOneRestartOnTheOriginalDisplay() throws {
+        let (manager, fence, stream) = fixture()
+        let refreshes = OSAllocatedUnfairLock(initialState: [ScreenCaptureManager.WakeProbe]())
+        let owner = OSAllocatedUnfairLock(initialState: true)
+        manager.captureSessionGuard = { { owner.withLock { $0 } } }
+        manager.onWakeRefresh = { probe in
+            refreshes.withLock { $0.append(probe) }
+            owner.withLock { $0 = false } // Never attempt a real capture in this fixture.
+        }
+        let error = NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.internalError.rawValue)
+        manager.stream(stream, didStopWithError: error)
+        manager.stream(stream, didStopWithError: error)
+        #expect(refreshes.withLock { $0.count } == 1)
+        let probe = try #require(refreshes.withLock { $0.first })
+        #expect(probe.power == 0)
+        #expect(probe.generation == 8)
+        #expect(probe.generation == fence.currentSnapshot().frameGen)
+        #expect(probe.displayID == 2)
+        #expect(probe.source == nil)
+        #expect(manager.requiresFreshFrame)
+        #expect(manager.claimWakeRestart(probe, permitted: true) == probe)
+        #expect(manager.claimWakeRestart(probe, permitted: true) == nil)
+
+        // A failed replacement before the first usable frame cannot start another retry.
+        let replacement = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+        manager.configureForPeekCoalescingTesting(activeDisplayID: 2, knownDisplayIDs: [2],
+                                                 isSwitching: false, frameGen: 8, stream: replacement)
+        owner.withLock { $0 = true }
+        manager.stream(replacement, didStopWithError: error)
+        #expect(refreshes.withLock { $0.count } == 1)
+    }
+
+    @Test func recoverySurvivesTaskCleanupOnlyOnTheSameAvailableDisplay() throws {
+        for change in ["unlock", "app", "otherDisplay", "privacy", "power", "generation"] {
+            let (manager, fence, stream) = fixture()
+            manager.setDisplayLock(locked: true, displayID: 2)
+            let refresh = OSAllocatedUnfairLock(initialState: ScreenCaptureManager.WakeProbe?.none)
+            let owner = OSAllocatedUnfairLock(initialState: true)
+            manager.captureSessionGuard = { { owner.withLock { $0 } } }
+            manager.onWakeRefresh = { probe in
+                refresh.withLock { $0 = probe }
+                owner.withLock { $0 = false } // Claim synchronously below, never start a real stream.
+            }
+            manager.stream(stream, didStopWithError: NSError(domain: SCStreamErrorDomain,
+                                                             code: SCStreamError.Code.internalError.rawValue))
+            let probe = try #require(refresh.withLock { $0 })
+            // wake_refresh cancels the task. Its final session.lease releases the display.
+            manager.setDisplayLock(locked: false)
+            switch change {
+            case "app": manager.foregroundChanged(at: probe.requestedAt + 1)
+            case "otherDisplay": manager.setDisplayLock(locked: true, displayID: 1)
+            case "privacy": _ = manager.applyPrivacyDecision(.suppressed(.secureInput), bundleID: nil)
+            case "power": _ = manager.wakeFromHibernate(startStream: false)
+            case "generation": _ = fence.bumpGeneration()
+            default: break
+            }
+            let claimed = manager.claimWakeRestart(probe, permitted: true)
+            if change == "unlock" || change == "app" {
+                #expect(claimed?.displayID == 2, "\(change)")
+                #expect(claimed?.requestedAt == probe.requestedAt, "\(change)")
+                #expect(manager.requiresFreshFrame)
+            } else {
+                #expect(claimed == nil, "\(change)")
+            }
+            #expect(manager.claimWakeRestart(probe, permitted: true) == nil)
+        }
+    }
+
+    @Test func automaticRecoveryRequiresAnOwnedActiveForegroundStream() {
+        for change in ["session", "background", "switch", "drain", "privacy", "stop", "decline"] {
+            let (manager, _, stream) = fixture()
+            let refreshes = OSAllocatedUnfairLock(initialState: 0)
+            manager.captureSessionGuard = { { change != "session" } }
+            manager.onWakeRefresh = { _ in refreshes.withLock { $0 += 1 } }
+            var release: (@Sendable () -> Void)?
+            var code = SCStreamError.Code.internalError
+            switch change {
+            case "stop": code = .userStopped
+            case "decline": code = .userDeclined
+            case "privacy": _ = manager.applyPrivacyDecision(.suppressed(.secureInput), bundleID: nil)
+            case "background", "switch":
+                manager.configureForPeekCoalescingTesting(mode: change == "background" ? .background : .drive,
+                    activeDisplayID: 2, knownDisplayIDs: [2], isSwitching: change == "switch", frameGen: 7, stream: stream)
+            case "drain":
+                release = manager.simulateInFlightCaptureForTesting()
+                manager.drainAndHibernate()
+            default: break
+            }
+            manager.stream(stream, didStopWithError: NSError(domain: SCStreamErrorDomain, code: code.rawValue))
+            #expect(refreshes.withLock { $0 } == 0, "\(change)")
+            release?()
+        }
+    }
+
     @Test func systemStopInvalidatesCurrentStreamWithoutDisablingAFutureWake() throws {
         let (manager, fence, stream) = fixture()
         manager.stream(stream, didStopWithError: NSError(domain: SCStreamErrorDomain,

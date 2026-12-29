@@ -2761,7 +2761,7 @@ export class LiveLoop {
     // Keep the landing through a fast done until the corresponding reflection.
     // The frame is an anchor for scope/coordinates, never an extra attachment.
     let lastLanding:
-      | { point: readonly [number, number]; frame: LiveFrame }
+      | { point: readonly [number, number]; frame: LiveFrame; scope?: number }
       | undefined;
     const landingFor = (image: LiveFrame | undefined) => {
       if (!lastLanding || !image || image.secureInput) return undefined;
@@ -2770,8 +2770,8 @@ export class LiveLoop {
         frame.width <= 0 ||
         frame.height <= 0 ||
         (this.#observations &&
-          (!this.#observations.contains(frame) ||
-            !this.#observations.contains(image)))
+          (lastLanding.scope === undefined ||
+            lastLanding.scope !== this.#observations.scopeOf(image)))
       )
         return undefined;
       const landing: readonly [number, number] =
@@ -3128,6 +3128,18 @@ export class LiveLoop {
         targetAbortState,
         onFirstAction,
       });
+
+      // These shortcuts are first-step proposals only. A local refusal has
+      // no OS receipt. Never infer this from a wire error or retry the action.
+      if (
+        localCommand &&
+        !stepRes.interrupted &&
+        stepRes.results[0]?.notDispatched &&
+        !this.#goalAmendments.length &&
+        !this.#hasPendingLiveSpeech
+      ) {
+        return { steps: 0, status: "paused", reason: stepRes.results[0].error };
+      }
 
       if (turnIndex === 1 && stepRes.ttftMs !== undefined) {
         firstStepTtftMs = stepRes.ttftMs;
@@ -3615,6 +3627,7 @@ export class LiveLoop {
             !stepRes.lastDragStart && marked?.pointerMarker
               ? { point: marked.pointerMarker, frame: marked }
               : { point: stepRes.lastPointerLanding, frame: executionFrame };
+          lastLanding.scope = this.#observations?.scopeOf(lastLanding.frame);
         }
         prevDragStart = stepRes.lastDragStart;
 
@@ -4767,19 +4780,38 @@ export class LiveLoop {
         const leadingSay =
           extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
           buildReplyCommand(slowRes.decision.userReply);
-        if (leadingSay && !signal.aborted) {
-          onFirstAction(this.#clock());
+        if (leadingSay && !reflectSignal.aborted) {
+          const startedAt = this.#clock();
+          onFirstAction(startedAt);
+          if (reflectSignal.aborted) continue;
           this.#emit({
             type: "command.dispatched",
             taskId: handle.taskId,
             command: leadingSay,
             step: turnIndex,
           });
-          if (reflectSignal.aborted) continue;
+          // A dispatch listener may synchronously replace the intent.
+          // Close its event pair without executing or recording stale speech.
+          if (reflectSignal.aborted) {
+            this.#emit({
+              type: "command.result",
+              taskId: handle.taskId,
+              result: {
+                command: leadingSay,
+                ok: false,
+                preempted: true,
+                notDispatched: true,
+                error: "preempted:reflection_invalidated",
+                startedAt,
+                finishedAt: this.#clock(),
+              },
+            });
+            continue;
+          }
           const sayRes = await this.#executor.execute(
             leadingSay,
             currentFrame,
-            signal,
+            reflectSignal,
           );
           if (!sayRes.preempted) {
             this.#recordActionFinished(sayRes.finishedAt);
@@ -4937,7 +4969,8 @@ export class LiveLoop {
     timingOut?: { visionJoinMs?: number; visionJoined?: boolean },
   ): Promise<LiveFrame | undefined> {
     const store = this.#observations;
-    if (!store?.contains(frame) || frame.secureInput) return frame;
+    const revision = store?.scopeOf(frame);
+    if (!store || revision === undefined || frame.secureInput) return;
     const selected = store.select(frame);
     const session = this.#sessionId;
     let joined = false;
@@ -4953,13 +4986,9 @@ export class LiveLoop {
         timingOut.visionJoinMs = Math.max(0, this.#clock() - joinStart);
       }
     }
-    if (
-      signal.aborted ||
-      session !== this.#sessionId ||
-      !store.contains(selected)
-    )
-      return undefined;
-    const finalFrame = store.select(selected);
+    if (signal.aborted || session !== this.#sessionId) return;
+    const finalFrame = store.resolveJoin(selected, revision);
+    if (!finalFrame) return;
     if (timingOut) {
       timingOut.visionJoined =
         (joined && finalFrame.jpeg === selected.jpeg) ||
@@ -5550,7 +5579,7 @@ export class LiveLoop {
         }
 
         const dispatchAt = this.#clock();
-        input.onFirstAction(dispatchAt);
+        if (!input.localCommand) input.onFirstAction(dispatchAt);
         this.#emit({
           type: "command.dispatched",
           taskId: handle.taskId,
@@ -5603,6 +5632,16 @@ export class LiveLoop {
         } finally {
           if (isGuiCmd) executingGuiAction = false;
         }
+        if (input.localCommand && res.notDispatched) {
+          results.push(res);
+          this.#emit({
+            type: "command.result",
+            taskId: handle.taskId,
+            result: res,
+          });
+          break;
+        }
+        if (input.localCommand) input.onFirstAction(dispatchAt);
         if (!res.preempted) {
           this.#recordActionFinished(res.finishedAt);
         }
@@ -6104,6 +6143,20 @@ export class LiveLoop {
       };
     }
 
+    if (input.localCommand && results[0]?.notDispatched) {
+      // Do not append a fabricated assistant action or emit a Fast step.
+      return {
+        interrupted: false,
+        results,
+        executedInfos,
+        deferredCount,
+        waitCount,
+        noopCount,
+        parseErrorCount,
+        sawDone,
+        sawEscalate,
+      };
+    }
     const executedRealAction = results.length > 0;
     if (input.ephemeral && !executedRealAction) {
       this.#ledger.discardEphemeral();

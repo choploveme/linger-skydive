@@ -50,6 +50,7 @@ function harness(
     stop?: boolean;
     screen?: boolean;
     privacy?: boolean;
+    beforeInput?: "frame" | "timeout" | "secure" | "session";
   } = {},
 ) {
   let now = 1700000000000;
@@ -57,11 +58,20 @@ function harness(
   const frames = new LiveFrameStore({ clock });
   const calls = { fast: 0, slow: 0 };
   const sent: ComputerCommandsData[] = [];
+  let session = "scroll-test";
   const executor = new CompanionExecutor({
     targetOs: "macos",
     getCoordinateSpace: () => "norm1000",
     getMode: () => "drive",
-    getSessionId: () => "scroll-test",
+    getSessionId: () => session,
+    onBeforePhysicalInput: async () => {
+      await Promise.resolve();
+      if (options.beforeInput === "frame") present(2);
+      if (options.beforeInput === "timeout") now += 501;
+      if (options.beforeInput === "secure") executor.setSecureInput(true);
+      if (options.beforeInput === "session") session = "another-session";
+      return { allowed: true };
+    },
     clock,
     isScreenCaptureAvailable: () => options.screen !== false,
     isSecureInputActive: () => !!options.privacy,
@@ -443,6 +453,25 @@ describe("explicit wheel gesture", () => {
       await h.close();
     }
   });
+
+  it.each(["frame", "timeout", "secure", "session"] as const)(
+    "rejects a scroll after a change during the input barrier (%s)",
+    async (beforeInput) => {
+      const h = harness({ beforeInput, after: { capture_pid: 55 } });
+      try {
+        const turn = await h.loop.submitTask("往下滑", "voice");
+        expect(h.sent).toHaveLength(0);
+        expect(turn).toMatchObject({
+          status: "paused",
+          steps: 0,
+          reason: "stale_scroll_target",
+        });
+        expect(h.calls).toEqual({ fast: 0, slow: 0 });
+      } finally {
+        await h.close();
+      }
+    },
+  );
 
   it("invalidates the original scroll target on a suppressed display switch", async () => {
     const h = harness({ after: { display_id: 2 } });
