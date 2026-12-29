@@ -484,6 +484,23 @@ fn parse_waypoints(item: &Value) -> Result<Option<Vec<POINT>>> {
     Ok(Some(pts))
 }
 
+// Explicit positional clicks keep the element for Guard::verify at mouse-down.
+fn element_click_point(item: &Value, element: &Value) -> Result<POINT> {
+    if item["element"]["preserve_point"] != true {
+        return center(element);
+    }
+    if item["target"]["space"] != "points" {
+        return Err("invalid_point");
+    }
+    let p = point(&item["target"])?;
+    let [x, y, w, h] = serde_json::from_value::<[i32; 4]>(element["bounds"].clone())
+        .map_err(|_| "stale_context")?;
+    if p.x < x || p.y < y || p.x >= x.saturating_add(w) || p.y >= y.saturating_add(h) {
+        return Err("stale_context");
+    }
+    Ok(p)
+}
+
 fn center(element: &Value) -> Result<POINT> {
     let [x, y, w, h] = serde_json::from_value::<[i32; 4]>(element["bounds"].clone())
         .map_err(|_| "stale_context")?;
@@ -939,6 +956,7 @@ pub fn execute(
         return Err("invalid_target");
     }
     let p = || match element {
+        Some(el) if matches!(verb, "click" | "double") => element_click_point(item, el),
         Some(el) => center(el),
         None => point(&item["target"]),
     };
@@ -1116,6 +1134,31 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positional_element_click_keeps_the_target_inside_the_same_control() {
+        let el = serde_json::json!({"bounds": [100, 275, 400, 50]});
+        let mut cmd = serde_json::json!({"element": {"index": 1},
+            "target": {"x": 200, "y": 300, "space": "points"}});
+        assert_eq!(element_click_point(&cmd, &el).unwrap().x, 300);
+        cmd["element"]["preserve_point"] = Value::Bool(true);
+        assert_eq!(element_click_point(&cmd, &el).unwrap().x, 200);
+        cmd["target"]["x"] = Value::from(500);
+        assert!(element_click_point(&cmd, &el).is_err());
+    }
+
+    #[test]
+    fn positional_click_checks_the_rounded_pixel_on_both_sides_of_an_edge() {
+        let left = serde_json::json!({"bounds": [100, 275, 200, 50]});
+        let right = serde_json::json!({"bounds": [300, 275, 200, 50]});
+        let mut cmd = serde_json::json!({"element": {"preserve_point": true},
+            "target": {"x": 299.49, "y": 300.24, "space": "points"}});
+        assert_eq!(element_click_point(&cmd, &left).unwrap().x, 299);
+        assert!(element_click_point(&cmd, &right).is_err());
+        cmd["target"]["x"] = Value::from(299.52);
+        assert!(element_click_point(&cmd, &left).is_err());
+        assert_eq!(element_click_point(&cmd, &right).unwrap().x, 300);
+    }
 
     #[test]
     fn unverified_release_prevents_new_input_and_blind_cleanup() {

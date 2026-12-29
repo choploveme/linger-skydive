@@ -18,6 +18,7 @@ import {
   extractRoiTargetObjective,
   LiveFrameStore,
   parseRoiRefinementFallback,
+  projectRoiRect,
   resolveRoiConsistencyRefinement,
   selectRoiZoomProfile,
   shouldTriggerConditional4KRoiZoom,
@@ -321,6 +322,94 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
 
     expect(await runFastCount(frame1080, false)).toBe(1);
     expect(await runFastCount(frame4k, true)).toBe(1);
+  });
+
+  it("validates a single crop reply against the requested verb and button before normalizing", () => {
+    const right = parseLiveCommand("click 500 500 right")!;
+    const read = (line: string) =>
+      parseRoiRefinementFallback(line, 1000, 1000, right);
+    for (const valid of [
+      "click 540 500 right",
+      "click [540, 500]",
+      "540 500",
+      "X 540 Y 500",
+    ]) {
+      expect(read(valid)).toEqual({ kind: "point", x: 540, y: 500 });
+    }
+    for (const invalid of [
+      "click 540 500 left",
+      "click 0.54 500",
+      "click 1001 500",
+      "click [540,500)",
+      "noop\nclick 540 500",
+    ]) {
+      expect(read(invalid)).toBeUndefined();
+    }
+  });
+
+  it("distinguishes pixel subpositions from normalized fractions independent of crop size", () => {
+    const parse = (pair: string) =>
+      parseRoiRefinementFallback(pair, 1000, 1000, undefined, "pixels");
+    expect(parse("0.5 1")).toBeUndefined();
+    expect(parse("0 0")).toEqual({ kind: "point", x: 0, y: 0 });
+    expect(parse("0.5 250.25")).toEqual({ kind: "point", x: 0.5, y: 250.25 });
+    expect(
+      parseRoiRefinementFallback(
+        "0.5 250.25",
+        1000,
+        1000,
+        undefined,
+        "norm1000",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("retains measured sub-grid coordinates for native and Retina crops on offset displays", () => {
+    const frame = { width: 1280, height: 720 };
+    const base = {
+      coarseX: 500,
+      coarseY: 500,
+      roiRectCoord: [366.667, 262.963, 266.667, 474.074] as const,
+      roiImageWidth: 512,
+      roiImageHeight: 512,
+      stage2X: 502,
+      stage2Y: 500,
+      coordinateSpace: "norm1000" as const,
+    };
+    const actualRect = projectRoiRect(
+      [704, 284, 512, 512],
+      [0, 0, 1920, 1080],
+      "norm1000",
+      frame,
+    );
+    const fine = resolveRoiConsistencyRefinement({ ...base, actualRect });
+    expect(fine.accepted).toBe(true);
+    expect(fine.x * 1.92).toBeCloseTo(961.024, 7);
+    expect(Math.round(fine.x * 1.92)).toBe(961);
+    expect(resolveRoiConsistencyRefinement(base).x).toBe(501);
+    const retina = projectRoiRect(
+      [-1920, 20, 256, 256],
+      [-1920, 20, 1920, 1080],
+      "norm1000",
+      frame,
+    );
+    const offset = resolveRoiConsistencyRefinement({
+      ...base,
+      coarseX: 67,
+      coarseY: 67,
+      roiRectCoord: [0.26, 0, 133.333, 237.037],
+      actualRect: retina,
+      stage2X: 500,
+      stage2Y: 283,
+    });
+    expect(offset.x * 3.84).toBeCloseTo(256, 7);
+    const pixels = projectRoiRect(
+      [704, 284, 512, 512],
+      [0, 0, 1920, 1080],
+      "pixels",
+      frame,
+    );
+    expect(pixels[0]).toBeCloseTo(704 / 1.5, 8);
   });
 
   it("runs a hint-free multi-hop Zoom Consistency Router (768->512 on 4K, 512->512 on downscaled 1080p) and withholds the click on divergence or refusal", async () => {
@@ -645,15 +734,17 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
       expect((await runWithStage2Lines([line])).dispatched).toHaveLength(0);
     }
     const retried = await runWithStage2Lines(
-      ["garbage\n", "garbage\n", 'click 500 500\ndone "retry"\n', "noop\n"],
+      ["garbage\n", 'click 500 500\ndone "retry"\n', "noop\n"],
       frame4k,
       true,
     );
-    expect(retried.inspectCalls).toBe(4);
+    expect(retried.inspectCalls).toBe(3);
     expect(retried.dispatched).toHaveLength(0);
     expect(parseRoiRefinementFallback("absent", 1000, 1000)).toBeUndefined();
 
-    // 6) Step immediately after SlowGear actually ran `roi_zoom` skips redundant Stage-2 zoom.
+    // 6) Step immediately after SlowGear ran `roi_zoom` STILL chains into Stage-2
+    //    exact-float coordinate snapping (SlowGear does semantic region lookup via
+    //    LLM mental arithmetic; Stage-2 mathematically projects the 1:1 crop center).
     let afterSlowInspectCalls = 0;
     let afterSlowFastCalls = 0;
     let afterSlowRound = 0;
@@ -664,8 +755,11 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
           afterSlowFastCalls += 1;
           if (afterSlowFastCalls === 1) {
             yield 'escalate "need closer inspection"\n';
-          } else {
+          } else if (afterSlowFastCalls === 2) {
             yield 'click 420 310\ndone "clicked"\n';
+          } else {
+            // Stage-2 768->512 sniper refinement snaps SlowGear's coarse integer coordinate.
+            yield "click 525 500\n";
           }
         },
         async completeSlow(): Promise<LiveSlowCompletion> {
@@ -735,13 +829,13 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
       },
     });
     await afterSlowLoop.submitTask("Click tiny 4K canvas icon");
-    expect(afterSlowFastCalls).toBe(2);
-    // Only SlowGear's own roi_zoom inspection occurred; Fast step skipped redundant auto-zoom.
-    expect(afterSlowInspectCalls).toBe(1);
-    expect(afterSlowDispatched[0]?.args.x).toBe(420);
-    expect(afterSlowDispatched[0]?.args.y).toBe(310);
+    // SlowGear roi_zoom (1) + Stage-2 768->512 snapping (2) = 3 inspect calls.
+    expect(afterSlowFastCalls).toBe(4);
+    expect(afterSlowInspectCalls).toBe(3);
+    expect(afterSlowDispatched[0]?.args.x).toBeGreaterThan(420);
+    expect(afterSlowDispatched[0]?.args.y).toBeCloseTo(310, 0);
 
-    // 7) 2x2 Quadrant Rescue gate & recovery on >=2x downscaled "absent" claims (never on 1080p/1280p).
+    // 7) 2x2 Quadrant Rescue gate & recovery on explicit continued searches (never on 1080p/1280p).
     const request = {
       mode: "drive",
       taskGoal: "Click Export",
@@ -794,7 +888,8 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
             // Fast verifies the candidate after Slow explicitly continues.
             yield 'click 277 275\ndone "clicked"\n';
           } else {
-            yield 'done "clicked"\n';
+            // The final Fast point still has to pass both precision crops.
+            yield "click 500 500\n";
           }
         },
         async completeSlow(): Promise<LiveSlowCompletion> {
@@ -841,7 +936,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
       },
     });
     await qLoop.submitTask("Click tiny hidden 4K icon");
-    expect(qInspectCalls).toBe(5);
+    expect(qInspectCalls).toBe(7);
     expect(qDispatched.filter((c) => c.verb === "click")).toHaveLength(1);
     expect(qDispatched.some((c) => c.verb === "say")).toBe(false);
 

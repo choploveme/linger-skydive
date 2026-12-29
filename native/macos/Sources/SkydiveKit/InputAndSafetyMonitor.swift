@@ -2631,7 +2631,8 @@ public final class CommandExecutor: @unchecked Sendable {
                    let elRef = cmd.element,
                    AXIsProcessTrusted(),
                    let info = axBuilder.elementTargetInfo(tableId: elRef.tableId, index: elRef.index),
-                   !axBuilder.hitTestsToElement(tableId: elRef.tableId, index: elRef.index, at: info.center) {
+                   !axBuilder.hitTestsToElement(tableId: elRef.tableId, index: elRef.index,
+                                               at: Self.boundClickPoint(cmd, in: fenceSnapshot) ?? info.center) {
                     return CommandExecutionOutcome(
                         ok: false,
                         error: "target_occluded",
@@ -2726,7 +2727,8 @@ public final class CommandExecutor: @unchecked Sendable {
             if stepResult.ok, !isCancelled(activeGen),
                cmd.verb == "click" || cmd.verb == "double" || (cmd.verb == "press" && cmd.element != nil) {
                 let center = cmd.element.flatMap { axBuilder.elementTargetInfo(tableId: $0.tableId, index: $0.index)?.center }
-                if let pt = stepResult.lastPointerPoint ?? center ?? resolvePoint(cmd: cmd, snapshot: fenceSnapshot) {
+                let requested = payload.mode == .drive ? Self.boundClickPoint(cmd, in: fenceSnapshot) : nil
+                if let pt = stepResult.lastPointerPoint ?? requested ?? center ?? resolvePoint(cmd: cmd, snapshot: fenceSnapshot) {
                     visuals?.animateCursorClick(at: pt)
                 }
             }
@@ -3554,12 +3556,14 @@ public final class CommandExecutor: @unchecked Sendable {
             let clickCount = cmd.clickCount ?? (verb == "double" ? 2 : 1)
 
             // Element-targeted click (`click #N` / `double #N`):
-            // In drive mode, use pointer events at the validated center so web
-            // controls receive pointer coordinates. In background mode, keep AXPress first to
+            // In drive mode, use the validated center or an explicitly bound
+            // position inside the same element. In background mode, keep AXPress first to
             // preserve zero cursor movement and zero focus steal.
             if let elRef = cmd.element {
                 let elInfo = axBuilder.elementTargetInfo(tableId: elRef.tableId, index: elRef.index)
-                let pt = elInfo?.center ?? resolvePoint(cmd: cmd, snapshot: snapshot)
+                let requested = mode == .drive ? Self.boundClickPoint(cmd, in: snapshot) : nil
+                if elRef.preservePoint == true && requested == nil { return staleInput() }
+                let pt = requested ?? elInfo?.center ?? resolvePoint(cmd: cmd, snapshot: snapshot)
                 if let pt {
                     let moveDur = PointerKinematics.durationSeconds(
                         distancePt: PointerKinematics.distance(currentCursor, pt),
@@ -3576,7 +3580,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 if mode == .drive {
                     switch axBuilder.validateElementTarget(tableId: elRef.tableId, index: elRef.index) {
                     case .success(let validated):
-                        if let clickPt = validated.center ?? pt {
+                        if let clickPt = requested ?? validated.center ?? pt {
                             return performCoordinateClick(
                                 at: clickPt, button: button, clickCount: clickCount, mode: mode,
                                 targetBundleId: targetBundleId, preferredPID: validated.pid, inputPID: inputPID, generation: generation, authorize: mayDeliver, permitLive: permitLive
@@ -4795,6 +4799,19 @@ public final class CommandExecutor: @unchecked Sendable {
         return DispatchQueue.main.sync {
             NSWorkspace.shared.frontmostApplication
         }
+    }
+
+    // Retain the bound element and its normal hit-test checks. A positional
+    // click must never silently fall back to a center click or AXPress.
+    static func boundClickPoint(_ command: ComputerCommand, in snapshot: DisplayFrameSnapshot) -> CGPoint? {
+        guard command.element?.preservePoint == true,
+              command.element?.cueIndex == nil,
+              command.verb == "click" || command.verb == "double",
+              let target = command.target, target.space == "points",
+              target.display == nil || target.display == snapshot.displayID,
+              target.x.isFinite, target.y.isFinite else { return nil }
+        let point = CGPoint(x: target.x, y: target.y)
+        return snapshot.displayRect.contains(point) ? point : nil
     }
 
     public func resolvePoint(

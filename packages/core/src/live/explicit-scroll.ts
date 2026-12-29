@@ -9,7 +9,7 @@ type Rect = MediaFrameMetaData["active_display_rect"];
 
 // Match the whole final. Repeating a direction for emphasis is one gesture.
 // Explicit counts, destinations, questions, compound goals and edits stay in Fast.
-function direction(goal: string) {
+export function explicitScrollDirection(goal: string) {
   if (goal.length > 72 || /[\r\n]/u.test(goal)) return;
   const text = goal
     .normalize("NFKC")
@@ -110,7 +110,7 @@ export function planExplicitScroll(
   ax: AxElementsData,
   space: ResolvedCoordinateSpace,
 ) {
-  const axis = direction(goal);
+  const axis = explicitScrollDirection(goal);
   const display = meta.active_display_rect;
   if (
     !axis ||

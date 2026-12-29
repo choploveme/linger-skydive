@@ -12,11 +12,14 @@ export type GoalRequirement =
 const CLICK =
   /\b(?:click(?:ing)?|tap)\b|点击|双击|单击|右键|点一下|点开|点选|帮我点|才点|^(?:请|麻烦)?点(?:下|这个|那个|[A-Za-z]|[\p{Script=Han}]{1,20}(?:按钮|图标|链接)|[\p{Script=Han}]{2,8}[。！!]?$)/iu;
 const NO_CLICK =
-  /\b(?:(?:do\s+not|don['’]t|never|without|avoid|no)\s+(?:\w+[\s-]+){0,2}(?:click(?:ing|s)?|tap(?:ping)?|press(?:ing)?)|read[ -]only)\b|(?:不要|不许|禁止|不能|不用|无需|别|切勿|不可|勿|不)(?:再|去|直接|帮我|实际|进行|任何|用鼠标){0,3}(?:点|双击|单击|按下|操作)|只读/iu;
+  /\b(?:(?:do\s+not|don['’]t|never|without|avoid|no)\s+(?:\w+[\s-]+){0,2}(?:click(?:ing|s)?|tap(?:ping)?|press(?:ing)?|interact|operate)|read[ -]only)\b|(?:不要|不许|禁止|不准|不能|不用|无需|别|切勿|不可|勿|不)(?:再|去|直接|帮我|实际|进行|任何|用鼠标){0,3}(?:点|双击|单击|右键|按|操作|执行)|只读/iu;
 // A restriction on alternatives leaves the original conditional action
 // intact. It cannot grant permission by itself or cancel a later veto.
 const OTHER_TARGET_VETO =
   /\b(?:do\s+not|don['’]t|never)\s+(?:click|tap)\s+(?:(?:any|the)\s+)?(?:others?|another|anything else)\b|(?:不要|不许|禁止|别|勿)点(?:击)?(?:其他|其它|别的)/giu;
+const READ_ONLY_QUERY_INTENT_RE =
+  /(?:只|只需|仅|仅仅)(?:告诉我|说明|查看|检查|确认|回答|报告|回复|标出|指出|看一眼|看看)|^\s*(?:请)?(?:帮我)?(?:告诉我|查看|查一下|看看|确认一下|检查一下|问一下)|^\s*(?:tell\s+me\s+(?:only|where|what|if|whether)|just\s+(?:tell|show|check|report|answer|look)|only\s+(?:tell|check|report|answer|inspect|show)|check\s+(?:if|whether|what|where|how|why|the\s+status|for\b)|is\s+|are\s+|does\s+|do\s+you\s+see|can\s+you\s+(?:see|tell)|what\s+|where\s+|which\s+|how\s+many|who\s+)/iu;
+
 const LOCATION_ONLY =
   /^(?:(?:please|just|only)\s+)*(?:highlight|annotate|circle|locate|point (?:out|to)|show me where|tell me where|where (?:is|are|can|do|should)|how (?:do|can|to|should)|what (?:if|happens))\b|(?:只(?:需|要)?(?:告诉|指出|标(?:出|注)|圈出|显示)|在哪里点|哪里点击|如何点击|怎么点|点击.{0,18}(?:会怎样|有什么用|是什么意思))|^(?:请|帮我)?(?:定位|指出|标出|圈出)/iu;
 const OPERATION =
@@ -42,7 +45,7 @@ export function goalRequirement(raw: string): GoalRequirement {
   }
   const click = CLICK.test(goal);
   if (
-    LOCATION_ONLY.test(goal) &&
+    (LOCATION_ONLY.test(goal) || READ_ONLY_QUERY_INTENT_RE.test(goal)) &&
     (!click ||
       !/(?:\b(?:then|and)\s+(?:click|tap)|然后点|再点|并点)/iu.test(goal))
   )
@@ -51,6 +54,17 @@ export function goalRequirement(raw: string): GoalRequirement {
   if (click) return CONDITIONAL.test(goal) ? "conditional" : "click";
   if (OPERATION.test(goal)) return "operation";
   return "other";
+}
+
+/** Ordinary Q&A needs no target-specific Fast or Slow instructions. */
+export function needsLocationProtocol(goal: string): boolean {
+  const kind = goalRequirement(goal);
+  return (
+    kind === "click" ||
+    kind === "conditional" ||
+    (kind === "read_only" &&
+      (CLICK.test(goal) || NO_CLICK.test(goal) || LOCATION_ONLY.test(goal)))
+  );
 }
 
 export function isClickVerb(verb: string): boolean {

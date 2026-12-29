@@ -59,7 +59,12 @@ import {
   downscaleJpegWithDimensions,
   extractRoiTargetObjective,
   formatMotionKinematicsNote,
+  isRoiPointClick,
   isSingleTargetClickGoal,
+  isSingleTargetReviewGoal,
+  isSingleTargetSlowGroundingPlan,
+  localRoiRect,
+  type RoiRect,
   parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
   selectRoiZoomProfile,
@@ -323,6 +328,10 @@ interface FastStepOutcome {
   readonly doneSummary?: string;
   readonly targetChangedAborted?: boolean;
   readonly targetChangedFrame?: LiveFrame;
+  readonly roiVetoed?: {
+    readonly x: number;
+    readonly y: number;
+  };
   readonly sawEscalate: boolean;
   readonly escalateReason?: string;
   readonly budgetExceeded?: boolean;
@@ -549,10 +558,7 @@ function promoteBareAnnotationShape(
   frontmostApp: string | undefined,
   targetGoal: string | undefined,
 ): LiveCommand {
-  if (
-    cmd.kind !== "gui" ||
-    (cmd.verb !== "circle" && cmd.verb !== "ellipse")
-  ) {
+  if (cmd.kind !== "gui" || (cmd.verb !== "circle" && cmd.verb !== "ellipse")) {
     return cmd;
   }
   const shouldPromote =
@@ -572,14 +578,12 @@ function promoteBareAnnotationShape(
   };
 }
 
-function extractLeadingSayCommand(plan: string): LiveCommand | undefined {
+function leadingPlanCommand(plan: string): LiveCommand | undefined {
   const firstLine = plan
     .split(/\r?\n/)
     .map((l) => l.trim())
     .find((l) => l.length > 0);
-  if (!firstLine) return undefined;
-  const parsed = parseLiveCommand(firstLine);
-  return parsed?.verb === "say" ? parsed : undefined;
+  return firstLine ? (parseLiveCommand(firstLine) ?? undefined) : undefined;
 }
 
 async function nextChunkOrAbort(
@@ -2813,7 +2817,6 @@ export class LiveLoop {
         : [];
 
     let justReflected = false;
-    let skipNext4KRoiZoom = false;
     let quadrantRescueAttempted = false;
     let activePlan: string | undefined;
     let recalledSummary: string | undefined;
@@ -2913,7 +2916,7 @@ export class LiveLoop {
         // Keep receipts and the pending mic notes. Do not carry an obsolete
         // plan, recall, target or completion into the next Fast request.
         activePlan = recalledSummary = undefined;
-        justReflected = skipNext4KRoiZoom = false;
+        justReflected = false;
         burst = consecutiveWaitSteps = 0;
         cycleWindow.clear();
         nearClickWindow.clear();
@@ -3164,8 +3167,26 @@ export class LiveLoop {
         !drainedNotes.length &&
         this.#params.reflectMode === "smart" &&
         permitted();
+      if (
+        mayPropose &&
+        this.#os === "macos" &&
+        this.#getMode() === "drive" &&
+        executionFrame &&
+        this.#frames.latest() === executionFrame
+      ) {
+        const lookup = this.#executor.prepareLocalTable?.(
+          effectiveGoal,
+          executionFrame,
+          signal,
+        );
+        if (lookup) {
+          await lookup;
+          if (signal.aborted || handle.interruptStatus) break;
+        }
+      }
       const scroll =
         mayPropose &&
+        permitted() &&
         this.#os === "macos" &&
         this.#getMode() === "drive" &&
         executionFrame
@@ -3175,11 +3196,11 @@ export class LiveLoop {
               permitted,
             )
           : undefined;
-      // A synchronous first-step proposal only. A miss has no extra frame
-      // wait and goes straight to the regular Fast / Slow path.
+      // A miss goes straight to the regular Fast / Slow path.
       const control =
         !scroll &&
         mayPropose &&
+        permitted() &&
         executionFrame &&
         stepTs - executionFrame.ts < this.#params.finalVoiceFrameReuseMs &&
         this.#frames.latest()?.seq === executionFrame.seq
@@ -3191,8 +3212,6 @@ export class LiveLoop {
           : undefined;
       const proposal = scroll ?? control;
       const localCommand = proposal?.command;
-      const shouldSkip4KRoiZoom = skipNext4KRoiZoom || !!control;
-      skipNext4KRoiZoom = false;
       const stepRes = await this.#runFastStep({
         ...(localCommand ? { localCommand } : {}),
         handle,
@@ -3210,7 +3229,9 @@ export class LiveLoop {
         hasPriorTaskActions: taskHadAnyGuiAction,
         // A plan by itself does not independently verify a rejected point.
         hasActivePlan:
-          activePlan !== undefined && rejectedRoiGoal !== effectiveGoal,
+          activePlan !== undefined &&
+          rejectedRoiGoal !== effectiveGoal &&
+          !isSingleTargetSlowGroundingPlan(activePlan, effectiveGoal),
         singleClickOnly:
           !explicitRepeat &&
           isSingleTargetClickGoal(goal.split(" | Live user updates:")[0]) &&
@@ -3219,7 +3240,7 @@ export class LiveLoop {
             /\bonce\b|点(?:击)?一次|点一下/iu.test(goal)),
         clickAlreadyIssued: clickReceiptGoal === effectiveGoal,
         verificationOnly: clickEffectUnknown,
-        skipAuto4KRoiZoom: shouldSkip4KRoiZoom,
+        skipAuto4KRoiZoom: !!control,
         abortedTargetSeqs,
         targetAbortState,
         onFirstAction,
@@ -3994,7 +4015,34 @@ export class LiveLoop {
             status: handle.interruptStatus ?? "cancelled",
             reason: handle.interruptReason,
           };
-        const moved = !prevStale && postFrame && scroll.verified(postFrame);
+        if (!prevStale && postFrame && !stepHadError && !stepHadPreempted) {
+          // A smooth scroll may have advanced while the input receipt was
+          // being checked. Bind both lookup and verification to the same frame.
+          const latest = this.#frames.latest();
+          if (
+            latest &&
+            latest.seq >= postFrame.seq &&
+            latest.frameGen === postFrame.frameGen &&
+            latest.activeDisplayId === postFrame.activeDisplayId &&
+            latest.companionSeq > postFrame.companionSeq
+          )
+            postFrame = latest;
+          const evidence = scroll.requestEvidence?.(postFrame, signal);
+          if (evidence) {
+            await evidence;
+            if (signal.aborted || handle.interruptStatus)
+              return {
+                steps: reportedSteps(),
+                status: handle.interruptStatus ?? "cancelled",
+                reason: handle.interruptReason,
+              };
+          }
+        }
+        const moved =
+          !signal.aborted &&
+          !prevStale &&
+          postFrame &&
+          scroll.verified(postFrame);
         this.#logger?.info("skydive.live.explicit_scroll", {
           verified: !!moved,
         });
@@ -4436,6 +4484,13 @@ export class LiveLoop {
             : "Fast gear escalated to planner.",
         );
       }
+      if (stepRes.roiVetoed !== undefined) {
+        const vx = String(stepRes.roiVetoed.x);
+        const vy = String(stepRes.roiVetoed.y);
+        slowWarnings.push(
+          `The tight and wide crops around (${vx}, ${vy}) both explicitly returned noop. The action was withheld. Check another region with roi_zoom if useful. If the control cannot be located, stop with goal_met=false and reason="target_not_found".`,
+        );
+      }
       if (gaveUpWithNoop) {
         slowWarnings.push("Fast gear produced noop on a direct user request.");
       }
@@ -4587,8 +4642,39 @@ export class LiveLoop {
           "slow",
           this.#lastActionFinishedAt,
         );
+        // A clean first-turn stop can mean uncertainty, regardless of the
+        // wording (or language) of the Fast summary. Never shortcut execution.
+        const reviewGoal = resolveEffectiveGoal();
+        const singleTarget =
+          turnIndex === 1 &&
+          handle.kind === "task" &&
+          (bareDoneWithoutAction || gaveUpWithNoop) &&
+          !prematureProgressDone &&
+          !explicitRepeat &&
+          !stepHadPreempted &&
+          !stepHadError &&
+          !stepRes.parseErrorCount &&
+          !burstExecutedAccumulator.length &&
+          !stepRes.waitCount &&
+          !drainedNotes.length &&
+          !realtimeStreamActive &&
+          !executorIsMouseHeld &&
+          !windowHasSecureInput &&
+          slowPostFrame !== undefined &&
+          slowPostFrame === executionFrame &&
+          isSingleTargetReviewGoal(reviewGoal);
         slowRes = await this.#slowGear.reflect({
-          goal: resolveEffectiveGoal(),
+          goal: reviewGoal,
+          ...(singleTarget
+            ? {
+                isTargetFrameCurrent: () =>
+                  permitted() &&
+                  this.#getMode() === "drive" &&
+                  !this.#liveNotes.length &&
+                  this.#frames.latest() === slowPostFrame &&
+                  this.#getCoordinateSpace() === coordSpace,
+              }
+            : {}),
           step: reportedSteps(),
           maxSteps,
           executed: burstExecutedAccumulator,
@@ -4862,6 +4948,16 @@ export class LiveLoop {
       };
 
       if (reflectSignal.aborted) continue;
+      // Exhausting repeated probes is not a negative visual verdict. Do not
+      // launch quadrant rescue solely on the original unverified Fast summary.
+      if (slowRes.repeatedRoi) {
+        return {
+          steps: reportedSteps(),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+          status: "paused",
+          reason: "repeated_roi",
+        };
+      }
       if (slowRes.decision.taskCompleted || !slowRes.decision.shouldContinue) {
         if (
           !slowRes.decision.taskCompleted &&
@@ -4883,9 +4979,13 @@ export class LiveLoop {
               ? "请说明要点击的控件名称或位置。"
               : "Which control should I click? Please give its name or location."
             : undefined;
+        const firstCommand = leadingPlanCommand(
+          slowRes.decision.nextActionPlan,
+        );
         const reply =
-          extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
-          buildReplyCommand(slowRes.decision.userReply ?? askForTarget);
+          firstCommand?.verb === "say"
+            ? firstCommand
+            : buildReplyCommand(slowRes.decision.userReply ?? askForTarget);
         const leadingSay =
           alreadyAsked || (lastReply && reply?.args.text === lastReply)
             ? undefined
@@ -5018,17 +5118,15 @@ export class LiveLoop {
 
       activePlan = sanitizeSlowPlanForFastGear(slowRes.decision.nextActionPlan);
       recalledSummary = slowRes.recalledSummary;
-      // Only skip automatic Zoom Consistency Router when SlowGear actually
-      // executed a 1:1 native `roi_zoom`; prose coordinates inferred from a
-      // blurry downscaled frame still benefit from 768->512 / 512->512 zoom.
-      skipNext4KRoiZoom = slowRes.usedRoiZoom === true;
-      // A crop can inform a continuation. It must never reopen a stopped
-      // task or replace Slow's plan with an executable click.
+      // Keep Slow's concrete correction and verify it at native resolution.
+      // A search can supply a hint, never an executable click.
       const searchFrame = thinkFrames.at(-1) ?? slowPostFrame ?? currentFrame;
+      const plannedCommand = leadingPlanCommand(activePlan);
       if (
         !quadrantRescueAttempted &&
-        !skipNext4KRoiZoom &&
+        !slowRes.usedRoiZoom &&
         missingClick &&
+        (!plannedCommand || !isRoiPointClick(plannedCommand)) &&
         step < maxSteps &&
         !taskHadAnyGuiAction &&
         !taskHadAnyOverlayAction &&
@@ -5216,6 +5314,7 @@ export class LiveLoop {
     if (input.executionFrame)
       this.#executor.freezeActionBasis?.(input.executionFrame);
     const axHint =
+      this.#params.fastAxHints &&
       input.executionFrame &&
       !input.localCommand &&
       safeFrames.at(-1) === input.executionFrame
@@ -5378,6 +5477,7 @@ export class LiveLoop {
     let doneSummary: string | undefined;
     let targetChangedAborted = false;
     let targetChangedFrame: LiveFrame | undefined;
+    let roiVetoed: FastStepOutcome["roiVetoed"];
     let sawEscalate = false;
     let escalateReason: string | undefined;
     let fatalErrorReason: string | undefined;
@@ -5728,6 +5828,25 @@ export class LiveLoop {
             if (!roiRefinement.command || stage2BudgetExceeded) {
               sawEscalate = true;
               escalateReason = roiRefinement.issue ?? "roi_unverified";
+              if (roiRefinement.vetoedReason && !stage2BudgetExceeded) {
+                const drag = cmd.verb === "drag";
+                roiVetoed = {
+                  x: Number(drag ? cmd.args.x1 : cmd.args.x),
+                  y: Number(drag ? cmd.args.y1 : cmd.args.y),
+                };
+                executedInfos.push({
+                  raw: cmd.raw,
+                  ok: false,
+                  error: "stage2_roi_veto:" + roiRefinement.vetoedReason,
+                  at: this.#clock(),
+                });
+                this.#logger?.info("skydive.live.roi_veto", {
+                  taskId: handle.taskId,
+                  step,
+                  coarse: [roiVetoed.x, roiVetoed.y],
+                  reason: roiRefinement.vetoedReason,
+                });
+              }
               stopStepCommands = true;
               scheduleTerminalStreamAbort?.();
               break;
@@ -6496,6 +6615,7 @@ export class LiveLoop {
       ...(doneSummary !== undefined ? { doneSummary } : {}),
       ...(targetChangedAborted ? { targetChangedAborted: true } : {}),
       ...(targetChangedFrame !== undefined ? { targetChangedFrame } : {}),
+      ...(roiVetoed !== undefined ? { roiVetoed } : {}),
       sawEscalate,
       ...(escalateReason !== undefined ? { escalateReason } : {}),
       ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
@@ -6541,7 +6661,9 @@ export class LiveLoop {
     readonly rectOverride?: readonly [number, number, number, number];
     readonly maxImageEdge?: number;
     readonly systemPromptFactory?: (coordSpec: string) => string;
+    readonly allowDragStart?: boolean;
     readonly precropped?: {
+      readonly actualRect: RoiRect;
       readonly jpeg: Uint8Array;
       readonly width: number;
       readonly height: number;
@@ -6550,7 +6672,7 @@ export class LiveLoop {
     readonly consistency: RoiConsistencyResult;
     readonly budgetExceeded: boolean;
     readonly cropFound: boolean;
-    readonly stage2Noop: boolean;
+    readonly explicitNoop: boolean;
   }> {
     const {
       cmd,
@@ -6566,7 +6688,6 @@ export class LiveLoop {
       reason: RoiConsistencyResult["reason"],
       cropFound: boolean,
       budgetExceeded: boolean,
-      stage2Noop: boolean,
     ) => ({
       consistency: {
         accepted: false,
@@ -6578,7 +6699,7 @@ export class LiveLoop {
       } satisfies RoiConsistencyResult,
       budgetExceeded,
       cropFound,
-      stage2Noop,
+      explicitNoop: false,
     });
 
     if (
@@ -6590,7 +6711,6 @@ export class LiveLoop {
         "stage2_refused",
         false,
         !this.#tokenBudgetGuard.checkBudget().allowed,
-        false,
       );
     }
 
@@ -6607,10 +6727,12 @@ export class LiveLoop {
     let roiJpeg: Uint8Array | undefined;
     let roiW = 0;
     let roiH = 0;
+    let actualRect: RoiRect | undefined;
     if (input.precropped) {
       roiJpeg = input.precropped.jpeg;
       roiW = input.precropped.width;
       roiH = input.precropped.height;
+      actualRect = input.precropped.actualRect;
     } else if (this.#inspectRoi) {
       try {
         const res = await this.#inspectRoi({
@@ -6623,6 +6745,7 @@ export class LiveLoop {
           roiJpeg = res.jpeg;
           roiW = res.width;
           roiH = res.height;
+          actualRect = res.actualRect;
         }
       } catch {
         roiJpeg = undefined;
@@ -6644,10 +6767,11 @@ export class LiveLoop {
         roiJpeg = cropped.jpeg;
         roiW = cropped.width;
         roiH = cropped.height;
+        actualRect = localRoiRect(cropped, coordSpace, frame);
       }
     }
     if (!roiJpeg || roiW <= 0 || roiH <= 0 || signal.aborted) {
-      return noopResult("stage2_refused", false, false, false);
+      return noopResult("stage2_refused", false, false);
     }
 
     if (
@@ -6705,7 +6829,7 @@ export class LiveLoop {
     const prevModelUsage = this.#model.lastUsage;
     let stage2Cmd: LiveCommand | undefined;
     let stage2Raw = "";
-    let invalidCropReply = false;
+    let streamComplete = false;
     let stage2BudgetExceeded = false;
     let stage2CallMetrics: LiveModelCallMetrics | undefined;
     let stage2StreamHandle: LiveModelStreamHandle | undefined;
@@ -6737,12 +6861,16 @@ export class LiveLoop {
       try {
         while (!stage2Ac.signal.aborted) {
           const next = await nextChunkOrAbort(iterator, stage2Ac.signal);
-          if (next === "aborted" || next.done) break;
+          if (next === "aborted") break;
+          if (next.done) {
+            streamComplete = !stage2Ac.signal.aborted;
+            break;
+          }
           if (next.value) {
             if (stage2Cmd !== undefined) {
               // Extra non-whitespace tokens arrived after line 1 -> abort immediately.
               if (next.value.trim().length > 0) {
-                invalidCropReply = true;
+                stage2Raw += next.value;
                 stage2Ac.abort(new Error("roi_stage2_parsed"));
                 void iterator.return?.().catch(() => {});
                 break;
@@ -6795,7 +6923,8 @@ export class LiveLoop {
         }
       }
     } catch {
-      invalidCropReply = true;
+      // A transport or parser failure can leave a valid-looking prefix.
+      streamComplete = false;
     } finally {
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       signal.removeEventListener("abort", onAbort);
@@ -6822,40 +6951,89 @@ export class LiveLoop {
       }
     }
 
+    // A truncated stream can contain a valid-looking first line.
+    // Reject it without retrying the same crop.
+    const finishReason =
+      stage2CallMetrics?.finishReason ??
+      stage2StreamHandle?.metrics.finishReason;
+    if (!streamComplete || finishReason === "length") {
+      return noopResult("unexpected_action", true, stage2BudgetExceeded);
+    }
+    const maxCropX = coordSpace === "norm1000" ? 1000 : roiW;
+    const maxCropY = coordSpace === "norm1000" ? 1000 : roiH;
     let stage2X: number | undefined;
     let stage2Y: number | undefined;
-    let stage2Noop = false;
-    // Discard partial or multi-command replies, even if line one parsed.
-    if (invalidCropReply || /[\r\n]/u.test(stage2Raw.trim())) {
-      return noopResult("stage2_refused", true, stage2BudgetExceeded, false);
-    }
-    if (
-      stage2Cmd &&
-      stage2Cmd.kind === "gui" &&
-      stage2Cmd.verb === cmd.verb &&
-      typeof stage2Cmd.args.x === "number" &&
-      typeof stage2Cmd.args.y === "number"
-    ) {
-      stage2X = Number(stage2Cmd.args.x);
-      stage2Y = Number(stage2Cmd.args.y);
-    } else if (stage2Cmd) {
-      stage2Noop = stage2Cmd.verb === "noop";
-    } else {
-      const maxX = coordSpace === "norm1000" ? 1000 : roiW;
-      const maxY = coordSpace === "norm1000" ? 1000 : roiH;
-      const fallback = parseRoiRefinementFallback(stage2Raw, maxX, maxY);
-      if (fallback?.kind === "point") {
-        stage2X = fallback.x;
-        stage2Y = fallback.y;
-      } else {
-        stage2Noop = fallback?.kind === "noop";
+    let explicitNoop = false;
+    let matchedSingleDrag = false;
+    if (input.allowDragStart) {
+      const cleanedDragLine = stage2Raw
+        .trim()
+        .replace(/^`+|`+$/g, "")
+        .trim();
+      const dragLineMatch =
+        cleanedDragLine && !/[\r\n]/.test(cleanedDragLine)
+          ? /^drag\s+(\d{1,4}(?:\.\d+)?)\s+(\d{1,4}(?:\.\d+)?)\s+(\d{1,4}(?:\.\d+)?)\s+(\d{1,4}(?:\.\d+)?)$/i.exec(
+              cleanedDragLine,
+            )
+          : null;
+      if (dragLineMatch) {
+        const rawX1 = dragLineMatch[1]!;
+        const rawY1 = dragLineMatch[2]!;
+        const rawX2 = dragLineMatch[3]!;
+        const rawY2 = dragLineMatch[4]!;
+        const dx1 = Number(rawX1);
+        const dy1 = Number(rawY1);
+        const dx2 = Number(rawX2);
+        const dy2 = Number(rawY2);
+        const hasDecimalStart = rawX1.includes(".") || rawY1.includes(".");
+        const hasDecimalEnd = rawX2.includes(".") || rawY2.includes(".");
+        const ambiguousFraction =
+          (hasDecimalStart &&
+            (coordSpace === "norm1000" || (dx1 <= 1 && dy1 <= 1))) ||
+          (hasDecimalEnd &&
+            (coordSpace === "norm1000" || (dx2 <= 1 && dy2 <= 1)));
+        if (
+          ambiguousFraction ||
+          dx1 > maxCropX ||
+          dy1 > maxCropY ||
+          dx2 > maxCropX ||
+          dy2 > maxCropY
+        ) {
+          return noopResult("unexpected_action", true, stage2BudgetExceeded);
+        }
+        stage2X = dx1;
+        stage2Y = dy1;
+        matchedSingleDrag = true;
       }
+    }
+    if (!matchedSingleDrag) {
+      const expectedCmd =
+        input.allowDragStart && cmd.verb === "drag"
+          ? (parseLiveCommand("click 0 0") ?? undefined)
+          : cmd;
+      const reply = parseRoiRefinementFallback(
+        stage2Raw,
+        maxCropX,
+        maxCropY,
+        expectedCmd,
+        coordSpace,
+      );
+      if (
+        (!reply && stage2Raw.trim()) ||
+        (stage2Cmd?.kind === "gui" && !isRoiPointClick(stage2Cmd))
+      ) {
+        return noopResult("unexpected_action", true, stage2BudgetExceeded);
+      }
+      explicitNoop = reply?.kind === "noop";
+      stage2X = reply?.kind === "point" ? reply.x : undefined;
+      stage2Y = reply?.kind === "point" ? reply.y : undefined;
     }
 
     const consistency = resolveRoiConsistencyRefinement({
       coarseX: centerX,
       coarseY: centerY,
       roiRectCoord: roiRect,
+      actualRect,
       roiImageWidth: roiW,
       roiImageHeight: roiH,
       stage2X,
@@ -6870,7 +7048,7 @@ export class LiveLoop {
       consistency,
       budgetExceeded: stage2BudgetExceeded,
       cropFound: true,
-      stage2Noop,
+      explicitNoop,
     };
   }
 
@@ -6932,12 +7110,12 @@ export class LiveLoop {
     const fromSrcPx = (px: number, py: number): readonly [number, number] =>
       coordSpace === "norm1000"
         ? [
-            Math.max(0, Math.min(1000, Math.round((px / srcW) * 1000))),
-            Math.max(0, Math.min(1000, Math.round((py / srcH) * 1000))),
+            +Math.max(0, Math.min(1000, (px / srcW) * 1000)).toFixed(2),
+            +Math.max(0, Math.min(1000, (py / srcH) * 1000)).toFixed(2),
           ]
         : [
-            Math.max(0, Math.min(frameW, Math.round((px / srcW) * frameW))),
-            Math.max(0, Math.min(frameH, Math.round((py / srcH) * frameH))),
+            +Math.max(0, Math.min(frameW, (px / srcW) * frameW)).toFixed(2),
+            +Math.max(0, Math.min(frameH, (py / srcH) * frameH)).toFixed(2),
           ];
 
     const quadSystemPromptFactory = (coordSpec: string): string =>
@@ -6960,7 +7138,7 @@ export class LiveLoop {
           const rect = toCoordRect(qx, qy, qw, qh);
           const cropped = cropJpegRegion(frame.jpeg, rect, coordSpace, {
             quality: 92,
-            maxEdge: 1024,
+            maxEdge: 1280,
             ...(frame.width > 0 && frame.height > 0
               ? {
                   referenceDimensions: {
@@ -6973,6 +7151,7 @@ export class LiveLoop {
           return cropped
             ? {
                 jpeg: cropped.jpeg,
+                actualRect: localRoiRect(cropped, coordSpace, frame),
                 width: cropped.width,
                 height: cropped.height,
               }
@@ -7013,7 +7192,7 @@ export class LiveLoop {
           coordSpace,
           signal,
           rectOverride: rect,
-          maxImageEdge: 1024,
+          maxImageEdge: 1280,
           systemPromptFactory: quadSystemPromptFactory,
           ...(precropped ? { precropped } : {}),
         });
@@ -7135,16 +7314,33 @@ export class LiveLoop {
     readonly command?: LiveCommand;
     readonly issue?: string;
     readonly budgetExceeded: boolean;
+    readonly vetoedReason?: "zoomout_noop";
   }> {
     const objective = extractRoiTargetObjective(targetGoal ?? "");
     if (!objective) {
       return { issue: "roi_unverified", budgetExceeded: false };
     }
-    const coarseX = Number(cmd.args.x);
-    const coarseY = Number(cmd.args.y);
-    if (!Number.isFinite(coarseX) || !Number.isFinite(coarseY)) {
+    const isDrag = cmd.verb === "drag";
+    const coarseX = Number(isDrag ? cmd.args.x1 : cmd.args.x);
+    const coarseY = Number(isDrag ? cmd.args.y1 : cmd.args.y);
+    const dragEndX = isDrag ? Number(cmd.args.x2) : undefined;
+    const dragEndY = isDrag ? Number(cmd.args.y2) : undefined;
+    if (
+      !Number.isFinite(coarseX) ||
+      !Number.isFinite(coarseY) ||
+      (isDrag &&
+        (dragEndX === undefined ||
+          dragEndY === undefined ||
+          !Number.isFinite(dragEndX) ||
+          !Number.isFinite(dragEndY) ||
+          Math.hypot(dragEndX - coarseX, dragEndY - coarseY) < 4))
+    ) {
       return { issue: "roi_unverified", budgetExceeded: false };
     }
+    const dragStartPromptFactory = isDrag
+      ? (coordSpec: string): string =>
+          `You are a precise GUI grounding model. Given a zoomed screenshot crop, locate the exact drag start / grab point (where the pointer should press down to begin dragging) described by the user. Coordinates are ${coordSpec}. Output strictly one line: \`click X Y\` or \`noop\` if the drag grab handle is NOT visible in this crop. Never repeat the target description.`
+      : undefined;
 
     const coordSpace = this.#getCoordinateSpace();
     const profile = selectRoiZoomProfile(frame);
@@ -7189,11 +7385,17 @@ export class LiveLoop {
       objective,
       coordSpace,
       signal,
+      ...(dragStartPromptFactory
+        ? { systemPromptFactory: dragStartPromptFactory, allowDragStart: true }
+        : {}),
     });
     totalBudgetExceeded ||= hop1.budgetExceeded;
 
     if (!hop1.cropFound || signal.aborted) {
       reason = "crop_unavailable";
+    } else if (hop1.consistency.reason === "unexpected_action") {
+      // A different action gives no reason to widen the field of view.
+      reason = hop1.consistency.reason;
     } else if (!hop1.consistency.accepted) {
       // Hop 1 returned noop/invalid: zoom out once (up to 1024px) to re-acquire target.
       if (!totalBudgetExceeded && hops < profile.maxHops) {
@@ -7219,6 +7421,12 @@ export class LiveLoop {
           objective,
           coordSpace,
           signal,
+          ...(dragStartPromptFactory
+            ? {
+                systemPromptFactory: dragStartPromptFactory,
+                allowDragStart: true,
+              }
+            : {}),
         });
         totalBudgetExceeded ||= hopWide.budgetExceeded;
         if (!hopWide.consistency.accepted) {
@@ -7226,7 +7434,7 @@ export class LiveLoop {
             ? "crop_unavailable"
             : hopWide.consistency.reason === "diverged"
               ? "diverged"
-              : hopWide.stage2Noop && hop1.stage2Noop
+              : hopWide.explicitNoop && hop1.explicitNoop
                 ? "target_not_found"
                 : "roi_unverified";
         } else {
@@ -7249,6 +7457,12 @@ export class LiveLoop {
               coordSpace,
               signal,
               maxDivergenceNorm: DEFAULT_4K_ROI_MAX_CENTER_DIVERGENCE,
+              ...(dragStartPromptFactory
+                ? {
+                    systemPromptFactory: dragStartPromptFactory,
+                    allowDragStart: true,
+                  }
+                : {}),
             });
             totalBudgetExceeded ||= hopTight.budgetExceeded;
             if (hopTight.consistency.accepted) {
@@ -7270,7 +7484,7 @@ export class LiveLoop {
             } else {
               reason = !hopTight.cropFound
                 ? "crop_unavailable"
-                : hopTight.stage2Noop
+                : hopTight.explicitNoop
                   ? "target_not_found"
                   : "zoomout_tight_rejected";
             }
@@ -7312,12 +7526,18 @@ export class LiveLoop {
           objective,
           coordSpace,
           signal,
+          ...(dragStartPromptFactory
+            ? {
+                systemPromptFactory: dragStartPromptFactory,
+                allowDragStart: true,
+              }
+            : {}),
         });
         totalBudgetExceeded ||= hop2.budgetExceeded;
         if (!hop2.consistency.accepted) {
           reason = !hop2.cropFound
             ? "crop_unavailable"
-            : hop2.stage2Noop
+            : hop2.explicitNoop
               ? "target_not_found"
               : "recenter_rejected";
         } else {
@@ -7348,9 +7568,34 @@ export class LiveLoop {
       }
     }
 
+    let rejectedCandidate: readonly [number, number] | undefined;
+    if (
+      accepted &&
+      isDrag &&
+      dragEndX !== undefined &&
+      dragEndY !== undefined
+    ) {
+      const origDx = dragEndX - coarseX;
+      const origDy = dragEndY - coarseY;
+      const origLen = Math.hypot(origDx, origDy);
+      const newDx = dragEndX - finalX;
+      const newDy = dragEndY - finalY;
+      const newLen = Math.hypot(newDx, newDy);
+      const projectedAlongOrig =
+        origLen > 0 ? (newDx * origDx + newDy * origDy) / origLen : 0;
+      if (newLen < 4 || projectedAlongOrig < 4) {
+        rejectedCandidate = [finalX, finalY];
+        finalX = coarseX;
+        finalY = coarseY;
+        accepted = false;
+        reason = "drag_direction_rejected";
+      }
+    }
+
     this.#logger?.info("skydive.live.roi_refinement", {
       coarse: [coarseX, coarseY],
       refined: [finalX, finalY],
+      ...(rejectedCandidate !== undefined ? { rejectedCandidate } : {}),
       accepted,
       reason,
       hops,
@@ -7363,7 +7608,33 @@ export class LiveLoop {
     });
 
     if (!accepted) {
-      return { issue: reason, budgetExceeded: totalBudgetExceeded };
+      // Drag refinement adjusts the grab point only. An incompatible
+      // adjustment must not reverse or collapse a valid original drag.
+      if (isDrag && reason !== "target_not_found") {
+        return { command: cmd, budgetExceeded: totalBudgetExceeded };
+      }
+      return {
+        issue: reason,
+        budgetExceeded: totalBudgetExceeded,
+        ...(reason === "target_not_found" && hop1.explicitNoop && hops === 2
+          ? { vetoedReason: "zoomout_noop" as const }
+          : {}),
+      };
+    }
+
+    if (isDrag && dragEndX !== undefined && dragEndY !== undefined) {
+      return {
+        command: {
+          ...cmd,
+          args: {
+            ...cmd.args,
+            x1: finalX,
+            y1: finalY,
+          },
+          raw: `drag ${String(finalX)} ${String(finalY)} ${String(dragEndX)} ${String(dragEndY)}`,
+        },
+        budgetExceeded: totalBudgetExceeded,
+      };
     }
 
     const buttonSuffix =

@@ -77,8 +77,9 @@ image. Legacy peers use host timing and an explicit stale warning.
 
 ## Accessibility on macOS
 
-Peers negotiate `ax_revision_v1`. The latest approved capture anchors the
-target and window permissions. Observer events can invalidate and refresh a
+The latest approved capture anchors the target and window permissions.
+The default policy negotiates `ax_revision_v1` when available and keeps
+frame-driven scans. Observer events can invalidate and refresh a
 foreground tree while the image stays unchanged. Value events coalesce over
 40 ms. Event-driven rescans respect a 450 ms cooldown. A forced scan can
 preempt a delayed scan. While the task or microphone is active, a missed
@@ -95,8 +96,11 @@ its result.
 | `ax.unchanged`   | Preserve the existing scroll-only geometry proof.                                                     |
 
 Legacy peers retain frame-based AX delivery. Ordinary Fast steps wait zero
-milliseconds for AX. Hints contain only fixed state labels from a recent,
-complete table. A verified revision reuses its fixed labels after the timing
+milliseconds for AX. Automatic delivery keeps the original Fast hints.
+The on-demand pilot defaults to omitting them. Set `SKYDIVE_FAST_AX_HINTS`
+to `1` or `0` to override either default independently of executor lookups.
+Hosts read both flags during construction. Hints contain only fixed state
+labels from a recent, complete table. A verified revision reuses its fixed labels after the timing
 checks. A changed image can use hints if the same identified target
 was scanned across its capture time and the scan took at most 250 ms. Click
 and typing bindings retain the existing stricter checks. A step freezes the
@@ -110,6 +114,72 @@ foreground input permission. A stale proposal rejected locally before any
 send pauses the task with zero actions. Only the executor can establish
 that no command was sent. An identical error string in a companion receipt
 cannot authorize a retry or erase the attempted action.
+
+### Pilot for foreground drive
+
+Start the host with `SKYDIVE_AX_ON_DEMAND=1` to opt in. Both peers must
+negotiate `ax_on_demand_v1` and `ax_revision_v1` on macOS. Unset the
+variable and restart the host to restore automatic tables. Background
+operation and older peers keep the frame-driven policy. Generic peers do
+not advertise the pilot. A companion must handle correlated table replies
+to opt in. Change drive mode through session settings. A host-only temporary
+override across the drive boundary returns `mode_changed` on negotiated peers.
+
+1. Keep the current approved frame as an anchor. Frames, image-only
+   inspections, notifications, microphone activity and coverage timers never
+   initiate an actionable table walk in the pilot. Notifications still
+   invalidate the previous generation and feed command settlement.
+2. The first local planner may request a table for an explicit scroll or an
+   exact control name. It sends `computer.inspect.request` with standard tier,
+   `request_id` and `ax_frame_seq`. A new frame, invalidation, cancellation,
+   disconnect or 80 ms deadline retires that request. The reply must be a
+   fresh `ax.elements` with the same request ID, frame, PID and bundle.
+   A miss falls through to Fast. There is no automatic rescan.
+3. After local input, request fresh evidence against the post-action frame.
+   Missing evidence cannot confirm the action or justify repeating it.
+   Coordinate clicks and scrolls can read the numeric state of a single
+   permitted toggle or scrollbar before and after input. Only a change bit
+   enters the receipt. Keyboard input keeps its existing focus checks.
+   Speculative action chains that rely on continuous AX evidence stay disabled.
+4. Privacy checks also apply to idle and warmup frames. Standard captures,
+   crops, guardian patches, click checks and label preparation share a
+   mask snapshot and recheck its validity before use. During the pilot,
+   static secondary peeks are withheld because the active display filter
+   cannot authorize a different display. Accessibility permission loss
+   retires coverage, withholds unverified pixels and reports
+   `permissions.status`. Revocation never enables an unmasked fallback.
+5. A cache miss queues discovery on the serial AX worker and discards the
+   current sample. On success the companion requests a fresh sample.
+   Coverage is scoped to the foreground PID and filter generation. Observer
+   invalidation retires the proof immediately. Its lifetime from discovery
+   is at most two seconds with full event registration and 500 ms with
+   incomplete coverage. Cache hits never extend it. The limits are pilot
+   safeguards, separate from actionable table requests.
+6. Privacy traversal follows sheet links, inspects empty dialog fallbacks
+   and separately probes permitted focus. It reads no text or values.
+   An unreadable node gets one retry. Uncertain subtrees are masked inside
+   their nearest clipping viewport. If no safe boundary exists or the walk
+   exceeds its deadline, no image is authorized. This can reduce frame
+   availability during heavy layout changes.
+
+Retain frame-driven delivery and verification messages until permission
+revocation, multiple displays, capture recovery, resize coverage and the
+first-action latency tail have been validated on the shipping app.
+
+### Interpreting counts
+
+Native `AXActivity` logs cumulative requests, starts by trigger, coalescing,
+discarded and duplicate results, publications, node counts and elapsed time.
+Count privacy passes and local checks separately. Host `axScans` counts
+accepted tables and excludes walks that never published. `axTableRequests`
+counts sent requests and `axLateTables` counts unmatched replies that reach
+the demand filter.
+
+`axTablesConsulted` counts distinct tables used for instrumented lookup or
+verification. `axTablesEffective` counts distinct tables used for a confirmed
+local action or a target-swap veto. A successful local operation can use two
+tables. Use `axLocalPlans`, `axLocalConfirmed` and `axTargetSwaps` for action
+counts. These metrics alone cannot establish a gain in task success.
 
 ## Vision pre-encoding
 

@@ -9,7 +9,7 @@
  * mode) are injected strictly inside per-turn user headers.
  */
 
-import { goalRequirement } from "./task-policy.js";
+import { needsLocationProtocol } from "./task-policy.js";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type {
   DisplayInfo,
@@ -67,6 +67,8 @@ export interface FrameDims {
   readonly seq: number;
   readonly width: number;
   readonly height: number;
+  readonly sourceWidth?: number;
+  readonly sourceHeight?: number;
   readonly ts?: number;
   readonly msSinceLastAction?: number;
   readonly activeDisplayId?: number;
@@ -356,11 +358,6 @@ function withMsSinceLastAction(
 
 // Keep the shared session prefix and unrelated GUI tasks byte-stable.
 // The target protocol belongs to the current request, including corrections.
-function needsLocationProtocol(goal: string): boolean {
-  const kind = goalRequirement(goal);
-  return kind === "click" || kind === "conditional" || kind === "read_only";
-}
-
 function reflexContract(goal: string): string {
   if (!needsLocationProtocol(goal)) return REFLEX_OUTPUT_CONTRACT;
   return (
@@ -489,9 +486,10 @@ export function fastContinuationTurn(
     lines.push("Previous action:", ...input.previous.map(formatExecuted));
   }
   if (input.landing && input.dragStart) {
-    const drop = input.markerVisible === false
-      ? "no matching crosshair on the newest frame"
-      : "red crosshair marks drop point";
+    const drop =
+      input.markerVisible === false
+        ? "no matching crosshair on the newest frame"
+        : "red crosshair marks drop point";
     lines.push(
       `Last drag grabbed at ${input.dragStart.join(" ")} and dropped at ${input.landing.join(" ")} (${drop}).`,
     );
@@ -630,6 +628,7 @@ const ARBITER_JSON_CONTRACT =
 
 export function slowReflectTurn(
   input: PointerFeedback & {
+    readonly singleTarget?: boolean;
     readonly ts: number;
     readonly goal: string;
     readonly step: number;
@@ -673,6 +672,30 @@ export function slowReflectTurn(
         : `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px${postMsSuffix} (latest image above).${postLogicalNote}`
       : "Post-action frame: none.",
   );
+  const postSrcW = input.postFrame?.sourceWidth;
+  const postSrcH = input.postFrame?.sourceHeight;
+  const postDownscaleRatio =
+    input.postFrame &&
+    postSrcW !== undefined &&
+    postSrcH !== undefined &&
+    Number.isFinite(postSrcW) &&
+    Number.isFinite(postSrcH) &&
+    input.postFrame.width > 0 &&
+    input.postFrame.height > 0
+      ? Math.max(
+          postSrcW / input.postFrame.width,
+          postSrcH / input.postFrame.height,
+        )
+      : 1;
+  if (input.executed.length === 0 && postDownscaleRatio > 1.15) {
+    const scaleTag = postDownscaleRatio.toFixed(1);
+    const coordHint = isNorm
+      ? "normalized 0..1000, not wrapped in prose"
+      : "frame coordinates, not wrapped in prose";
+    lines.push(
+      `Note: this overview frame is downscaled (~${scaleTag}×). Tiny icons and labels may be blurred. If detail is missing, set goal_met=false, keep_running=true and next_plan to only \`roi_zoom X Y W H\` (${coordHint}) for a 1:1 inspection. If the target remains unlocated, stop without clicking and set goal_met=false, reason="target_not_found".`,
+    );
+  }
   const note = landingNote(input);
   if (note) lines.push(note);
   for (const w of input.warnings) lines.push(`Warning: ${w}`);
@@ -686,6 +709,20 @@ export function slowReflectTurn(
       `Stall budget: ${String(input.stalledBursts)}/${String(input.maxStalledBursts)} consecutive stalled bursts without verified progress. Pivot to a genuinely different approach if viable; if foreground GUI cannot reliably complete this step, set "stuck": true and "keep_running": false.`,
     );
   }
+  if (input.singleTarget || needsLocationProtocol(input.goal)) {
+    lines.push(
+      'Use goal_met=false and optional JSON field reason="target_not_found" for an unseen control. Continue only with a useful search plan. For ambiguity set reason="needs_clarification", keep_running=false and ask in user_reply unless already asked. Respect no-click instructions. A spoken answer alone does not verify a click.',
+    );
+  }
+  if (input.singleTarget) {
+    lines.push(
+      "Recheck the single visual target independently using labels, icon shapes and layout. Decide directly from the screen when possible.",
+      `If uniquely identified, set goal_met=false, keep_running=true and give only the requested next action in next_plan using full-screen ${isNorm ? "normalized 0..1000" : "pixel"} coordinates. Respect the user's action and restrictions.`,
+      "Use roi_zoom only for missing detail. Never guess or substitute a neighbor. Honor an explicitly requested no-action outcome if verified. If uncertain, stop with goal_met=false, keep_running=false and explain briefly in user_reply.",
+      ARBITER_JSON_CONTRACT,
+    );
+    return lines.join("\n");
+  }
   if (input.historyRange) {
     lines.push(
       `Timeline window available: ${formatLocalClock(input.historyRange.from)} – ${formatLocalClock(input.historyRange.to)}.`,
@@ -696,11 +733,6 @@ export function slowReflectTurn(
       ? "Audit the newest screenshot to confirm whether the complete objective (including multi-round progress and pending audio/visual cues) is genuinely satisfied. Invoke recall_history if earlier context rotated out; otherwise provide a concise ordered milestone plan in next_plan (anchoring step 1 with exact normalized 0..1000 coordinates)."
       : "Audit the newest screenshot to confirm whether the complete objective (including multi-round progress and pending audio/visual cues) is genuinely satisfied. Invoke recall_history if earlier context rotated out; otherwise provide a concise ordered milestone plan in next_plan (anchoring step 1 with exact pixel coordinates).",
     SLOW_TOOLS_DESCRIPTION,
-    ...(needsLocationProtocol(input.goal)
-      ? [
-          'Use goal_met=false and optional JSON field reason="target_not_found" for an unseen control. Continue only with a useful search plan. For ambiguity set reason="needs_clarification", keep_running=false and ask in user_reply unless already asked. Respect no-click instructions. A spoken answer alone does not verify a click.',
-        ]
-      : []),
     ARBITER_JSON_CONTRACT,
   );
   return lines.join("\n");

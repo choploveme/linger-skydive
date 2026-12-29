@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { TokenBudgetGuard } from "../models/provider-matrix.js";
 import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
+import { LiveFrameStore } from "./frames.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
 import { FakeModelAdapter } from "../models/adapters.js";
@@ -367,7 +368,447 @@ function countMessageImages(msg: ChatMessage | undefined): number {
 // Tests
 // ---------------------------------------------------------------------------
 
+describe("single-target ROI review", () => {
+  const plan = (next_plan: string): LiveSlowCompletion => ({
+    content: JSON.stringify({ goal_met: false, keep_running: true, next_plan }),
+    elapsedMs: 1,
+  });
+
+  function setup(
+    options: {
+      norm?: boolean;
+      windowsCrop?: boolean;
+      lowRes?: boolean;
+      fail?: boolean;
+      measured?: readonly [number, number, number, number];
+    } = {},
+  ) {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const native = {
+      ...makeFrame(1, clock.now),
+      sourceWidth: 1280,
+      sourceHeight: 800,
+    };
+    const frames = new FakeFrameSource(clock, native);
+    frames.capture = async () => native;
+    const inspections: string[] = [];
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      getCoordinateSpace: () => (options.norm ? "norm1000" : "pixels"),
+      inspectRoi: async ({ rect, frame }) => {
+        inspections.push(rect.join(" "));
+        if (options.fail && inspections.length === 1) return undefined;
+        if (options.windowsCrop) {
+          const large = inspections.length === 1;
+          return {
+            jpeg: native.jpeg,
+            width: large ? 1881 : 768,
+            height: large ? 1056 : 432,
+            source: "companion_inspect",
+          };
+        }
+        const [x, y, w, h] = rect;
+        const scale = options.lowRes && inspections.length === 1 ? 0.5 : 1;
+        // Match host inspection: round the two edges independently.
+        const extent = (start: number, size: number, pixels: number) =>
+          options.norm
+            ? Math.round((Math.min(start + size, 1000) * pixels) / 1000) -
+              Math.round((start * pixels) / 1000)
+            : size;
+        if (!frame) throw new Error("Missing test frame");
+        return {
+          jpeg: makeFrame(inspections.length + 10, clock.now).jpeg,
+          width: Math.round(
+            scale * extent(x, w, frame.sourceWidth ?? frame.width),
+          ),
+          height: Math.round(
+            scale * extent(y, h, frame.sourceHeight ?? frame.height),
+          ),
+          ...(options.measured ? { actualRect: options.measured } : {}),
+          source: "companion_inspect",
+        };
+      },
+    });
+    model.enqueueFast([
+      options.windowsCrop ? 'done "unsure"\n' : 'done "not found"\n',
+    ]);
+    return { loop, model, executor, frames, inspections, clock };
+  }
+
+  it.each([
+    { x: 100.78125, expected: 1 },
+    { x: 101.5625, expected: 2 },
+  ])(
+    "checks the measured native edges before reusing a rounded ROI at $x",
+    async ({ x, expected }) => {
+      // At 1280 px, normalized x=101 starts at pixel 129. The first crop
+      // starts on that pixel, the second misses it by one native pixel.
+      const { loop, model, inspections } = setup({
+        norm: true,
+        measured: [x, 100, 100, 100],
+      });
+      const probe = plan("roi_zoom 101 100 100 100");
+      model.enqueueSlow(probe, probe);
+      try {
+        await loop.submitTask("Click the icon");
+        expect(inspections).toHaveLength(expected);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it("reuses a clamped native region and keeps the normal click path", async () => {
+    const { loop, model, executor, inspections } = setup({ norm: true });
+    model.enqueueSlow(
+      plan("roi_zoom 900 900 300 300"),
+      plan("roi_zoom 900 900 100 100"),
+      plan("click 921 930"),
+    );
+    model.enqueueFast(["click 921 930\ndone\n"]);
+    try {
+      const result = await loop.submitTask("Click the icon");
+      expect(inspections).toEqual(["900 900 300 300"]);
+      expect(result.status).toBe("completed");
+      expect(countMessageImages(model.slowRequests[1]?.at(-1))).toBe(1);
+      expect(countMessageImages(model.slowRequests[2]?.at(-1))).toBe(0);
+      expect(extractMessageText(model.slowRequests[2]?.at(-1))).toContain(
+        "already covered",
+      );
+      expect(executor.calls.map((c) => c.command.raw)).toEqual([
+        "click 921 930",
+      ]);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("keeps new context after reuse and does not merge separate images into one view", async () => {
+    const { loop, model, inspections } = setup();
+    model.enqueueSlow(
+      plan("roi_zoom 10 10 80 80"),
+      plan("roi_zoom 10 10 80 80"),
+      plan("roi_zoom 90 10 80 80"),
+      plan("roi_zoom 80 10 20 80"),
+    );
+    try {
+      await loop.submitTask("Click the arrow");
+      expect(inspections).toEqual([
+        "10 10 80 80",
+        "90 10 80 80",
+        "80 10 20 80",
+      ]);
+      expect(model.slowRequests).toHaveLength(5);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("does not interpret an exhausted review as a confirmed missing target on a 4K display", async () => {
+    const { loop, model, frames, inspections } = setup({ norm: true });
+    const frame = {
+      ...makeFrame(1, 0, { height: 720 }),
+      sourceWidth: 3840,
+      sourceHeight: 2160,
+    };
+    frames.setLatest(frame);
+    frames.capture = async () => frame;
+    const probe = plan("roi_zoom 10 20 30 40");
+    model.enqueueSlow(probe, probe, probe);
+    try {
+      const result = await loop.submitTask("Click the arrow");
+      expect(result).toMatchObject({
+        status: "paused",
+        reason: "repeated_roi",
+      });
+      expect(inspections).toHaveLength(1);
+      expect(model.fastRequests).toHaveLength(1);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("pauses on a covered request after the last round's reminder", async () => {
+    const { loop, model, executor, inspections } = setup();
+    const subset = plan("roi_zoom 20 40 40 40");
+    model.enqueueSlow(
+      ...Array.from({ length: 11 }, (_, i) =>
+        plan(`roi_zoom ${String(i * 100)} 0 100 100`),
+      ),
+      subset,
+      subset,
+    );
+    model.enqueueFast(["click 40 60\ndone\n"]);
+    try {
+      const result = await loop.submitTask("Click the arrow");
+      expect(result).toMatchObject({
+        status: "paused",
+        reason: "repeated_roi",
+      });
+      expect(inspections).toHaveLength(11);
+      expect(model.slowRequests).toHaveLength(13);
+      expect(model.fastRequests).toHaveLength(1);
+      expect(executor.calls).toHaveLength(0);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each(["known", "missing", "missing after dedup"] as const)(
+    "allows a detail crop on a downscaled Windows frame with %s source size",
+    async (size) => {
+      const { loop, model, frames, inspections, clock } = setup({
+        norm: true,
+        windowsCrop: true,
+      });
+      const store = new LiveFrameStore({ clock: clock.fn });
+      const meta = {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1313,
+        height: 733,
+        scale: 1,
+        active_display_rect: [0, 0, 3840, 2160] as const,
+        displays: [],
+        cursor: { x: 0, y: 0 },
+      };
+      const jpeg = makeFrame(1, clock.now).jpeg;
+      const full = { ...meta, source_width: 3840, source_height: 2160 };
+      if (size === "missing after dedup")
+        store.ingestCompanionFrame(full, jpeg);
+      const { frame, deduplicated } = store.ingestCompanionFrame(
+        { ...(size === "known" ? full : meta), seq: 2 },
+        jpeg,
+      );
+      expect(deduplicated).toBe(size === "missing after dedup");
+      frames.setLatest(frame);
+      frames.capture = async () => frame;
+      const detail = plan("roi_zoom 100 100 200 200");
+      model.enqueueSlow(plan("roi_zoom 0 0 800 800"), detail, detail);
+      try {
+        await loop.submitTask("Click the arrow");
+        expect(extractMessageText(model.slowRequests[1]?.at(-1))).not.toContain(
+          "1:1 high-resolution",
+        );
+        expect(
+          extractMessageText(model.slowRequests[2]?.at(-1)).includes(
+            "1:1 high-resolution",
+          ),
+        ).toBe(size === "known");
+        expect(inspections).toEqual([
+          "0 0 800 800",
+          "100 100 200 200",
+          ...(size === "known" ? [] : ["100 100 200 200"]),
+        ]);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it("bounds repeated subsets and never forwards an unresolved probe as a click", async () => {
+    const { loop, model, executor, inspections } = setup();
+    model.enqueueSlow(
+      plan("roi_zoom 10 20 300 200"),
+      plan("roi_zoom 20 40 40 40"),
+      plan("roi_zoom 30 50 30 20"),
+      plan("click 40 60"),
+    );
+    try {
+      const result = await loop.submitTask("Click the arrow");
+      expect(result.status).toBe("paused");
+      expect(inspections).toEqual(["10 20 300 200"]);
+      expect(model.slowRequests).toHaveLength(3);
+      expect(model.fastRequests).toHaveLength(1);
+      expect(executor.calls).toHaveLength(0);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each([
+    "partial",
+    "new context",
+    "different frame",
+    "low resolution",
+    "failed",
+    "workflow",
+  ] as const)(
+    "allows new evidence or ordinary tool use (%s)",
+    async (scenario) => {
+      const { loop, model, frames, clock, inspections } = setup({
+        lowRes: scenario === "low resolution",
+        fail: scenario === "failed",
+      });
+      const first = "roi_zoom 20 40 200 80";
+      model.enqueueSlow(plan(first), async () => {
+        if (scenario === "different frame")
+          frames.setLatest(makeFrame(4, clock.now));
+        return plan(
+          scenario === "partial"
+            ? "roi_zoom 210 40 20 80"
+            : scenario === "new context"
+              ? "roi_zoom 0 0 300 300"
+              : first,
+        );
+      });
+      try {
+        await loop.submitTask(
+          scenario === "workflow"
+            ? "Click the icon then type a filename"
+            : "Click the icon",
+        );
+        expect(inspections).toHaveLength(2);
+        expect(countMessageImages(model.slowRequests[2]?.at(-1))).toBe(1);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+});
+
 describe("LiveLoop & SlowGear", () => {
+  it.each([
+    ["Click Export", 'done "not sure"', true],
+    ["点击右上角的下载按钮", "noop", true],
+    ["Target: right arrow in the toolbar", "done", false],
+    ["Click Export then enter a filename", "done", false],
+    ["Target: click Export then type a name", "done", false],
+    ["Click Export twice", "done", false],
+    ["Click the button when it turns green", "done", false],
+    ["Do not click Export", "done", false],
+    ["Do not click. Report visibility only.\nTarget: Export", "done", false],
+    ["Wait until it turns green.\nTarget: Export", "done", false],
+    ["Target: Export\nThen type a filename", "done", false],
+    [
+      "Single-screen desktop grounding check: do not click.\nTarget request: Export",
+      "done",
+      false,
+    ],
+    [
+      'Single-screen desktop grounding check: click the exact UI target requested below once, then stop with done. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent".\nTarget request: Export',
+      "done",
+      false,
+    ],
+    ["Which button should I click?", "done", false],
+    ["Click Export", 'escalate "need help"', false],
+    ["Click Export", "click 20 30\ndone", false],
+  ] as const)(
+    "routes %s / %s without interpreting the done summary",
+    async (goal, first, focused) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      const executor = new FakeExecutor(clock);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      model.enqueueFast([first + "\n"]);
+      try {
+        await loop.submitTask(goal);
+        const text = extractMessageText(model.slowRequests[0]?.at(-1));
+        expect(text).toContain(goal);
+        expect(text.includes("single visual target")).toBe(focused);
+        expect(text.includes("milestone plan")).toBe(!focused);
+        if (focused) {
+          expect(text).toContain("pixel");
+          expect(text).toContain("keep_running");
+          expect(text).not.toContain("run_shell");
+          expect(text.replace(goal, "")).not.toContain("absent");
+          expect(executor.calls).toHaveLength(0);
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each(["guide", "dry-run", "changed", "private"] as const)(
+    "keeps normal review for %s screens",
+    async (scenario) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+      const loop = new LiveLoop({
+        model,
+        executor: new FakeExecutor(clock),
+        frames,
+        getMode: () =>
+          scenario === "guide" || scenario === "dry-run" ? scenario : "drive",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      model.enqueueFast(async function* () {
+        if (scenario === "changed" || scenario === "private") {
+          frames.setLatest(
+            makeFrame(3, clock.now, { secureInput: scenario === "private" }),
+          );
+        }
+        yield 'done "uncertain"\n';
+      });
+      try {
+        await loop.submitTask("Click the arrow");
+        expect(extractMessageText(model.slowRequests[0]?.at(-1))).toContain(
+          "milestone plan",
+        );
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it("routes a recovered target through Fast and verifies the actual action normally", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      getCoordinateSpace: () => "norm1000",
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    model.enqueueFast(['done "uncertain"\n'], ["click 450 320\ndone\n"]);
+    model.enqueueSlow({
+      content:
+        '{"goal_met":false,"keep_running":true,"next_plan":"click 450 320"}',
+      elapsedMs: 10,
+    });
+    try {
+      const result = await loop.submitTask("Click the toolbar icon");
+      expect(result.status).toBe("completed");
+      expect(model.slowRequests).toHaveLength(2);
+      expect(extractMessageText(model.slowRequests[0]?.at(-1))).toContain(
+        "single visual target",
+      );
+      expect(extractMessageText(model.slowRequests[0]?.at(-1))).toContain(
+        "0..1000",
+      );
+      expect(extractMessageText(model.slowRequests[1]?.at(-1))).toContain(
+        "milestone plan",
+      );
+      expect(extractMessageText(model.fastRequests[1]?.at(-1))).toContain(
+        "click 450 320",
+      );
+      expect(executor.calls.map((c) => c.command.raw)).toEqual([
+        "click 450 320",
+      ]);
+    } finally {
+      await loop.close();
+    }
+  });
+
   it.each(["completed", "paused", "plan", "abort", "supplement", "rescue"])(
     "keeps the same task and ignores a stale Slow %s after new speech",
     async (scenario) => {
