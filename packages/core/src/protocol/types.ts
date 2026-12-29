@@ -297,6 +297,8 @@ export interface ComputerLabelUpdatedData {
 }
 
 export interface ComputerCommandElementRef {
+  /** Keep the requested foreground click position while revalidating this element. */
+  readonly preserve_point?: boolean;
   /** Revalidate a model-selected text cue just before a dependent click. */
   readonly cue_index?: number;
   readonly table_id: string;

@@ -886,6 +886,8 @@ impl Session {
             "displays": displays,
             "width": image.width,
             "height": image.height,
+            "source_width": f.width,
+            "source_height": f.height,
             "scale": f.scale,
             "cursor": {"x": f.cursor[0], "y": f.cursor[1]},
             "capture_pid": f.pid,
@@ -997,6 +999,7 @@ impl Session {
         let mut meta = json!({
             "epoch":self.epoch,"seq":seq,"frame_gen":self.generation,"display_id":f.display_id,
             "active_display_rect":f.rect,"displays":displays,
+            "source_width":f.width,"source_height":f.height,
             "width":image.width,"height":image.height,"scale":f.scale,"cursor":{"x":f.cursor[0],"y":f.cursor[1]},
             "capture_pid":f.pid,"frontmost_bundle_id":f.app_id,"capture_bundle_id":f.app_id,
             "secure_input":false,"capture_ntp_ms":ts,"capture_monotonic_ms":capture_mono_ms,"tile_count":image.tiles,
@@ -3306,6 +3309,39 @@ mod tests {
     }
 
     #[test]
+    fn inspected_region_reports_full_source_dimensions_separately_from_encoded_size() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.active(true).unwrap();
+        let mut session = Session {
+            active: true,
+            mode: "drive".to_owned(),
+            ..Default::default()
+        };
+        let mut wire_buf = Vec::new();
+        let mut wire = Wire {
+            out: &mut wire_buf,
+            seq: 0,
+        };
+        // The mock captures 64x36 source pixels over a 1280x720 desktop.
+        session
+            .observe(
+                &mut backend,
+                &mut wire,
+                &json!({"tier": "inspect", "rect": [0, 0, 640, 360]}),
+            )
+            .unwrap();
+        let messages = parse_wire_messages(&wire_buf);
+        let meta = messages
+            .iter()
+            .find(|m| m["type"] == "media.frame.meta")
+            .unwrap();
+        assert_eq!(meta["data"]["width"], 32);
+        assert_eq!(meta["data"]["height"], 18);
+        assert_eq!(meta["data"]["source_width"], 64);
+        assert_eq!(meta["data"]["source_height"], 36);
+    }
+
+    #[test]
     fn peek_static_is_non_destructive_and_omits_ax_history_and_vision_shm() {
         let mut backend = MockDesktopBackend::new_ready();
         backend.active(true).unwrap();
@@ -3372,6 +3408,10 @@ mod tests {
         assert_eq!(static_metas[0]["data"]["display_id"], 2);
         assert_eq!(static_metas[0]["data"]["request_id"], "peek-req-1");
         assert_eq!(static_metas[0]["data"]["frame_gen"], 7);
+        for meta in msgs.iter().filter(|m| m["type"] == "media.frame.meta") {
+            assert_eq!(meta["data"]["source_width"], 64);
+            assert_eq!(meta["data"]["source_height"], 36);
+        }
         assert!(
             static_metas[0]["data"].get("vision_shm").is_none(),
             "static peek must never stage live vision_shm slots"

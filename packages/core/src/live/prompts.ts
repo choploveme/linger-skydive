@@ -66,6 +66,8 @@ export interface FrameDims {
   readonly seq: number;
   readonly width: number;
   readonly height: number;
+  readonly sourceWidth?: number;
+  readonly sourceHeight?: number;
   readonly ts?: number;
   readonly msSinceLastAction?: number;
   readonly activeDisplayId?: number;
@@ -473,9 +475,10 @@ export function fastContinuationTurn(
     lines.push("Previous action:", ...input.previous.map(formatExecuted));
   }
   if (input.landing && input.dragStart) {
-    const drop = input.markerVisible === false
-      ? "no matching crosshair on the newest frame"
-      : "red crosshair marks drop point";
+    const drop =
+      input.markerVisible === false
+        ? "no matching crosshair on the newest frame"
+        : "red crosshair marks drop point";
     lines.push(
       `Last drag grabbed at ${input.dragStart.join(" ")} and dropped at ${input.landing.join(" ")} (${drop}).`,
     );
@@ -614,6 +617,7 @@ const ARBITER_JSON_CONTRACT =
 
 export function slowReflectTurn(
   input: PointerFeedback & {
+    readonly singleTarget?: boolean;
     readonly ts: number;
     readonly goal: string;
     readonly step: number;
@@ -657,6 +661,30 @@ export function slowReflectTurn(
         : `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px${postMsSuffix} (latest image above).${postLogicalNote}`
       : "Post-action frame: none.",
   );
+  const postSrcW = input.postFrame?.sourceWidth;
+  const postSrcH = input.postFrame?.sourceHeight;
+  const postDownscaleRatio =
+    input.postFrame &&
+    postSrcW !== undefined &&
+    postSrcH !== undefined &&
+    Number.isFinite(postSrcW) &&
+    Number.isFinite(postSrcH) &&
+    input.postFrame.width > 0 &&
+    input.postFrame.height > 0
+      ? Math.max(
+          postSrcW / input.postFrame.width,
+          postSrcH / input.postFrame.height,
+        )
+      : 1;
+  if (input.executed.length === 0 && postDownscaleRatio > 1.15) {
+    const scaleTag = postDownscaleRatio.toFixed(1);
+    const coordHint = isNorm
+      ? "normalized 0..1000, not wrapped in prose"
+      : "frame coordinates, not wrapped in prose";
+    lines.push(
+      `Note: this overview frame is downscaled (~${scaleTag}×) from a higher-resolution display, so tiny toolbar/sidebar/status-bar icons or small labels may be blurred. Before concluding a requested target is absent (goal_met: true with 0 actions), inspect the most likely UI region at 1:1 detail by setting next_plan to ONLY \`roi_zoom X Y W H\` (${coordHint}); if the 1:1 crop confirms the target truly does not exist, then finish cleanly as absent without clicking.`,
+    );
+  }
   const note = landingNote(input);
   if (note) lines.push(note);
   for (const w of input.warnings) lines.push(`Warning: ${w}`);
@@ -669,6 +697,15 @@ export function slowReflectTurn(
     lines.push(
       `Stall budget: ${String(input.stalledBursts)}/${String(input.maxStalledBursts)} consecutive stalled bursts without verified progress. Pivot to a genuinely different approach if viable; if foreground GUI cannot reliably complete this step, set "stuck": true and "keep_running": false.`,
     );
+  }
+  if (input.singleTarget) {
+    lines.push(
+      "Recheck the single visual target independently using labels, icon shapes and layout. Decide directly from the screen when possible.",
+      `If uniquely identified, set goal_met=false, keep_running=true and give only the requested next action in next_plan using full-screen ${isNorm ? "normalized 0..1000" : "pixel"} coordinates. Respect the user's action and restrictions.`,
+      "Use roi_zoom only for missing detail. Never guess or substitute a neighbor. Honor an explicitly requested no-action outcome if verified. If uncertain, stop with goal_met=false, keep_running=false and explain briefly in user_reply.",
+      ARBITER_JSON_CONTRACT,
+    );
+    return lines.join("\n");
   }
   if (input.historyRange) {
     lines.push(

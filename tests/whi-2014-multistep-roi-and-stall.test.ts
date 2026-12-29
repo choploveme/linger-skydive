@@ -91,11 +91,18 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
   it("does not grant ROI zoom or rescue based on a task label", () => {
     const frame = makeDownscaledRetinaFrame(1, 100);
     const command = parseLiveCommand("click 487 429")!;
-    for (const [request, eligible] of [
+    for (const [request, eligible, refine = eligible] of [
       ["Click the Export icon", true],
       ["点击自动保存开关", true],
-      ["打开自动保存", false],
-      ["Export icon", false],
+      ["打开自动保存", false, true],
+      ["turn on autosave", true],
+      ["Zoom in", false, true],
+      ["Save file", false, true],
+      ["Don’t click the Export button", false],
+      ["Inspect without pressing or clicking it", false],
+      ["Do not tap the icon", false],
+      ["Which button should I click?", false],
+      ["Export icon", false, true],
       ["Open Settings then click Export", false],
       ["点击搜索框然后输入天气", false],
       ["Do not click the button", false],
@@ -124,7 +131,7 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
             targetGoal: goal,
           }),
           goal,
-        ).toBe(eligible);
+        ).toBe(refine);
         expect(
           shouldTriggerHighResQuadrantRescue(frame, "not found", undefined, {
             mode: "drive",
