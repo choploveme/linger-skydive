@@ -290,7 +290,11 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
     expect(metrics.snapshot().leaseAcquisitions).toBe(2);
   });
 
-  it("preserves intra-control positions and resolves shared boundaries independently of AX order", async () => {
+  function controlHarness(
+    targetOs: "macos" | "windows",
+    space: "pixels" | "norm1000",
+    meta: MediaFrameMetaData,
+  ) {
     const sent: ComputerCommandsData[] = [];
     const executor = new CompanionExecutor({
       transport: {
@@ -312,10 +316,11 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
         },
       },
       getMode: () => "drive",
-      getCoordinateSpace: () => "pixels",
+      targetOs,
+      getCoordinateSpace: () => space,
     });
-    const frame = makeLiveFrame(1, 1, 1440, 900);
-    executor.onFrameMeta(makeFrameMeta(1));
+    const frame = makeLiveFrame(1, 1, meta.width, meta.height);
+    executor.onFrameMeta(meta);
     const send = async (line: string, elements: AxElementsData["elements"]) => {
       executor.onAxElements({
         table_id: "controls",
@@ -333,6 +338,78 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
       expect(res.ok).toBe(true);
       return { cmd: sent.at(-1)!.cmds[0]!, landing: res.landing };
     };
+    return { executor, send };
+  }
+
+  it.each([
+    // 156/1000 of 1920 is 299.52, across the shared edge after delivery.
+    { width: 1920, origin: 0, x: 155, sentX: 298, index: 1 },
+    { width: 1920, origin: 0, x: 156, sentX: 300, index: 2 },
+    { width: 1920, origin: 0, x: 157, sentX: 301, index: 2 },
+    // Rust rounds negative half pixels away from zero on a left-hand display.
+    { width: 1500, origin: -1500, x: 199, sentX: -1202, index: 1 },
+  ])(
+    "binds a Windows slider to the delivered pixel at $origin / $x",
+    async ({ width, origin, x, sentX, index }) => {
+      const { executor, send } = controlHarness(
+        "windows",
+        "norm1000",
+        makeFrameMeta(1, {
+          width,
+          height: 1080,
+          scale: 1,
+          active_display_rect: [origin, 0, width, 1080],
+        }),
+      );
+      const slider = { role: "AXSlider", name: "Value", actions: ["AXPress"] };
+      executor.beginTask();
+      try {
+        const { cmd, landing } = await send(`click ${String(x)} 278`, [
+          { ...slider, n: 1, bounds: [origin + 100, 275, 200, 50] },
+          { ...slider, n: 2, bounds: [origin + 300, 275, 200, 50] },
+        ]);
+        expect(cmd.element).toMatchObject({ index, preserve_point: true });
+        expect(cmd.target).toMatchObject({ x: sentX, y: 300 });
+        expect(landing).toEqual([sentX - origin, 300]);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it("matches the Windows helper's integer center for odd-sized buttons", async () => {
+    const { executor, send } = controlHarness(
+      "windows",
+      "pixels",
+      makeFrameMeta(1),
+    );
+    executor.beginTask();
+    try {
+      const { cmd, landing } = await send("click 200 300", [
+        {
+          n: 1,
+          role: "AXButton",
+          name: "Apply",
+          actions: ["AXPress"],
+          bounds: [100, 275, 201, 51],
+        },
+      ]);
+      expect(cmd.element).toEqual({ table_id: "controls", index: 1 });
+      expect(cmd.target).toMatchObject({ x: 200, y: 300 });
+      expect(landing).toEqual([200, 300]);
+    } finally {
+      await executor.endTask();
+      executor.dispose();
+    }
+  });
+
+  it("preserves intra-control positions and resolves shared boundaries independently of AX order", async () => {
+    const { executor, send } = controlHarness(
+      "macos",
+      "pixels",
+      makeFrameMeta(1),
+    );
     executor.beginTask();
     try {
       const base = {

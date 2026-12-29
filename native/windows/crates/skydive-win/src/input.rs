@@ -1148,6 +1148,19 @@ mod tests {
     }
 
     #[test]
+    fn positional_click_checks_the_rounded_pixel_on_both_sides_of_an_edge() {
+        let left = serde_json::json!({"bounds": [100, 275, 200, 50]});
+        let right = serde_json::json!({"bounds": [300, 275, 200, 50]});
+        let mut cmd = serde_json::json!({"element": {"preserve_point": true},
+            "target": {"x": 299.49, "y": 300.24, "space": "points"}});
+        assert_eq!(element_click_point(&cmd, &left).unwrap().x, 299);
+        assert!(element_click_point(&cmd, &right).is_err());
+        cmd["target"]["x"] = Value::from(299.52);
+        assert!(element_click_point(&cmd, &left).is_err());
+        assert_eq!(element_click_point(&cmd, &right).unwrap().x, 300);
+    }
+
+    #[test]
     fn unverified_release_prevents_new_input_and_blind_cleanup() {
         let held = Held::default();
         {

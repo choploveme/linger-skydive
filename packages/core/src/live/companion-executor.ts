@@ -634,6 +634,11 @@ function frameIndex(
   );
 }
 
+// Match Rust f64::round in the Windows helper, including negative origins.
+function windowsPixel(n: number): number {
+  return n < 0 ? -Math.round(-n) : Math.round(n);
+}
+
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
@@ -4343,8 +4348,10 @@ export class CompanionExecutor implements LiveExecutor {
             !cmd.exactControl &&
             this.#getMode() === "drive" &&
             POSITIONAL_AX_ROLES.has(axMatch.element.role);
-          const cx = preservePoint ? pt.gx : round2(bx + bw / 2);
-          const cy = preservePoint ? pt.gy : round2(by + bh / 2);
+          // Windows center() uses integer division for element bounds.
+          const center = this.#targetOs === "windows" ? Math.floor : round2;
+          const cx = preservePoint ? pt.gx : center(bx + bw / 2);
+          const cy = preservePoint ? pt.gy : center(by + bh / 2);
           const snappedLanding = this.#unprojectGlobalPoint(cx, cy, frame);
           const wireVerb = isDouble ? "double" : "click";
           const wireArgs = isDouble
@@ -4844,14 +4851,15 @@ export class CompanionExecutor implements LiveExecutor {
       gx = Math.min(gx, rx + rw - 1);
       gy = Math.min(gy, ry + rh - 1);
     }
-    gx = round2(gx);
-    gy = round2(gy);
-    // Rectangle extents may end at the display boundary. Pointer targets
-    // cannot. On Windows the final actuator rounds to integer pixels.
+    // Hit testing, delivery and feedback must all use the same pixel.
+    // Keep rectangle extents separate: they may end at the display edge.
+    const quantize =
+      pointer && this.#targetOs === "windows" ? windowsPixel : round2;
+    gx = quantize(gx);
+    gy = quantize(gy);
     if (pointer) {
-      const win = this.#targetOs === "windows";
-      if ((win ? Math.round(gx) : gx) >= rx + rw) gx = rx + rw - 1;
-      if ((win ? Math.round(gy) : gy) >= ry + rh) gy = ry + rh - 1;
+      if (gx >= rx + rw) gx = rx + rw - 1;
+      if (gy >= ry + rh) gy = ry + rh - 1;
     }
     return {
       gx,
