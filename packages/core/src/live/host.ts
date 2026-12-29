@@ -5708,7 +5708,9 @@ export class LiveSkydiveHost extends EventEmitter {
       };
     }
     if (pending && answer === "resume") {
-      text = pending.goal + " | Live user updates: " + text.trim();
+      // Preserve confirmed control names as literals, even when they look like commands.
+      text =
+        pending.goal + " | Live user updates: " + JSON.stringify(text.trim());
     }
     const ownedHandoffToken =
       options.handoffToken ??

@@ -8,7 +8,7 @@ import type {
 } from "../voice/jev-intent.js";
 import { LiveSkydiveHost } from "./host.js";
 import type { LiveSkydiveHostOptions } from "./host/types.js";
-import { askForControl } from "./task-policy.js";
+import { askForControl, goalRequirement } from "./task-policy.js";
 import { VoiceProgress } from "./voice-progress.js";
 
 const score = (choice: VoiceIntent): IntentScore => ({
@@ -657,7 +657,13 @@ describe("Paused click clarification", () => {
       params: { postActionSettleMs: 0, postActionFreshTimeoutMs: 1 },
       liveModel: {
         async *streamFast(messages) {
-          const text = JSON.stringify(messages.at(-1));
+          const content = messages.at(-1)?.content;
+          const text =
+            typeof content === "string"
+              ? content
+              : (content
+                  ?.map((p) => (p.type === "text" ? p.text : ""))
+                  .join(" ") ?? "");
           prompts.push(text);
           fast++;
           if (fast === 1)
@@ -774,7 +780,9 @@ describe("Paused click clarification", () => {
       frame(2);
       client.sendEnvelope("input.text", { source: "voice", text: label });
       await vi.waitFor(() => expect(issued).toEqual(["say", "click"]));
-      expect(prompts[1]).toContain("Live user updates: " + label);
+      expect(prompts[1]).toContain(
+        "Live user updates: " + JSON.stringify(label),
+      );
     },
   );
 
@@ -838,9 +846,38 @@ describe("Paused click clarification", () => {
     expect((await host.runTurn("Save", { fromSpeech: true })).status).toBe(
       "completed",
     );
-    expect(prompts[1]).toContain(goal + " | Live user updates: Save");
+    expect(prompts[1]).toContain(goal + ' | Live user updates: "Save"');
     expect(issued).toEqual(["say", "click"]);
   });
+
+  it.each([
+    "Read-Only Mode",
+    "Check for Updates",
+    "Highlight",
+    "Save Changes",
+    "Close Tab",
+    "Open Settings",
+    "保存草稿",
+  ])(
+    "keeps the click requirement when the confirmed label is %s",
+    async (label) => {
+      const goal = "Click Sav, do not click Cancel";
+      const { host, frame, issued, prompts } = await setup(
+        false,
+        Date.now,
+        [label],
+        "Did you mean " + label + "?",
+        goal,
+      );
+      frame(2);
+      const answer = await host.runTurn(label, { fromSpeech: true });
+      const resumed = goal + " | Live user updates: " + JSON.stringify(label);
+      expect(prompts[1]).toContain(resumed);
+      expect(goalRequirement(resumed)).toBe("click");
+      expect(answer.status).toBe("completed");
+      expect(issued).toEqual(["say", "click"]);
+    },
+  );
 
   it("routes a spoken correction through intent triage while the task is waiting", async () => {
     const classify = vi
@@ -863,7 +900,7 @@ describe("Paused click clarification", () => {
       frame(2);
       const result = await host.runTurn("对，就是 Login", { fromSpeech });
       expect(prompts[1]).toContain(
-        "点击页面上loin。 | Live user updates: 对，就是 Login",
+        '点击页面上loin。 | Live user updates: "对，就是 Login"',
       );
       expect(result.status).toBe("completed");
       expect(issued).toEqual(["say", "click"]);

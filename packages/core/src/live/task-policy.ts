@@ -10,30 +10,22 @@ export type GoalRequirement =
   | "other";
 
 const CLICK =
-  /\b(?:click(?:ing)?|tap)\b|点击|双击|单击|右键|点一下|点开|点选|帮我点|才点|改(?:为|成)?点|^(?:请|麻烦)?点(?:下|这个|那个|[A-Za-z]|[\p{Script=Han}]{1,20}(?:按钮|图标|链接)|[\p{Script=Han}]{2,8}[。！!]?$)/iu;
+  /\b(?:click(?:ing)?|tap)\b|点击|双击|单击|右键|点一下|点开|点选|帮我点|才点|改(?:为|成)?点|^(?:请|麻烦)?点(?:…|\s+\S|下|这个|那个|[A-Za-z]|[\p{Script=Han}]{1,20}(?:按钮|图标|链接)|[\p{Script=Han}]{2,8}[。！!]?$)/iu;
 export const SINGLE_CLICK_INTENT_RE =
   /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|turn\s+(?:on|off)|enable|disable|check\s+(?:the\s+|this\s+|that\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|check\s*box|box|option|toggle))\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|开启|启用|停用|关闭|最小化|最大化|选中|聚焦)/iu;
 
 export const SINGLE_DRAG_INTENT_RE = /\bdrag\b|(?:拖动|拖拽)/iu;
 
-const NEGATIVE_CLICK_INTENT_RE =
-  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:(?:double|right|left)[ -])?(?:click|clicking|tap|tapping|press|pressing|interact|operate|turn(?:\s+(?:on|off))?|toggle|enable|disable|select|choose|open|close|check|uncheck|tick|untick|hit|drag|dismiss|focus|minimize|maximize)\b|(?:不要|别|请勿|切勿|禁止|不用|无需|不准|不可|不能)(?:去|再)?(?:点击|单击|双击|右键|点一下|点按|点选|按下|按|点|操作|执行|开启|打开|启用|停用|关闭|切换|选中|取消勾选|勾选|拖动|拖拽)|(?:不点击|别点|勿点)/iu;
 const NO_CLICK =
-  /\b(?:(?:do\s+not|don['’]t|never|without|avoid|no)\s+(?:\w+[\s-]+){0,2}(?:click(?:ing|s)?|tap(?:ping)?|press(?:ing)?|interact|operate)|cancel\s+(?:the\s+)?click|read[ -]only)\b|(?:不要|不许|禁止|不准|不能|不用|无需|别|切勿|不可|勿|不)(?:再|去|直接|帮我|实际|进行|任何|用鼠标){0,3}(?:点|双击|单击|右键|按|操作|执行)|只读/iu;
-// Keep prohibitions on the requested action and live corrections binding.
-// A control named Read-Only is distinct from a request for read-only access.
+  /\b(?:(?:do\s+not|don['’]t|never|without|avoid|no)\s+(?:\w+[\s-]+){0,2}?(?:click(?:ing|s)?|tap(?:ping)?|press(?:ing)?|interact|operate|turn(?:\s+(?:on|off))?|toggle|enable|disable|select|choose|open|close|check|uncheck|tick|untick|hit|drag|dismiss|focus|minimize|maximize)|cancel\s+(?:the\s+)?click|stop\s+(?:clicking|tapping|pressing|dragging))\b|(?:不要|不许|禁止|不准|不能|不用|无需|别|切勿|不可|勿|不)(?:再|去|直接|帮我|实际|进行|任何|用鼠标){0,3}(?:点(?:击|一下|按|选|开)?|双击|单击|右键|按下?|操作|执行|开启|打开|启用|停用|关闭|切换|选中|取消勾选|勾选|拖动|拖拽)/iu;
+
+// Read-only is a directive at the start of an instruction. Elsewhere it
+// can describe a file or a control (e.g. "Click the Read-only mode tab").
+const READ_ONLY_DIRECTIVE =
+  /(?:^|[,;.!?，。；！？—:：\r\n])\s*(?:(?:please\s+)?read[ -]only\b|(?:请)?只读)/iu;
+
 export function hasPointerVeto(goal: string): boolean {
-  const text = goal
-    .replaceAll("’", "'")
-    .replace(
-      /\b(enable|disable|toggle|click|tap|press|select|choose|check|uncheck|tick|untick|turn\s+(?:on|off))\s+(?:the\s+)?read[ -]only\b(?=(?:\s+(?:mode|button|checkbox|option|toggle|switch))?(?:\s+(?:in|on|under|from)\b|\s*[,;.!—]|$))/giu,
-      "$1 control",
-    )
-    .replace(
-      /(点击|点选|切换|勾选|启用|停用|开启|关闭|选中)\s*只读/gu,
-      "$1控件",
-    );
-  return NEGATIVE_CLICK_INTENT_RE.test(text) || NO_CLICK.test(text);
+  return NO_CLICK.test(goal) || READ_ONLY_DIRECTIVE.test(goal);
 }
 
 // Keep offsets so quoted instructions are inert while original labels can
@@ -87,9 +79,13 @@ const CONDITIONAL =
 const QUESTION =
   /^(?:what|which|why|where|when|how|who|did|does|is|are|explain|describe|tell me about)\b|^(?:请问|为什么|如何|怎么|是否|什么|在哪|解释)|(?:是什么|了吗|在哪里)[？?。]*$/iu;
 
-const CLAUSE_BOUNDARY = /[,;.!?，。；！？—\r\n]+|\s+but\s+/giu;
-const GLOBAL_TARGET =
-  /^(?:it|anything|anywhere|button|icon|this|that|here|任何.*|它|这个)$/iu;
+// Stop a negated span before a spoken replacement even without a comma.
+const NEGATED_ACTION = new RegExp(
+  String.raw`(?:${NO_CLICK.source})(.*?)(?=\s+(?:click|tap)\s+.+\s+instead$|$)`,
+  "iu",
+);
+const CLAUSE_BOUNDARY =
+  /[,;，；—]+|\s+(?:but|then|and)\s+|(?=改(?:为|成)?点)/giu;
 
 function pointerTarget(text: string): string | undefined {
   const syntax = maskQuoted(text);
@@ -106,118 +102,88 @@ function pointerTarget(text: string): string | undefined {
 // A list item such as "Delete" can name a control. Require an object
 // before treating the verb as a fresh action.
 function hasAction(text: string): boolean {
-  if (pointerTarget(text)) return true;
-  const instruction = maskQuoted(text).replace(/^(?:please\s+|请|帮我)/iu, "");
+  const syntax = maskQuoted(text);
+  if (
+    CLICK.test(syntax) ||
+    SINGLE_DRAG_INTENT_RE.test(syntax) ||
+    pointerTarget(text)
+  )
+    return true;
+  const instruction = syntax.replace(
+    /^(?:[^:：]*[:：]\s*)?(?:(?:can|could|would)\s+you\s+)?(?:please\s+|请|帮我)?/iu,
+    "",
+  );
   const verb = OPERATION.exec(instruction);
   return Boolean(verb?.index === 0 && instruction.slice(verb[0].length).trim());
 }
 
-// Keep the task's positive instructions separate from exclusions. A negative
-// clause cannot supply an action, and a named exception does not veto every
-// other target. This analysis never rewrites the request sent to the model.
+// Negated actions are not evidence of an affirmative request. A restriction on
+// a different control stays in the model's goal and prevents new ROI searches.
 function analyzeInstruction(text: string) {
   const masked = maskQuoted(text);
-  const restricted = hasPointerVeto(masked);
-  const excluded = new Set<string>();
-  if (!restricted)
+  const excluded: string[] = [];
+  const blocked = {
+    primary: "",
+    restricted: true,
+    requirement: "read_only" as const,
+    excluded,
+  };
+  if (READ_ONLY_DIRECTIVE.test(masked)) return blocked;
+  if (!NO_CLICK.test(masked))
     return {
       primary: masked,
-      restricted,
+      restricted: false,
       requirement: classifyRequest(masked, false),
       excluded,
     };
 
-  const blocked = {
-    primary: "",
-    restricted,
-    requirement: "read_only" as const,
-    excluded,
-  };
   const positive: string[] = [];
   let conditional = false;
-  let pendingCondition = false;
-  let inExclusion = false;
-  let hasAffirmativeAction = false;
-  for (const clause of splitOutsideQuotes(text, CLAUSE_BOUNDARY)) {
-    const part = clause.trim();
-    if (!part) continue;
-    const syntax = maskQuoted(part);
-    const negative = NEGATIVE_CLICK_INTENT_RE.exec(syntax);
-    const before = part
-      .slice(0, negative?.index)
-      .trim()
-      .replace(/\s+and$/iu, "");
-    const prefix = syntax.slice(0, negative?.index).trim();
-    // A read-only directive applies across clauses and headings.
-    if (hasPointerVeto(prefix)) return blocked;
-    const condition =
-      CONDITIONAL.test(prefix) || /^(?:otherwise|else)\b/iu.test(prefix);
-    conditional ||= condition;
-    const action = hasAction(before);
-    const guardOnly = condition && !action;
-    const continuation: boolean =
-      inExclusion && !negative && !action && !condition;
-    if (before && !guardOnly && !continuation) {
-      positive.push(before);
-      hasAffirmativeAction ||= action;
-    }
-
-    // The "if" can precede a comma, or be in the same clause as the veto.
-    const negativeEnd = negative && negative.index + negative[0].length;
-    const fallback =
-      pendingCondition ||
-      guardOnly ||
-      (negativeEnd !== null && CONDITIONAL.test(syntax.slice(negativeEnd)));
-    conditional ||= fallback;
-    pendingCondition = guardOnly && !negative;
-    inExclusion = continuation || Boolean(negative && !fallback);
-    if (!inExclusion) continue;
-    let targets = part.slice(negativeEnd ?? 0);
-    // Speech transcripts may omit the comma before an explicit redirect.
-    const redirect =
-      /(?:改(?:为|成)?点|\s+(?:click|tap)\s+.+\s+instead$)/iu.exec(
-        maskQuoted(targets),
+  for (const sentence of splitOutsideQuotes(text, /[.!?。！？\r\n]+/gu)) {
+    // A conditional fallback cannot cancel an action in the previous
+    // sentence. A subsequent unconditional prohibition still can.
+    const syntax = maskQuoted(sentence);
+    const guarded = CONDITIONAL.test(syntax) || /\botherwise\b/iu.test(syntax);
+    conditional ||= guarded;
+    for (const part of splitOutsideQuotes(sentence, CLAUSE_BOUNDARY)) {
+      const veto = NEGATED_ACTION.exec(maskQuoted(part));
+      const end = veto ? veto.index + veto[0].length : 0;
+      const action = (
+        veto ? part.slice(0, veto.index) + part.slice(end) : part
+      ).trim();
+      const affirmative = hasAction(action);
+      if (affirmative) positive.push(action);
+      if (guarded || (!veto && (affirmative || !excluded.length))) continue;
+      const names = (
+        veto ? part.slice(end - (veto[1]?.length ?? 0), end) : part
+      ).trim();
+      if (/^(?:anything$|anywhere\b|任何(?:按钮|地方|东西)?$)/iu.test(names))
+        return blocked;
+      if (
+        veto &&
+        !part.slice(end).trim() &&
+        /^(?:it(?: again)?|它)?$/iu.test(names)
+      )
+        positive.length = 0;
+      excluded.push(
+        ...splitOutsideQuotes(names, /\s+(?:and|or)\s+|或者?|和|、/giu)
+          .map(controlLabel)
+          .filter(Boolean),
       );
-    if (redirect && redirect.index > 0) {
-      const replacement = targets.slice(redirect.index).trim();
-      if (hasAction(replacement)) {
-        positive.push(replacement);
-        hasAffirmativeAction = true;
-        inExclusion = false;
-        targets = targets.slice(0, redirect.index);
-      }
-    }
-    for (const target of splitOutsideQuotes(
-      targets,
-      /\s+(?:and|or)\s+|或者?|和|、/giu,
-    )) {
-      const repeated = NEGATIVE_CLICK_INTENT_RE.exec(maskQuoted(target));
-      const name = controlLabel(
-        repeated ? target.slice(repeated.index + repeated[0].length) : target,
-      );
-      if (!name || GLOBAL_TARGET.test(name)) return blocked;
-      excluded.add(name);
     }
   }
-
-  const primary = maskQuoted(positive.join("; "));
-  const requirement = classifyRequest(primary, conditional);
   if (
-    requirement === "other" ||
-    requirement === "read_only" ||
-    !hasAffirmativeAction
+    !positive.length ||
+    positive.some((action) => excluded.includes(pointerTarget(action) ?? ""))
   )
     return blocked;
-  for (const clause of positive) {
-    for (const action of splitOutsideQuotes(
-      clause,
-      /\s+(?:and|then)\s+|然后|再(?=点)/giu,
-    )) {
-      const target = pointerTarget(action);
-      if (target && excluded.has(target)) return blocked;
-    }
-  }
-  return { primary, restricted, requirement, excluded };
+  const primary = maskQuoted(positive.join("; "));
+  return {
+    primary,
+    restricted: true,
+    requirement: classifyRequest(primary, conditional),
+    excluded,
+  };
 }
 
 export function analyzeGoal(raw: string) {
@@ -227,17 +193,25 @@ export function analyzeGoal(raw: string) {
     / \| Live user updates: /gu,
   );
   let current = analyzeInstruction(initial);
-  // The host uses the same marker for a clarification and for live steering.
-  // A bare label refines the request. An action or veto supersedes it.
+  // The host quotes a confirmed control. Only free-form steering can change
+  // the action or withdraw permission for the pending request.
   for (const update of updates) {
     for (const amendment of splitOutsideQuotes(update, / -> /gu)) {
       const value = amendment.trim();
-      const next = analyzeInstruction(value);
-      const confirmed = CONFIRMED_LABEL.exec(value);
-      const label = controlLabel(confirmed?.[1] ?? value);
-      if (current.excluded.has(label)) {
+      const literal = /^"([^"]*)"$/u.exec(value)?.[1];
+      const answer = literal ?? value;
+      const confirmed = CONFIRMED_LABEL.exec(answer);
+      const label = controlLabel(confirmed?.[1] ?? answer);
+      if (
+        current.excluded.includes(label) ||
+        (literal === undefined && CANCEL.test(value))
+      ) {
         current = { ...current, primary: "", requirement: "read_only" };
-      } else if (
+        continue;
+      }
+      if (literal !== undefined) continue;
+      const next = analyzeInstruction(value);
+      if (
         next.requirement === "read_only" ||
         next.requirement === "click" ||
         next.requirement === "conditional" ||

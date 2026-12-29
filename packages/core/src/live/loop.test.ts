@@ -3033,6 +3033,9 @@ describe("Direct request completion evidence", () => {
   it.each([
     "不要点击导出按钮，只告诉我位置",
     "Locate the Export button",
+    'Click Sav, do not click Delete | Live user updates: "Delete"',
+    'Click Sav | Live user updates: "Open Settings" -> do not click',
+    "Click Save if enabled. Do not click anything.",
     "Please don't click Save",
     "Click Save, do not click Cancel or Save",
     "Click Save | Live user updates: do not click",
@@ -3053,6 +3056,8 @@ describe("Direct request completion evidence", () => {
   it.each([
     ["Wait, don't click Save, click Cancel instead", true],
     ["别点保存，改点取消", true],
+    ["Wait, don't click that, click Cancel instead", true],
+    ["不要点击这个，点击取消", true],
     ["Don't click anything", false],
     ["先别点，只告诉我在哪里", false],
   ] as const)(
@@ -3195,6 +3200,9 @@ describe("Direct request completion evidence", () => {
   });
   it.each([
     "Click Submit, do not click anything else",
+    "点击提交，不要点击任何其他按钮",
+    "Click Save, do not accidentally click Cancel",
+    "Click the Read-Only Mode tab",
     "Click Submit, do not click Cancel",
     "Disable Read-Only",
     "Disable Read-Only Mode in Settings",
