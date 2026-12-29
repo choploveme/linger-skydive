@@ -258,6 +258,20 @@ describe("C3A: SkydiveCompanionTransport freeze, Protocol v1.0/v1.1 compat, and 
       },
     });
     expect(v11State.type).toBe("capture.state");
+    const refresh = (frame_gen: number) =>
+      validateCompanionMessage({
+        ...v11State,
+        data: {
+          ...v11State.data,
+          state: "active",
+          reason: "wake_refresh",
+          frame_gen,
+        },
+      });
+    expect(refresh(12).data).toMatchObject({ generation: 3, frame_gen: 12 });
+    for (const invalid of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => refresh(invalid)).toThrow();
+    }
 
     // Also verify a legacy v1.0 companion connected to SkydiveEngine receives v: "1.0" outbound envelopes,
     // does NOT receive capture.power, and host truthfully reports hibernated: false [Round-1 P1-2, P1-3]

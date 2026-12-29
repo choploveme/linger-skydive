@@ -49,6 +49,51 @@ function makeFrame(seq = 1, ts = 1_000): LiveFrame {
 }
 
 describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spec §21.1)", () => {
+  it.each(["click 420 310", "hold_key space 100"])(
+    "does not send %s when its lease expires during the input barrier",
+    async (raw) => {
+      let now = 1000;
+      const leaseManager = new DesktopActuatorLeaseManager({
+        now: () => now,
+        wallClockNow: () => now,
+        enableExpiryTimer: false,
+      });
+      const sent: string[] = [];
+      const executor = new CompanionExecutor({
+        transport: {
+          isClientConnected: true,
+          sendJson(type) {
+            sent.push(type);
+            return true;
+          },
+        },
+        getMode: () => "drive",
+        getSessionId: () => "lease-test",
+        leaseManager,
+        clock: () => now,
+        onBeforePhysicalInput: async () => {
+          const lease = leaseManager.currentSnapshot()!;
+          now += lease.ttlMs + 1;
+          return { allowed: true };
+        },
+      });
+      executor.onFrameMeta(makeFrameMeta());
+      executor.beginTask();
+      try {
+        const result = await executor.execute(
+          parseLiveCommand(raw)!,
+          makeFrame(),
+          new AbortController().signal,
+        );
+        expect(result).toMatchObject({ ok: false, error: "lease_preempted" });
+        expect(sent).not.toContain("computer.commands");
+        expect(executor.hasUnsettledInput("lease-test")).toBe(false);
+      } finally {
+        await executor.endTask();
+      }
+    },
+  );
+
   it("settles mid-flight aborted command via late onCommandResult so a 2nd task acquires the lease without lease_preempted", async () => {
     let clockMs = 5_000;
     const leaseManager = new DesktopActuatorLeaseManager({

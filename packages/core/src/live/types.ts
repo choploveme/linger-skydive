@@ -127,6 +127,8 @@ export interface LiveActionResult {
   ok: boolean;
   /** True when execution was skipped/preempted by burst cap, speech epoch, or visual change. */
   preempted?: boolean;
+  /** Local cancellation before dispatch. Never derived from a companion error. */
+  notDispatched?: true;
   error?: string;
   startedAt: number;
   finishedAt: number;

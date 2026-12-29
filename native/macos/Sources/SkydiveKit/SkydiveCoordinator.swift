@@ -645,9 +645,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.commandExecutor.clickPacing.finish(tab: false)
             _ = self.modifierTracker.releaseIfPermitted()
         }
-        captureManager.onWakeRefresh = { [weak self] generation in
-            self?.emitCaptureState(state: "active", generation: generation, drainedCommands: 0,
-                                   drainedInspects: 0, reason: "wake_refresh")
+        captureManager.captureSessionGuard = { [weak self] in self?.captureSessionGuard() }
+        captureManager.onWakeRefresh = { [weak self] probe in
+            self?.emitCaptureState(state: "active", generation: probe.power, drainedCommands: 0,
+                                   drainedInspects: 0, reason: "wake_refresh", frameGen: probe.generation)
         }
         captureManager.onFrameReady = { [weak self] jpeg, meta, seq in
             guard let self else { return }
@@ -1304,8 +1305,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     private func checkCaptureAfterWake() {
-        guard let session = stateLock.withLock({ sessionId }) else { return }
-        captureManager.checkCaptureAfterWake { [weak self] in
+        guard let ownsSession = captureSessionGuard() else { return }
+        captureManager.checkCaptureAfterWake(ownsSession: ownsSession)
+    }
+
+    private func captureSessionGuard() -> (@Sendable () -> Bool)? {
+        guard let session = stateLock.withLock({ sessionId }) else { return nil }
+        return { [weak self] in
             guard let self else { return false }
             return self.stateLock.withLock {
                 self.isStarted && self.sessionId == session && self.captureEnabledFromSession &&
@@ -4533,7 +4539,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         drainedCommands: Int,
         drainedInspects: Int,
         reason: String?,
-        requestId: String? = nil
+        requestId: String? = nil,
+        frameGen: UInt64? = nil
     ) {
         var payload: [String: JSONValue] = [
             "state": .string(state),
@@ -4541,6 +4548,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             "drained_commands": .int(Int64(max(0, drainedCommands))),
             "drained_inspects": .int(Int64(max(0, drainedInspects))),
         ]
+        if let frameGen {
+            payload["frame_gen"] = .int(Int64(bitPattern: frameGen & 0x7fff_ffff_ffff_ffff))
+        }
         if let reason, !reason.isEmpty {
             payload["reason"] = .string(reason)
         }

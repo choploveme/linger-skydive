@@ -424,6 +424,53 @@ describe("LiveLoop & SlowGear", () => {
       }
     },
   );
+  it("pairs an interrupted Slow reply with a preempted result without speaking", async () => {
+    const clock = new FakeClock();
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    const replies: LiveActionResult[] = [];
+    loop.on((event) => {
+      if (event.type === "command.dispatched" && event.command.verb === "say") {
+        loop.amendActiveTask("change direction");
+      }
+      if (
+        event.type === "command.result" &&
+        event.result.command.verb === "say"
+      ) {
+        replies.push(event.result);
+      }
+    });
+    model.enqueueFast(
+      ['press down\ndone "first"\n'],
+      ['press up\ndone "second"\n'],
+    );
+    model.enqueueSlow({
+      content: JSON.stringify({
+        task_completed: true,
+        should_continue: false,
+        next_action_plan: 'say "stale reply"',
+      }),
+      elapsedMs: 1,
+    });
+    try {
+      await loop.submitTask("move");
+      expect(executor.calls.map((c) => c.command.raw)).toEqual([
+        "press down",
+        "press up",
+      ]);
+      expect(replies).toMatchObject([{ ok: false, preempted: true }]);
+    } finally {
+      await loop.close();
+    }
+  });
+
   it.each(["replace", "ignore", "stop", "budget"] as const)(
     "rechecks a Slow result when a voice decision is still pending (%s)",
     async (scenario) => {

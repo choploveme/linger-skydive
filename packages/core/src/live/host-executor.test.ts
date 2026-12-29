@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { DesktopActuatorLeaseManager } from "../protocol/contracts.js";
 import {
   BINARY_KIND_JPEG,
+  BINARY_KIND_ROI_JPEG,
   BINARY_KIND_TTS_PCM16,
   type AxElementsData,
   type ComputerCommandsData,
@@ -1677,6 +1678,172 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
 });
 
 describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation inspect refresh", () => {
+  it("keeps a late crop from changing the input target or releasing a privacy hold", async () => {
+    const pair = createInMemoryCompanionTransportPair();
+    const host = new LiveSkydiveHost({ transport: pair.hostTransport });
+    await host.start();
+    const companion = pair.createCompanionClient();
+    try {
+      companion.connect();
+      companion.sendEnvelope("auth", {
+        token: host.authToken,
+        protocol_version: 1,
+        protocol_minor: 1,
+        app_version: "test",
+        pid: 9292,
+        capabilities: ["protocol.v1.1"],
+      });
+      const pixels = makeSolidJpeg(80, 45, 50, 70, 120);
+      const sendCrop = (seq: number, timestamp: number, pid: number) => {
+        companion.sendEnvelope("media.frame.meta", {
+          ...makeFrameMeta(seq, {
+            capture_monotonic_ms: timestamp,
+            capture_pid: pid,
+          }),
+          roi_rect: [20, 30, 80, 45],
+          roi_native_1x: true,
+          request_id: "crop-" + seq,
+        });
+        companion.sendBinary(BINARY_KIND_ROI_JPEG, Date.now(), seq, pixels);
+      };
+      companion.sendEnvelope(
+        "media.frame.meta",
+        makeFrameMeta(1, { capture_monotonic_ms: 200, capture_pid: 42 }),
+      );
+      companion.sendBinary(BINARY_KIND_JPEG, Date.now(), 1, pixels);
+      sendCrop(2, 190, 55);
+      expect(host.composition.capturePid).toBe(42);
+      expect(host.frameRing.latestCompleteRoi()).toBeUndefined();
+      companion.sendEnvelope("privacy.suppressed", { active: true });
+      sendCrop(3, 190, 55);
+      sendCrop(4, 210, 55);
+      expect(await host.captureSnapshot({ waitMs: 0 })).toEqual({
+        ok: false,
+        error: "privacy_suppressed",
+      });
+      expect(host.frameRing.latestCompleteRoi()).toBeUndefined();
+      expect(host.executor.latestFrameMeta?.seq).toBe(1);
+      expect(host.composition.capturePid).toBe(42);
+      companion.sendEnvelope("privacy.suppressed", { active: false });
+      sendCrop(5, 220, 42);
+      expect(host.frameRing.latestCompleteRoi()?.seq).toBe(5);
+    } finally {
+      await host.stop("shutdown");
+    }
+  });
+
+  it("keeps the native frame fence across consecutive refreshes and rejects regressing captures before promoting metadata", async () => {
+    const pair = createInMemoryCompanionTransportPair();
+    const host = new LiveSkydiveHost({ transport: pair.hostTransport });
+    await host.start();
+    const companion = pair.createCompanionClient();
+    const send = (
+      seq: number,
+      frame_gen: number,
+      capture_monotonic_ms: number,
+      secure_input = false,
+    ) => {
+      companion.sendEnvelope(
+        "media.frame.meta",
+        makeFrameMeta(seq, {
+          frame_gen,
+          capture_monotonic_ms,
+          secure_input,
+          capture_pid: 400 + seq,
+        }),
+      );
+      companion.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        seq,
+        makeSolidJpeg(80, 45, 50, 70, 120, seq),
+      );
+    };
+    const refresh = (frame_gen: number) =>
+      companion.sendEnvelope("capture.state", {
+        state: "active",
+        generation: 1,
+        frame_gen,
+        reason: "wake_refresh",
+        drained_commands: 0,
+        drained_inspects: 0,
+      });
+    try {
+      companion.connect();
+      companion.sendEnvelope("auth", {
+        token: host.authToken,
+        protocol_version: 1,
+        protocol_minor: 1,
+        app_version: "test",
+        pid: 9292,
+        capabilities: ["protocol.v1.1", "capture.idle_hibernate"],
+      });
+      send(1, 7, 100);
+      refresh(8);
+      refresh(10);
+      refresh(9); // A delayed control message must not lower the fence.
+      send(2, 8, 150);
+      send(3, 9, 170);
+      const ax = (frame_seq: number, target_pid: number) =>
+        companion.sendEnvelope("ax.elements", {
+          frame_seq,
+          target_pid,
+          table_id: "t" + frame_seq,
+          target_bundle_id: "com.apple.calculator",
+          truncated: false,
+          elements: [],
+        });
+      ax(3, 403);
+      expect(host.executor.latestAxElements).toBeUndefined();
+      expect(host.frameStore.latest()).toBeUndefined();
+      expect(host.executor.latestFrameMeta).toBeUndefined();
+      expect(host.frameRing.latestComplete()).toBeUndefined();
+      send(4, 10, 200);
+      expect(host.frameStore.latest()?.frameGen).toBe(10);
+      refresh(10);
+      ax(4, 404);
+      expect(host.executor.latestAxElements?.frame_seq).toBe(4);
+      send(5, 10, 190);
+      ax(5, 404);
+      expect(host.executor.latestAxElements).toBeUndefined();
+      expect(host.frameStore.latest()?.companionSeq).toBe(4);
+      expect(host.executor.latestFrameMeta?.seq).toBe(4);
+      expect(host.composition.capturePid).toBe(404);
+      expect(host.frameRing.latestComplete()?.seq).toBe(4);
+      send(6, 10, 180, true);
+      send(7, 10, 190);
+      expect(await host.captureSnapshot({ waitMs: 0 })).toEqual({
+        ok: false,
+        error: "privacy_suppressed",
+      });
+      send(8, 10, 200);
+      expect(host.frameStore.latest()?.companionSeq).toBe(8);
+      expect(host.executor.latestFrameMeta?.seq).toBe(8);
+      expect(host.composition.capturePid).toBe(408);
+
+      // A protected app clears the image store. Its arrival must still
+      // block the next cached frame from releasing the privacy hold.
+      companion.sendEnvelope(
+        "media.frame.meta",
+        makeFrameMeta(9, {
+          frame_gen: 10,
+          capture_monotonic_ms: 198,
+          capture_bundle_id: "com.apple.Passwords",
+        }),
+      );
+      send(10, 10, 199);
+      expect(await host.captureSnapshot({ waitMs: 0 })).toEqual({
+        ok: false,
+        error: "privacy_suppressed",
+      });
+      expect(host.executor.latestFrameMeta?.seq).toBe(8);
+      send(11, 10, 201);
+      expect(host.frameStore.latest()?.companionSeq).toBe(11);
+    } finally {
+      await host.stop("shutdown");
+    }
+  });
+
   it("discards pre-wake pixels and cancels an in-flight plan before accepting the same static screen again", async () => {
     const { hostTransport, createCompanionClient } =
       createInMemoryCompanionTransportPair();
@@ -3902,7 +4069,9 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
 
     // 5. P2-1 guard: `executeDirectActionLine` resets orphan working state back to `idle` on completion.
     const labelsBeforeDirect = labelStates.length;
-    const directRes = await host.executeDirectActionLine('open_app "Calculator"');
+    const directRes = await host.executeDirectActionLine(
+      'open_app "Calculator"',
+    );
     expect(directRes.ok).toBe(true);
     const directLabels = labelStates.slice(labelsBeforeDirect);
     expect(directLabels.at(-1)?.state).toBe("idle");

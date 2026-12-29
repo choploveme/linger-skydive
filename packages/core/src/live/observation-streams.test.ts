@@ -305,6 +305,9 @@ describe("admitted observations", () => {
     "drag-with-speech-during-join",
     "before-review",
     "before-wait",
+    "eviction",
+    "reset-and-refill",
+    "switch-and-return",
     "invalidated",
   ] as const)(
     "aligns observations and pointer evidence when frames change (%s)",
@@ -340,6 +343,17 @@ describe("admitted observations", () => {
           }
           if (jpeg[0] === 2 && (timing === "during-join" || drag)) add(latest);
           if (jpeg[0] === 2 && timing === "invalidated") store.clear();
+          if (jpeg[0] === 2 && timing === "eviction") {
+            for (let i = 3; i <= 18; i++) add(frame(i));
+          }
+          if (jpeg[0] === 2 && timing === "reset-and-refill") {
+            store.clear();
+            add(latest);
+          }
+          if (jpeg[0] === 2 && timing === "switch-and-return") {
+            store.record(latest, { ...meta(3), capture_pid: 55 });
+            add(frame(4));
+          }
         },
         async *streamFast(messages) {
           fast.push(JSON.stringify(messages.at(-1)));
@@ -396,8 +410,13 @@ describe("admitted observations", () => {
         const result = await loop.submitTask(
           drag ? "Drag the card" : "Click the tab",
         );
-        if (timing === "invalidated") {
+        if (
+          timing === "invalidated" ||
+          timing === "reset-and-refill" ||
+          timing === "switch-and-return"
+        ) {
           expect(result.status).toBe("paused");
+          expect(result.reason).toBe("observation_invalidated");
           expect(bases).toEqual([1]);
           expect(fast).toHaveLength(1);
           expect(slow).toHaveLength(0);
@@ -406,6 +425,15 @@ describe("admitted observations", () => {
         expect(result.status).toBe("completed");
         expect(fast).toHaveLength(2);
         expect(slow).toHaveLength(1);
+        if (timing === "eviction") {
+          expect(joins).toEqual([1, 2, 18]);
+          expect(bases).toEqual([1, 18]);
+          expect(fast[1]).toContain("frame seq=18");
+          expect(fast[1]).toContain("base64,Eg==");
+          expect(fast[1]).not.toContain("Check the red crosshair");
+          expect(slow[0]).toContain("Post-action frame seq=18");
+          return;
+        }
         expect(joins).toEqual(timing === "before-wait" ? [1, 3, 3] : [1, 2, 3]);
         expect(bases).toEqual(timing === "before-review" ? [1, 2] : [1, 3]);
         if (timing !== "before-review") {
@@ -438,6 +466,38 @@ describe("admitted observations", () => {
       }
     },
   );
+
+  it.each([
+    { display_id: 2 },
+    { scale: 2 },
+    { exclusion_epoch: 1 },
+    { interruption_revision: 2 },
+    { frontmost_bundle_id: "other" },
+    { secure_input: true },
+    { frame_gen: 2 },
+  ])("cannot promote a frame across a capture boundary %o", (change) => {
+    const store = new ObservationStore(() => 1100);
+    const initial = frame(1);
+    store.record(initial, meta(1));
+    const revision = store.scopeOf(initial)!;
+    store.record(
+      { ...frame(2), frameGen: change.frame_gen ?? 1 },
+      { ...meta(2), ...change },
+    );
+    expect(store.resolveJoin(initial, revision)).toBeUndefined();
+  });
+
+  it("requires a fresh matching image after eviction", () => {
+    let now = 1100;
+    const store = new ObservationStore(() => now);
+    const initial = frame(1);
+    store.record(initial, meta(1));
+    const revision = store.scopeOf(initial)!;
+    for (let id = 2; id <= 17; id++) store.record(frame(id), meta(id));
+    expect(store.contains(initial)).toBe(false);
+    now += 1600;
+    expect(store.resolveJoin(initial, revision)).toBeUndefined();
+  });
 
   it("only recovers a marker for the current action and capture scope", () => {
     const store = new ObservationStore(() => 1100);
@@ -1059,7 +1119,13 @@ describe("asynchronous vision sampling", () => {
       jpeg: bytes,
       sessionId: "s",
       reason: "action",
-      visionShm: { name: "/sv_in_dedup_1", len: bytes.byteLength, width: 16, height: 16, fmt: "jpeg" },
+      visionShm: {
+        name: "/sv_in_dedup_1",
+        len: bytes.byteLength,
+        width: 16,
+        height: 16,
+        fmt: "jpeg",
+      },
     });
     await vi.advanceTimersByTimeAsync(5);
     expect(preencodeCalls).toBe(1);
@@ -1068,7 +1134,13 @@ describe("asynchronous vision sampling", () => {
       jpeg: new Uint8Array(bytes),
       sessionId: "s",
       reason: "action",
-      visionShm: { name: "/sv_in_dedup_2", len: bytes.byteLength, width: 16, height: 16, fmt: "jpeg" },
+      visionShm: {
+        name: "/sv_in_dedup_2",
+        len: bytes.byteLength,
+        width: 16,
+        height: 16,
+        fmt: "jpeg",
+      },
     });
     await vi.advanceTimersByTimeAsync(5);
     expect(preencodeCalls).toBe(1);
