@@ -75,7 +75,17 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
     expect(cropped?.width).toBe(100);
     expect(cropped?.height).toBe(75);
 
-    // E2E LiveSkydiveHost + in-memory companion BINARY_KIND_ROI_JPEG roundtrip
+    await checkRoiClick(0);
+  });
+
+  it("preflights an older screen after ROI inspection and clicks against the refreshed full frame", async () => {
+    await checkRoiClick(180);
+  });
+
+  async function checkRoiClick(slowDelayMs: number) {
+    // Model elapsed time explicitly. Wall-clock load must not decide whether
+    // the screen is old enough to require a preflight before the click.
+    let now = Date.now();
     const pair = createInMemoryCompanionTransportPair({
       endpoint: "in-memory://track7-roi-zoom",
     });
@@ -85,6 +95,7 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
 
     const host = new LiveSkydiveHost({
       transport: pair.hostTransport,
+      nowMs: () => now,
       storagePath: ":memory:",
       settings: { mode: "drive", coordinateSpace: "norm1000" },
       params: { postActionSettleMs: 0, postActionFreshTimeoutMs: 25 },
@@ -111,6 +122,7 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
             };
           }
           if (slowCalls === 2) {
+            now += slowDelayMs;
             const lastUser = [...messages]
               .reverse()
               .find((m) => m.role === "user");
@@ -153,10 +165,11 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
     const screenJpeg = createTestJpeg(320, 180, 11);
     let nextSeq = 1;
 
-    const pushScreenFrame = (): number => {
+    const pushScreenFrame = (requestId?: string): number => {
       const seq = nextSeq++;
       companion.sendEnvelope("media.frame.meta", {
         seq,
+        request_id: requestId,
         frame_gen: 1,
         display_id: 1,
         width: 1920,
@@ -177,13 +190,20 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
         cursor: { x: 100, y: 100 },
         capture_monotonic_ms: seq * 100,
       });
-      companion.sendBinary(BINARY_KIND_JPEG, Date.now(), seq, screenJpeg);
+      companion.sendBinary(BINARY_KIND_JPEG, now, seq, screenJpeg);
       return seq;
     };
 
+    let preflightSeq: number | undefined;
     companion.on("message", (msg: HostToCompanionMessage) => {
       if (msg.type === "computer.inspect.request") {
         inspectRequests.push(msg.data as unknown as Record<string, unknown>);
+        if (msg.data.tier === "standard") {
+          queueMicrotask(() => {
+            preflightSeq = pushScreenFrame(msg.data.request_id);
+          });
+          return;
+        }
         const roiSeq = nextSeq++;
         queueMicrotask(() => {
           companion.sendEnvelope("media.frame.meta", {
@@ -211,12 +231,7 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
             roi_rect: msg.data.rect,
             request_id: msg.data.request_id,
           });
-          companion.sendBinary(
-            BINARY_KIND_ROI_JPEG,
-            Date.now(),
-            roiSeq,
-            roiJpeg,
-          );
+          companion.sendBinary(BINARY_KIND_ROI_JPEG, now, roiSeq, roiJpeg);
         });
       } else if (msg.type === "computer.commands") {
         dispatchedCommands.push(msg.data);
@@ -250,18 +265,27 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
     });
     const fullScreenSeq = pushScreenFrame();
 
-    const turnRes = await host.runTurn("点击 4K 工具栏里的小图标");
-    expect(turnRes.ok).toBe(true);
-    expect(inspectRequests).toHaveLength(1);
-    expect(inspectRequests[0]?.tier).toBe("inspect");
-    expect(inspectRequests[0]?.rect).toEqual([768, 216, 192, 108]);
-    expect(sawRoiImageInSlow).toBe(true);
-    // Subsequent click MUST reference the full-screen snapshot `fullScreenSeq` (seq 1), NOT the ROI seq (seq 2)!
-    expect(dispatchedCommands).toHaveLength(1);
-    expect(dispatchedCommands[0]?.frame_seq).toBe(fullScreenSeq);
-
-    await host.stop();
-  });
+    try {
+      const turnRes = await host.runTurn("点击 4K 工具栏里的小图标");
+      expect(turnRes.ok).toBe(true);
+      expect(inspectRequests).toHaveLength(slowDelayMs === 0 ? 1 : 2);
+      expect(inspectRequests[0]?.tier).toBe("inspect");
+      expect(inspectRequests[0]?.rect).toEqual([768, 216, 192, 108]);
+      expect(sawRoiImageInSlow).toBe(true);
+      if (slowDelayMs > 0) {
+        expect(inspectRequests[1]?.tier).toBe("standard");
+        expect(inspectRequests[1]?.request_id).toMatch(/^preflight-/);
+        expect(preflightSeq).toBe(3);
+      }
+      // The intervening crop (seq 2) must never become the click target.
+      expect(dispatchedCommands).toHaveLength(1);
+      expect(dispatchedCommands[0]?.frame_seq).toBe(
+        preflightSeq ?? fullScreenSeq,
+      );
+    } finally {
+      await host.stop();
+    }
+  }
 
   it("segments burst-and-settle keyframes cleanly via SettledMotionTracker (<= 8 frames)", () => {
     let currentLuma = new Uint8Array(64 * 36).fill(20);
