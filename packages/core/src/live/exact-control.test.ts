@@ -24,6 +24,7 @@ const images = [60, 180, 120].map(
 
 interface Scene {
   demand?: boolean;
+  revisionOnly?: boolean;
   checkTemporaryMode?: boolean;
   wrongRequest?: boolean;
   disableDemand?: boolean;
@@ -130,6 +131,7 @@ async function runScene(scene: Scene = {}) {
   try {
     const client = createCompanionClient();
     const count = scene.count ?? 2;
+    const revisions = scene.demand || scene.revisionOnly;
     const permissions = (granted: boolean) =>
       client.sendEnvelope("permissions.status", {
         microphone: "granted",
@@ -248,7 +250,7 @@ async function runScene(scene: Scene = {}) {
             ...(id ? { request_id: id } : {}),
             table_id: "t" + seq,
             frame_seq: seq,
-            ...(scene.demand
+            ...(revisions
               ? {
                   scan: {
                     id: seq,
@@ -274,7 +276,8 @@ async function runScene(scene: Scene = {}) {
               : {}),
             ...scene.ax,
           });
-        if (scene.demand && !scene.disableDemand) publishers.set(seq, publish);
+        if (scene.demand && !scene.disableDemand && scene.mode !== "guide")
+          publishers.set(seq, publish);
         else if (scene.lateAx && seq === 2) setTimeout(publish, 20);
         else publish();
       }
@@ -351,7 +354,8 @@ async function runScene(scene: Scene = {}) {
       capabilities: [
         "protocol.v1.1",
         "lease.actuator_epoch",
-        ...(scene.demand ? ["ax_revision_v1", "ax_on_demand_v1"] : []),
+        ...(revisions ? ["ax_revision_v1"] : []),
+        ...(scene.demand ? ["ax_on_demand_v1"] : []),
       ],
     });
     if (!scene.noPermissions) permissions(true);
@@ -491,6 +495,44 @@ describe("macOS demand-driven AX", () => {
         expect(result.lookups).toEqual(lookups);
         expect(result.fast).toBe(0);
         expect(result.turn.status).toBe("completed");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each([
+    { mode: "drive", revisionOnly: false, hint: false },
+    { mode: "drive", revisionOnly: true, hint: true },
+    { mode: "guide", revisionOnly: false, hint: true },
+  ] as const)(
+    "gates Fast hints on negotiated delivery in $mode (revisionOnly=$revisionOnly)",
+    async ({ mode, revisionOnly, hint }) => {
+      vi.stubEnv("SKYDIVE_AX_ON_DEMAND", undefined);
+      vi.stubEnv("SKYDIVE_FAST_AX_HINTS", undefined);
+      try {
+        const result = await runScene({
+          mode,
+          revisionOnly,
+          demand: !revisionOnly,
+          useHostDefaults: true,
+          goal: "Click Other",
+          extra: {
+            role: "AXTextField",
+            name: "Search",
+            actions: [],
+            is_focused_editable: true,
+          },
+        });
+        // An exact-control miss must reach Fast with a real, accepted AX table.
+        expect(result.lookups).toEqual(hint ? [] : [1]);
+        expect(result.observations?.axScans).toBe(1);
+        expect(result.fast).toBeGreaterThan(0);
+        expect(
+          result.requests[0]?.includes(
+            "[AX hints, verify visually] editable focused",
+          ),
+        ).toBe(hint);
       } finally {
         vi.unstubAllEnvs();
       }

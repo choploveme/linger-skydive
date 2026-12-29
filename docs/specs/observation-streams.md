@@ -78,13 +78,17 @@ image. Legacy peers use host timing and an explicit stale warning.
 ## Accessibility on macOS
 
 The latest approved capture anchors the target and window permissions.
-The default policy negotiates `ax_revision_v1` when available and keeps
-frame-driven scans. Observer events can invalidate and refresh a
+Foreground drive defaults to on-demand AX when both `ax_revision_v1` and
+`ax_on_demand_v1` are negotiated. Non-drive modes, legacy peers and hosts
+started with `SKYDIVE_AX_ON_DEMAND=0` keep frame-driven scans.
+
+With frame-driven delivery, observer events can invalidate and refresh a
 foreground tree while the image stays unchanged. Value events coalesce over
 40 ms. Event-driven rescans respect a 450 ms cooldown. A forced scan can
-preempt a delayed scan. While the task or microphone is active, a missed
-notification check becomes due after 2 s with full subscription coverage
-or 500 ms otherwise.
+preempt a delayed scan. With revision support, an active turn or pending
+submission triggers a missed-notification check after 2 s with full
+subscription coverage or 500 ms otherwise.
+
 Scans run serially, with one pending wakeup. An event during a scan invalidates
 its result.
 
