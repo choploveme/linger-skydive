@@ -1,6 +1,7 @@
 import Carbon
 import CoreGraphics
 import Foundation
+import os
 
 public enum PrivacySuppressionReason: String, Equatable, Sendable {
     case protectedApp = "protected_app"
@@ -100,8 +101,53 @@ public final class PrivacyPolicy: @unchecked Sendable {
         return session["CGSSessionScreenIsLocked"] as? Bool == true
     }
 
-    static func desktopUnavailable() -> Bool {
-        unavailable(CGSessionCopyCurrentDictionary() as? [String: Any])
+    private struct DesktopAvailabilityCache: Sendable {
+        var unavailable: Bool = false
+        var sampledAtMonotonicMs: Double = 0
+        var valid: Bool = false
+        var generation: UInt64 = 0
+    }
+
+    private static let desktopAvailabilityCacheLock = OSAllocatedUnfairLock(initialState: DesktopAvailabilityCache())
+    private static let desktopAvailabilityCacheTTLMs: Double = 500.0
+
+    /// Invalidates the cached `CGSessionCopyCurrentDictionary()` result immediately on
+    /// screen lock/unlock or fast-user-switch notifications so privacy checks stay 0 ms accurate
+    /// without hammering WindowServer at 50 Hz from the audio tap.
+    static func invalidateDesktopAvailabilityCache() {
+        desktopAvailabilityCacheLock.withLock { state in
+            state.valid = false
+            state.sampledAtMonotonicMs = 0
+            state.generation &+= 1
+        }
+    }
+
+    static func desktopUnavailable(
+        nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000.0,
+        query: () -> Bool = { unavailable(CGSessionCopyCurrentDictionary() as? [String: Any]) }
+    ) -> Bool {
+        let (cached, gen) = desktopAvailabilityCacheLock.withLock { state -> (Bool?, UInt64) in
+            if state.valid, nowMs >= state.sampledAtMonotonicMs,
+               (nowMs - state.sampledAtMonotonicMs) < desktopAvailabilityCacheTTLMs {
+                return (state.unavailable, state.generation)
+            }
+            return (nil, state.generation)
+        }
+        if let cached {
+            return cached
+        }
+        let fresh = query()
+        desktopAvailabilityCacheLock.withLock { state in
+            guard state.generation == gen else { return }
+            if state.valid {
+                if nowMs < state.sampledAtMonotonicMs { return }
+                if nowMs == state.sampledAtMonotonicMs && state.unavailable && !fresh { return }
+            }
+            state.unavailable = fresh
+            state.sampledAtMonotonicMs = nowMs
+            state.valid = true
+        }
+        return fresh
     }
 }
 

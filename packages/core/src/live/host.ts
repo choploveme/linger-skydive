@@ -254,6 +254,8 @@ interface ActiveTurnCollector {
   stepCount: number;
   hasStatefulBrowserMutations: boolean;
   touchedProtectedSurface: boolean;
+  sawHumanVerificationChallenge: boolean;
+  lastChallengeUserReply?: string | undefined;
   lastFrontmostApp?: string;
   lastFrontmostBundleId?: string;
   doneSummary?: string;
@@ -264,6 +266,9 @@ interface ActiveTurnCollector {
   completionTokens: number;
   usageReported: boolean;
 }
+
+const HUMAN_VERIFICATION_OR_CAPTCHA_RE =
+  /(?:cloudflare|captcha|recaptcha|hcaptcha|turnstile|人机验证|安全校验|图形验证|滑块验证|手动验证|verify\s+you\s+are\s+human|human\s+verification|manual\s+verification|two-factor|\b2fa\b)/i;
 
 function defaultTargetOs(): LiveMetricsTargetOs {
   if (process.platform === "win32") return "windows";
@@ -4923,6 +4928,7 @@ export class LiveSkydiveHost extends EventEmitter {
     hasHighConfidenceAxHit(
       cmd: LiveCommand,
       frame: LiveFrame | undefined,
+      targetGoal?: string,
     ): boolean;
   } {
     const ext = baseExecutor as LiveExecutor & {
@@ -4932,6 +4938,7 @@ export class LiveSkydiveHost extends EventEmitter {
       hasHighConfidenceAxHit?: (
         cmd: LiveCommand,
         frame: LiveFrame | undefined,
+        targetGoal?: string,
       ) => boolean;
     };
     return {
@@ -4947,9 +4954,10 @@ export class LiveSkydiveHost extends EventEmitter {
       hasHighConfidenceAxHit: (
         cmd: LiveCommand,
         frame: LiveFrame | undefined,
+        targetGoal?: string,
       ): boolean =>
         typeof ext.hasHighConfidenceAxHit === "function"
-          ? ext.hasHighConfidenceAxHit(cmd, frame)
+          ? ext.hasHighConfidenceAxHit(cmd, frame, targetGoal)
           : false,
       freezeActionBasis: (frame) => baseExecutor.freezeActionBasis?.(frame),
       discardLocalCommand: (command) =>
@@ -5897,6 +5905,7 @@ export class LiveSkydiveHost extends EventEmitter {
         stepCount: 0,
         hasStatefulBrowserMutations: false,
         touchedProtectedSurface: false,
+        sawHumanVerificationChallenge: false,
         promptTokens: 0,
         cachedTokens: 0,
         completionTokens: 0,
@@ -5976,6 +5985,7 @@ export class LiveSkydiveHost extends EventEmitter {
         latestFrame?.secureInput !== true &&
         latestMeta?.secure_input !== true &&
         !onProtectedSurface &&
+        !collector.sawHumanVerificationChallenge &&
         !completedEvent.hadActiveMotion &&
         !isExplicitRepeatRequest(trustedFallbackGoal) &&
         isDelegationGoalSafe(trustedFallbackGoal) &&
@@ -6243,20 +6253,30 @@ export class LiveSkydiveHost extends EventEmitter {
         completedEvent.status === "superseded"
           ? (completedEvent.reason ?? completedEvent.status)
           : undefined;
+      const humanVerificationPaused =
+        completedEvent.status === "stuck" &&
+        collector.sawHumanVerificationChallenge &&
+        !cancelledReason;
+      const effectiveStatus = humanVerificationPaused
+        ? "paused"
+        : completedEvent.status;
       const errorCode =
-        !ok && hasUnrecoveredCommandFailure ? "command_failed" : undefined;
-      const error = !ok
-        ? (completedEvent.reason ??
-          (hasUnrecoveredCommandFailure
-            ? "command_failed"
-            : completedEvent.status))
-        : undefined;
+        !ok && !humanVerificationPaused && hasUnrecoveredCommandFailure
+          ? "command_failed"
+          : undefined;
+      const error =
+        !ok && !humanVerificationPaused
+          ? (completedEvent.reason ??
+            (hasUnrecoveredCommandFailure
+              ? "command_failed"
+              : completedEvent.status))
+          : undefined;
 
       if (
         !ok &&
         error &&
         !cancelledReason &&
-        completedEvent.status !== "paused"
+        effectiveStatus !== "paused"
       ) {
         this.#lastError = error;
         if (this.#server.isClientConnected && !this.#retiring) {
@@ -6266,7 +6286,7 @@ export class LiveSkydiveHost extends EventEmitter {
             label,
           });
         }
-      } else if (ok || completedEvent.status === "paused") {
+      } else if (ok || effectiveStatus === "paused") {
         this.#lastError = undefined;
       }
 
@@ -6301,6 +6321,30 @@ export class LiveSkydiveHost extends EventEmitter {
           text: takeoverNotice,
           speak: false,
         });
+      } else if (
+        humanVerificationPaused &&
+        collector.replies.length === 0 &&
+        !this.#privacyHoldActive &&
+        this.#server.isClientConnected &&
+        !this.#retiring
+      ) {
+        const challengeNotice =
+          collector.lastChallengeUserReply &&
+          collector.lastChallengeUserReply.length > 0
+            ? collector.lastChallengeUserReply
+            : /[\u4e00-\u9fff]/.test(text)
+              ? "检测到页面人机验证，请你在当前屏幕上手动完成验证。"
+              : "Human verification detected on screen. Please complete it manually.";
+        this.#dispatchSay(
+          challengeNotice,
+          this.#settings.spokenRepliesEnabled &&
+            this.#voice.voiceMode !== "xai-live" &&
+            (source === "voice"
+              ? this.#voice.voiceMode !== "off" ||
+                Boolean(this.#voice.ttsAdapter)
+              : Boolean(this.#voice.ttsAdapter)),
+          true,
+        );
       }
 
       if (memoryTurn && this.#memory) {
@@ -6340,7 +6384,7 @@ export class LiveSkydiveHost extends EventEmitter {
       const result: LiveHostTurnResult = {
         turnId,
         ok,
-        status: completedEvent.status,
+        status: effectiveStatus,
         ...(collector.doneSummary !== undefined
           ? { doneSummary: collector.doneSummary }
           : {}),
@@ -6461,6 +6505,28 @@ export class LiveSkydiveHost extends EventEmitter {
               col.promptTokens += event.usage.promptTokens;
               col.completionTokens += event.usage.completionTokens;
               col.cachedTokens += event.usage.cachedTokens ?? 0;
+            }
+          }
+          break;
+        }
+
+        case "slow_decision": {
+          const col = this.#activeCollectors.get(event.taskId);
+          if (col) {
+            const reply = event.decision.userReply?.trim();
+            const combined = `${event.decision.nextActionPlan ?? ""} ${reply ?? ""}`;
+            const mentionsChallenge =
+              HUMAN_VERIFICATION_OR_CAPTCHA_RE.test(combined);
+            if (mentionsChallenge) {
+              col.sawHumanVerificationChallenge = true;
+              col.lastChallengeUserReply =
+                reply && reply.length > 0 ? reply : undefined;
+            } else if (
+              event.decision.progressMade === true &&
+              event.decision.stuck !== true
+            ) {
+              col.sawHumanVerificationChallenge = false;
+              col.lastChallengeUserReply = undefined;
             }
           }
           break;

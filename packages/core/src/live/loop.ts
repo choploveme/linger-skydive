@@ -208,6 +208,7 @@ export interface LiveLoopOptions {
   readonly hasHighConfidenceAxHit?: (
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
+    targetGoal?: string,
   ) => boolean;
   /** Optional shared per-task and UTC-daily token budget guard. */
   readonly tokenBudgetGuard?: TokenBudgetGuard;
@@ -506,6 +507,59 @@ function matchInstantClear(text: string): LiveCommand | undefined {
   return matchInstantLiveClear(text);
 }
 
+const CANVAS_DRAWING_APP_RE =
+  /(?:freeform|无边记|figma|excalidraw|sketch|photoshop|illustrator|procreate|\bpaint\b|paintbrush|tldraw|miro|whiteboard|canva|krita|gimp|pixelmator|affinity|preview|预览|keynote|powerpoint|onenote|goodnotes|notability|concepts|画图|画板|白板)/i;
+
+const CANVAS_DRAWING_GOAL_RE =
+  /(?:画板|白板|涂鸦|手绘|canvas|freeform|figma|excalidraw|sketchpad|draw (?:a |an )?(?:circle|ellipse) (?:in|on|inside))/i;
+
+const SCREEN_ANNOTATION_SHAPE_GOAL_RE =
+  /(?:圈出|圈一下|圈出来|再圈|画个?红圈|标出|标注|框出|框一下|红圈|\bcircle (?:the|that|this|it|where)\b|\bhighlight (?:the|that|this)\b|\boutline (?:the|that|this)\b|\bannotate\b)/i;
+
+function isCanvasDrawingSurface(
+  frontmostApp: string | undefined,
+  targetGoal: string | undefined,
+): boolean {
+  if (frontmostApp && CANVAS_DRAWING_APP_RE.test(frontmostApp)) return true;
+  if (targetGoal && CANVAS_DRAWING_GOAL_RE.test(targetGoal)) return true;
+  return false;
+}
+
+function isScreenAnnotationShapeGoal(targetGoal: string | undefined): boolean {
+  if (!targetGoal) return false;
+  if (CANVAS_DRAWING_GOAL_RE.test(targetGoal)) return false;
+  return SCREEN_ANNOTATION_SHAPE_GOAL_RE.test(targetGoal);
+}
+
+function promoteBareAnnotationShape(
+  cmd: LiveCommand,
+  mode: SkydiveMode,
+  frontmostApp: string | undefined,
+  targetGoal: string | undefined,
+): LiveCommand {
+  if (
+    cmd.kind !== "gui" ||
+    (cmd.verb !== "circle" && cmd.verb !== "ellipse")
+  ) {
+    return cmd;
+  }
+  const shouldPromote =
+    mode === "guide" ||
+    (isScreenAnnotationShapeGoal(targetGoal) &&
+      !isCanvasDrawingSurface(frontmostApp, targetGoal));
+  if (!shouldPromote) return cmd;
+  return {
+    ...cmd,
+    kind: "overlay",
+    args: {
+      ...cmd.args,
+      color: cmd.args.color ?? "coral",
+      width: cmd.args.width ?? 5,
+      ttlMs: cmd.args.ttlMs ?? 10_000,
+    },
+  };
+}
+
 function extractLeadingSayCommand(plan: string): LiveCommand | undefined {
   const firstLine = plan
     .split(/\r?\n/)
@@ -633,7 +687,11 @@ export class LiveLoop {
     | undefined;
   readonly #inspectRoi: LiveRoiInspector | undefined;
   readonly #customHasHighConfidenceAxHit:
-    | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
+    | ((
+        cmd: LiveCommand,
+        frame: LiveFrame | undefined,
+        targetGoal?: string,
+      ) => boolean)
     | undefined;
 
   #maxModelLenChecked = false;
@@ -2723,6 +2781,7 @@ export class LiveLoop {
     let realtimePrematureDoneNudges = 0;
     // Cross-burst progress-renewed stall budget (never blindly wiped on SlowGear `keep_running`).
     let consecutiveStalledBursts = 0;
+    let consecutivePlannedWaitReflects = 0;
     let postRoiZoomMisses = 0;
     let awaitingSlowRoiVerification = false;
     let slowReflectionCount = 0;
@@ -2848,6 +2907,7 @@ export class LiveLoop {
         nearClickWindow.clear();
         consecutiveStaticNoProgressGuiSteps = 0;
         consecutiveStalledBursts = 0;
+        consecutivePlannedWaitReflects = 0;
         postRoiZoomMisses = 0;
         awaitingSlowRoiVerification = false;
         lastStuckSignal = undefined;
@@ -4866,8 +4926,22 @@ export class LiveLoop {
         };
       }
 
+      const slowPlannedWaitWithProgress =
+        slowRes.decision.progressMade === true &&
+        slowRes.decision.stuck !== true &&
+        effectiveBurstStallSignal === undefined &&
+        !burstHadGuiAttempt &&
+        /^\s*(?:1\)\s*)?wait\b/i.test(slowRes.decision.nextActionPlan) &&
+        consecutivePlannedWaitReflects < 4;
+      if (slowPlannedWaitWithProgress) {
+        consecutivePlannedWaitReflects += 1;
+      } else {
+        consecutivePlannedWaitReflects = 0;
+      }
+
       const burstStalled =
         !realtimeStallExcluded &&
+        !slowPlannedWaitWithProgress &&
         (effectiveBurstStallSignal !== undefined ||
           slowRes.decision.stuck === true ||
           slowRes.decision.progressMade === false ||
@@ -5480,7 +5554,12 @@ export class LiveLoop {
           scheduleTerminalStreamAbort?.();
           break;
         }
-        let effectiveCmd = cmd;
+        let effectiveCmd = promoteBareAnnotationShape(
+          cmd,
+          this.#getMode(),
+          input.executionFrame?.frontmostApp,
+          input.targetGoal,
+        );
         const executorHasHeldInput =
           (this.#executor as { hasHeldInput?: boolean }).hasHeldInput === true;
         const hasMotionContext =
@@ -5495,7 +5574,11 @@ export class LiveLoop {
           queue.some(
             (c) => c.kind === "gui" || MOTION_OR_DRAG_VERBS.has(c.verb),
           );
-        const axHit = this.#hasHighConfidenceAxHit(cmd, input.executionFrame);
+        const axHit = this.#hasHighConfidenceAxHit(
+          effectiveCmd,
+          input.executionFrame,
+          input.targetGoal,
+        );
         if (
           !input.skipAuto4KRoiZoom &&
           !roiZoomUsedInStep &&
@@ -6300,18 +6383,20 @@ export class LiveLoop {
   #hasHighConfidenceAxHit(
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
+    targetGoal?: string,
   ): boolean {
     if (this.#customHasHighConfidenceAxHit) {
-      return this.#customHasHighConfidenceAxHit(cmd, frame);
+      return this.#customHasHighConfidenceAxHit(cmd, frame, targetGoal);
     }
     const candidate = this.#executor as {
       hasHighConfidenceAxHit?: (
         cmd: LiveCommand,
         frame: LiveFrame | undefined,
+        targetGoal?: string,
       ) => boolean;
     };
     if (typeof candidate.hasHighConfidenceAxHit === "function") {
-      return candidate.hasHighConfidenceAxHit(cmd, frame);
+      return candidate.hasHighConfidenceAxHit(cmd, frame, targetGoal);
     }
     return false;
   }

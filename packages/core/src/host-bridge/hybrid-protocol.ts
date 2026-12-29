@@ -398,14 +398,17 @@ const NEGATION_OR_CANCEL_RE =
 const STATUS_QUERY_RE =
   /(?:怎么样了|进度|状态|在干嘛|干什么|好了没|完成了吗|跑完没)|\b(?:status|progress|what is .{0,30} doing|how is .{0,30} going|is .{0,30} done)\b/i;
 
+const META_QUESTION_RE =
+  /(?:为什么|为何|啥意思|什么意思|是什么|理解.{0,12}吗|懂.{0,12}吗|怎么用|是不是|有没有用|没有用.{0,24}吗)|\b(?:why did you|what is (?:a )?background|do you understand background|how does background|are you using browser[\s-]?use)\b/i;
+
 const EXPLICIT_BG_ZH_RE =
-  /(?:在后台|放到后台|丢到后台|交给后台|后台帮我|后台去|后台运行|后台执行|后台查|后台搜|后台整理|后台打开)/;
+  /(?:在后台|放到后台|丢到后台|交给后台|后台帮我|后台去|后台运行|后台执行|后台查|后台搜|后台整理|后台打开|后台模式|(?:用|开|开启|打开)后台(?!(?:管理|系统|页面|看板|界面|订单|数据|中心|配置|设置|网站|网址))|切到后台|切换后台|切换到后台|用\s*browser[\s-]?use)/i;
 
 const EXPLICIT_BG_EN_RE =
-  /\b(?:in the background|run\b.{0,40}\bin background|delegate\b.{0,40}\bto (?:the )?background|background task)\b/i;
+  /\b(?:in the background|background mode|switch to background|run\b.{0,40}\bin background|delegate\b.{0,40}\bto (?:the )?background|use browser[\s-]?use|background task)\b/i;
 
 const BROWSER_HINT_RE =
-  /(?:网页|浏览器|网站|网址|搜索|查一下|资料|github|docs|https?:\/\/|browser|webpage|website|tab|search the web|google)/i;
+  /(?:网页|浏览器|网站|网址|搜索|搜一下|查一下|查资料|资料|上网|github|docs|https?:\/\/|browser|webpage|website|tab|search the web|google)/i;
 
 const CUA_HINT_RE =
   /(?:桌面应用|客户端|窗口|wechat|微信|飞书|钉钉|excel|word|finder|notes|备忘录|app\b|desktop app)/i;
@@ -436,6 +439,7 @@ export function detectExplicitBackgroundDelegationIntent(
   if (HARD_DENY_DELEGATION_RE.test(trimmed)) return undefined;
   if (NEGATION_OR_CANCEL_RE.test(trimmed)) return undefined;
   if (STATUS_QUERY_RE.test(trimmed)) return undefined;
+  if (META_QUESTION_RE.test(trimmed)) return undefined;
   if (!EXPLICIT_BG_ZH_RE.test(trimmed) && !EXPLICIT_BG_EN_RE.test(trimmed)) {
     return undefined;
   }
