@@ -43,7 +43,7 @@ interface Scene {
   meta?: Partial<MediaFrameMetaData>;
   noAx?: boolean;
   arrival?: "matching" | "other" | "different-action" | "after-inspect";
-  post?: "unchanged" | "missing" | "replaced" | "nack";
+  post?: "unchanged" | "missing" | "replaced" | "nack" | "stale-nack";
   interrupt?:
     | "stop"
     | "changed"
@@ -54,6 +54,20 @@ interface Scene {
     | "speech";
   mode?: "drive" | "guide";
   noPermissions?: boolean;
+  beforeInput?:
+    | "amend"
+    | "live"
+    | "amend-revoked"
+    | "denied"
+    | "frame"
+    | "table"
+    | "privacy"
+    | "permission"
+    | "speech"
+    | "pause"
+    | "timeout"
+    | "invalidate";
+  displayMismatch?: boolean;
   modelClick?: boolean;
 }
 
@@ -63,8 +77,10 @@ async function runScene(scene: Scene = {}) {
   const { hostTransport, createCompanionClient } =
     createInMemoryCompanionTransportPair();
   const sent: ComputerCommandsData[] = [];
-  const requests: number[] = [];
+  const lookups: number[] = [];
   const publishers = new Map<number, (id?: string) => void>();
+  const requests: string[] = [];
+  const events: string[] = [];
   let fast = 0,
     slow = 0;
   let start = 0,
@@ -85,7 +101,8 @@ async function runScene(scene: Scene = {}) {
       macosAxOnDemand: !!scene.demand && !scene.disableDemand,
     },
     liveModel: {
-      async *streamFast() {
+      async *streamFast(messages) {
+        requests.push(JSON.stringify(messages));
         fast++;
         yield scene.modelClick && fast === 1
           ? "click 500 80\n"
@@ -264,7 +281,7 @@ async function runScene(scene: Scene = {}) {
         m.data.ax_frame_seq !== undefined
       ) {
         const seq = m.data.ax_frame_seq;
-        requests.push(seq);
+        lookups.push(seq);
         if (scene.demand)
           queueMicrotask(() =>
             publishers.get(seq)?.(
@@ -287,11 +304,14 @@ async function runScene(scene: Scene = {}) {
       wireMs ??= performance.now() - start;
       sent.push(m.data);
       queueMicrotask(() => {
-        if (scene.post === "nack") {
+        if (scene.post === "nack" || scene.post === "stale-nack") {
           client.sendEnvelope("computer.command.results", {
             cmd_id: m.data.cmd_id,
             ok: false,
-            error: "unknown_element_ref",
+            error:
+              scene.post === "stale-nack"
+                ? "stale_control_target"
+                : "unknown_element_ref",
             code: "unknown_element_ref",
           });
           return;
@@ -331,10 +351,76 @@ async function runScene(scene: Scene = {}) {
       ],
     });
     if (!scene.noPermissions) permissions(true);
+    if (scene.beforeInput) {
+      host.setBeforePhysicalInputHook(async () => {
+        await Promise.resolve();
+        switch (scene.beforeInput) {
+          case "amend":
+            host.loop.amendActiveTask("改成另外一个");
+            break;
+          case "live":
+            host.loop.pushLive({ speech: "改成另外一个" });
+            break;
+          case "amend-revoked":
+            host.loop.amendActiveTask("改成另外一个");
+            permissions(false);
+            break;
+          case "denied":
+            return { allowed: false, reason: "foreground_lease_denied" };
+          case "frame":
+            push(2, true);
+            break;
+          case "table":
+            client.sendEnvelope("ax.elements", {
+              ...host.executor.latestAxElements!,
+            });
+            break;
+          case "pause":
+            host.loop.softPause(true);
+            break;
+          case "timeout":
+            offsetMs += 2100;
+            break;
+          case "privacy":
+            client.sendEnvelope("privacy.suppressed", { active: true });
+            break;
+          case "permission":
+            permissions(false);
+            break;
+          case "speech":
+            client.sendEnvelope("voice.speech_onset", {
+              seq: 7,
+              monotonic_ms: 1000,
+            });
+            break;
+          case "invalidate":
+            host.executor.invalidateCapture();
+            break;
+        }
+        return { allowed: true };
+      });
+    }
+    if (scene.displayMismatch) {
+      const begin = host.executor.beginTask.bind(host.executor);
+      host.executor.beginTask = () => {
+        begin();
+        // A second display's metadata can precede its JPEG while display 1 is locked.
+        client.sendEnvelope("media.frame.meta", {
+          ...host.executor.latestFrameMeta!,
+          seq: 2,
+          display_id: 2,
+          displays: [{ display_id: 2, rect, scale: 1, is_active: true }],
+        });
+      };
+    }
     push(1);
     await new Promise((resolve) => setImmediate(resolve));
     let interrupted = false;
     host.loop.on((ev) => {
+      if (ev.type === "command.dispatched") events.push(ev.command.verb);
+      if (ev.type === "command.result")
+        events.push(ev.result.notDispatched ? "unsent" : "result");
+      if (ev.type === "fast_step") events.push("fast_step");
       if (ev.type !== "command.dispatched" || interrupted) return;
       interrupted = true;
       if (scene.interrupt === "amend")
@@ -357,11 +443,14 @@ async function runScene(scene: Scene = {}) {
       "voice",
     );
     return {
+      events,
+      requests,
+      turns: host.loop.ledger.turns.length,
       fast,
       slow,
       turn,
       sent,
-      requests,
+      lookups,
       observations: host.metrics.snapshot().observations,
       wireMs,
       elapsed: performance.now() - start,
@@ -375,7 +464,7 @@ async function runScene(scene: Scene = {}) {
 describe("macOS demand-driven AX", () => {
   it("requests one exact-frame table before and after a shortcut, counting each only once", async () => {
     const r = await runScene({ demand: true });
-    expect(r.requests).toEqual([1, 2]);
+    expect(r.lookups).toEqual([1, 2]);
     expect(r.sent).toHaveLength(1);
     expect(r.fast).toBe(0);
     expect(r.turn.status).toBe("completed");
@@ -395,25 +484,25 @@ describe("macOS demand-driven AX", () => {
       { demand: true, disableDemand: true },
       {},
     ])
-      expect((await runScene(scene)).requests).toEqual([]);
+      expect((await runScene(scene)).lookups).toEqual([]);
   });
   it("rejects an unsolicited table even on the requested frame", async () => {
     const r = await runScene({ demand: true, wrongRequest: true });
-    expect(r.requests).toEqual([1]);
+    expect(r.lookups).toEqual([1]);
     expect(r.fast).toBeGreaterThan(0);
     expect(r.observations?.axLateTables).toBe(1);
     expect(r.observations?.axScans).toBeUndefined();
   });
   it("distinguishes lookup misses from useful evidence", async () => {
     const r = await runScene({ demand: true, goal: "Click Other" });
-    expect(r.requests).toEqual([1]);
+    expect(r.lookups).toEqual([1]);
     expect(r.fast).toBeGreaterThan(0);
     expect(r.observations?.axTablesConsulted).toBe(1);
     expect(r.observations?.axTablesEffective).toBeUndefined();
   });
   it("never replays an unverified local action or polls a missing post table", async () => {
     const r = await runScene({ demand: true, post: "missing" });
-    expect(r.requests).toEqual([1, 2]);
+    expect(r.lookups).toEqual([1, 2]);
     expect(r.sent).toHaveLength(1);
     expect(r.observations?.axLocalConfirmed).toBeUndefined();
   });
@@ -429,6 +518,39 @@ describe("exact AX tab activation", () => {
       index: 2,
     });
     expect(result.fast + result.slow).toBe(0);
+  });
+
+  it.each([
+    "frame",
+    "table",
+    "privacy",
+    "permission",
+    "speech",
+    "pause",
+    "timeout",
+    "invalidate",
+  ] as const)(
+    "rejects an exact click invalidated by %s while waiting for input permission",
+    async (beforeInput) => {
+      const result = await runScene({ beforeInput, post: "nack" });
+      expect(result.sent).toHaveLength(0);
+      expect(result.turn.status).not.toBe("completed");
+      if (beforeInput === "frame" || beforeInput === "table") {
+        expect(result.turn).toMatchObject({
+          status: "paused",
+          steps: 0,
+          reason: "stale_control_target",
+        });
+        expect(result.turn.firstActionMs).toBeUndefined();
+      }
+      expect(result.fast + result.slow).toBe(0);
+    },
+  );
+
+  it("does not plan an exact click after a suppressed display switch", async () => {
+    const result = await runScene({ displayMismatch: true, post: "nack" });
+    expect(result.sent).toHaveLength(0);
+    expect(result.fast).toBeGreaterThan(0);
   });
 
   const view = { role: "AXRadioButton", name: "图表", selection_group: 7 };
@@ -588,20 +710,50 @@ describe("exact AX tab activation", () => {
     if (!scene.meta?.secure_input) expect(r.fast).toBeGreaterThan(0);
     expect(r.sent).toHaveLength(0);
   });
-  it.each(["unchanged", "missing", "replaced", "nack"] as const)(
+  it.each(["unchanged", "missing", "replaced", "nack", "stale-nack"] as const)(
     "does not credit/replay %s",
     async (post) => {
       const r = await runScene({ post });
       expect(r.fast).toBe(0);
       expect(r.sent).toHaveLength(1);
       expect(r.turn.status).not.toBe("completed");
+      expect(r.turn.steps).toBe(1);
+      if (post === "stale-nack") expect(r.turn.status).toBe("failed");
     },
   );
-  it("invalidates an old click when a live goal amendment arrives", async () => {
-    const r = await runScene({ interrupt: "amend" });
-    expect(r.sent).toHaveLength(0);
-    expect(r.fast + r.slow).toBeGreaterThan(0);
-  });
+  it.each([
+    { interrupt: "amend" },
+    { beforeInput: "amend" },
+    { beforeInput: "live" },
+  ] as const)(
+    "serves the new input on the first Fast step after an unsent click %o",
+    async (scene) => {
+      const r = await runScene(scene);
+      expect(r.sent).toHaveLength(0);
+      expect(r.events.slice(0, 2)).toEqual(["click", "unsent"]);
+      expect(r.requests[0]).toContain("改成另外一个");
+      expect(r.requests[0]).not.toContain('"role":"assistant"');
+      expect(r.turn.steps).toBe(1);
+      expect(r.turn.firstActionMs).toBeUndefined();
+    },
+  );
+  it.each([
+    { interrupt: "pause" },
+    { interrupt: "stop" },
+    { beforeInput: "denied" },
+    { beforeInput: "amend-revoked" },
+  ] as const)(
+    "pairs a cancelled shortcut without adding a turn %o",
+    async (scene) => {
+      const r = await runScene(scene);
+      expect(r.sent).toHaveLength(0);
+      expect(r.events).toEqual(["click", "unsent"]);
+      expect(r.turns).toBe(0);
+      expect(r.turn.steps).toBe(0);
+      expect(r.turn.firstActionMs).toBeUndefined();
+      expect(r.fast + r.slow).toBe(0);
+    },
+  );
   it.each(["stop", "changed", "permission"] as const)(
     "rechecks %s before crediting already-selected",
     async (interrupt) => {

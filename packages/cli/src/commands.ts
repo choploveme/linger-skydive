@@ -683,6 +683,12 @@ export async function runServe(
             ...(provision.preferences.customInstructions !== undefined
               ? { systemPrompt: provision.preferences.customInstructions }
               : {}),
+            ...(provision.preferences.spokenRepliesEnabled !== undefined
+              ? {
+                  spokenRepliesEnabled:
+                    provision.preferences.spokenRepliesEnabled,
+                }
+              : {}),
             provider: provision.visionModel?.provider ?? "openai-compatible",
             modelName: provision.visionModel?.model ?? "unconfigured",
             baseUrl: provision.visionModel?.baseUrl ?? "",
@@ -699,6 +705,12 @@ export async function runServe(
               : {}),
             ...(provision.preferences.customInstructions !== undefined
               ? { systemPrompt: provision.preferences.customInstructions }
+              : {}),
+            ...(provision.preferences.spokenRepliesEnabled !== undefined
+              ? {
+                  spokenRepliesEnabled:
+                    provision.preferences.spokenRepliesEnabled,
+                }
               : {}),
             ...(provision.visionModel
               ? {

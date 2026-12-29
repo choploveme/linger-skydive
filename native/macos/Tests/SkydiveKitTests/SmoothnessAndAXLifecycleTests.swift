@@ -551,4 +551,74 @@ final class SmoothnessAndAXLifecycleTests: XCTestCase {
         XCTAssertEqual(outcome.code, .staleContext)
         XCTAssertEqual(outcome.status, .skipped)
     }
+
+    func testDesktopUnavailableCacheReducesWindowServerIPCAndInvalidatesAtomicallyOnLock() {
+        PrivacyPolicy.invalidateDesktopAvailabilityCache()
+        defer { PrivacyPolicy.invalidateDesktopAvailabilityCache() }
+
+        var queryCount = 0
+        var sessionLocked = false
+
+        // 50 rapid calls within 500ms TTL (simulating 50 Hz audio tap) must hit WindowServer only once.
+        for i in 0..<50 {
+            let unavailable = PrivacyPolicy.desktopUnavailable(nowMs: 1_000.0 + Double(i) * 8.0) {
+                queryCount += 1
+                return sessionLocked
+            }
+            XCTAssertFalse(unavailable)
+        }
+        XCTAssertEqual(queryCount, 1, "50 Hz audio tap must reuse cached CGSession state within 500ms TTL")
+
+        // After 500ms TTL expires, a fresh query runs.
+        sessionLocked = true
+        let refreshed = PrivacyPolicy.desktopUnavailable(nowMs: 1_600.0) {
+            queryCount += 1
+            return sessionLocked
+        }
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(queryCount, 2)
+
+        // Immediate screen unlock invalidation forces a fresh query even 1ms later.
+        sessionLocked = false
+        PrivacyPolicy.invalidateDesktopAvailabilityCache()
+        let afterUnlock = PrivacyPolicy.desktopUnavailable(nowMs: 1_601.0) {
+            queryCount += 1
+            return sessionLocked
+        }
+        XCTAssertFalse(afterUnlock)
+        XCTAssertEqual(queryCount, 3)
+
+        // Generation-guard check: if lock invalidation occurs while an unlocked query is in flight,
+        // the stale unlocked result must NOT populate the cache!
+        PrivacyPolicy.invalidateDesktopAvailabilityCache()
+        let inFlightResult = PrivacyPolicy.desktopUnavailable(nowMs: 2_000.0) {
+            queryCount += 1
+            // Simulate concurrent onLock notification invalidating the cache mid-query.
+            PrivacyPolicy.invalidateDesktopAvailabilityCache()
+            return false
+        }
+        XCTAssertFalse(inFlightResult)
+        sessionLocked = true
+        let postRaceResult = PrivacyPolicy.desktopUnavailable(nowMs: 2_005.0) {
+            queryCount += 1
+            return sessionLocked
+        }
+        XCTAssertTrue(postRaceResult, "Concurrent lock invalidation must discard stale in-flight unlocked cache write")
+        XCTAssertEqual(queryCount, 5)
+
+        // Monotonic timestamp guard: before onLock runs on main, an older pre-lock unlocked query
+        // must NEVER clobber a newer locked query written at a later timestamp.
+        PrivacyPolicy.invalidateDesktopAvailabilityCache()
+        _ = PrivacyPolicy.desktopUnavailable(nowMs: 3_000.0) {
+            // Simulate faster concurrent Thread B observing lock at 3003ms before Thread A finishes.
+            let newerLocked = PrivacyPolicy.desktopUnavailable(nowMs: 3_003.0) { true }
+            XCTAssertTrue(newerLocked)
+            return false
+        }
+        let afterOlderWrite = PrivacyPolicy.desktopUnavailable(nowMs: 3_010.0) {
+            XCTFail("Valid newer locked cache entry must be preserved without re-querying")
+            return false
+        }
+        XCTAssertTrue(afterOlderWrite, "Older unlocked write-back must not overwrite a newer locked sample")
+    }
 }

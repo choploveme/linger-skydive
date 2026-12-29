@@ -295,16 +295,21 @@ describe("ThinkMotionRecorder and sampleMotionTrajectory", () => {
       },
     });
 
-    recorder.start();
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    const collected = recorder.stop();
-    const countAfterStop = idx;
+    vi.useFakeTimers();
+    try {
+      recorder.start();
+      await vi.advanceTimersByTimeAsync(80);
+      const collected = recorder.stop();
+      const countAfterStop = idx;
 
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    // Verify polling stopped completely
-    expect(idx).toBe(countAfterStop);
-    // Seq 1 accepted as first frame, seq 2 ignored (static), seq 3 & 4 accepted
-    expect(collected.map((f) => f.seq)).toEqual([1, 3, 4]);
+      await vi.advanceTimersByTimeAsync(30);
+      expect(idx).toBe(countAfterStop);
+      // Seq 1 accepted as first frame, seq 2 ignored (static), seq 3 & 4 accepted
+      expect(collected.map((f) => f.seq)).toEqual([1, 3, 4]);
+    } finally {
+      recorder.cancel();
+      vi.useRealTimers();
+    }
   });
 
   it("enforces maxBufferedFrames cap and supports cancel()", () => {

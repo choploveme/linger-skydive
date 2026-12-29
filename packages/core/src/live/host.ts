@@ -28,6 +28,7 @@ import {
   type StopSessionOrigin,
   type StuckFallbackSignal,
 } from "../host-bridge/hybrid-protocol.js";
+import { formatUserFacingErrorLabel } from "./error-display.js";
 import { ObservationStore } from "./observation-store.js";
 import {
   PREFLIGHT_CAPTURE_PREFIX,
@@ -162,6 +163,9 @@ import {
 } from "./companion-executor.js";
 import {
   captureMacLocalScreenFrame,
+  projectRoiRect,
+  localRoiRect,
+  type RoiRect,
   stampPointerCapture,
   LiveFrameStore,
   readJpegDimensions,
@@ -253,6 +257,8 @@ interface ActiveTurnCollector {
   stepCount: number;
   hasStatefulBrowserMutations: boolean;
   touchedProtectedSurface: boolean;
+  sawHumanVerificationChallenge: boolean;
+  lastChallengeUserReply?: string | undefined;
   lastFrontmostApp?: string;
   lastFrontmostBundleId?: string;
   doneSummary?: string;
@@ -263,6 +269,9 @@ interface ActiveTurnCollector {
   completionTokens: number;
   usageReported: boolean;
 }
+
+const HUMAN_VERIFICATION_OR_CAPTCHA_RE =
+  /(?:cloudflare|captcha|recaptcha|hcaptcha|turnstile|人机验证|安全校验|图形验证|滑块验证|手动验证|verify\s+you\s+are\s+human|human\s+verification|manual\s+verification|two-factor|\b2fa\b)/i;
 
 function defaultTargetOs(): LiveMetricsTargetOs {
   if (process.platform === "win32") return "windows";
@@ -701,6 +710,7 @@ export class LiveSkydiveHost extends EventEmitter {
   #explicitAdapter: ModelAdapter | undefined;
   #proactiveWatchEnabled = false;
   #lastIngestedCompanionSeq = -1;
+  #rejectedCaptureThrough = -1;
   #lastPointerLanding:
     | {
         readonly point: [number, number];
@@ -2148,8 +2158,8 @@ export class LiveSkydiveHost extends EventEmitter {
         !this.isRunning &&
         !this.#loop.hasActiveTask &&
         this.#settings.spokenRepliesEnabled &&
-        this.#voice.voiceMode !== "off" &&
-        this.#voice.voiceMode !== "xai-live",
+        this.#voice.voiceMode !== "xai-live" &&
+        (this.#voice.voiceMode !== "off" || Boolean(this.#voice.ttsAdapter)),
       );
       this.#dispatchSay(note.summary, allowSpeak, true);
       spoke = allowSpeak;
@@ -3690,6 +3700,7 @@ export class LiveSkydiveHost extends EventEmitter {
         readonly width: number;
         readonly height: number;
         readonly source: "companion_inspect" | "frame_crop";
+        readonly actualRect?: RoiRect;
       }
     | undefined
   > {
@@ -3752,12 +3763,41 @@ export class LiveSkydiveHost extends EventEmitter {
         });
         const roiFrame = await waitPromise;
         if (roiFrame && !roiFrame.meta.secure_input) {
+          const {
+            roi_rect: rect,
+            active_display_rect: viewport,
+            display_id: display,
+          } = roiFrame.meta;
+          // Ignore a delayed crop from a different surface or region. Older
+          // companions without a measured rect keep the legacy projection.
+          if (
+            rect &&
+            (rect[0] !== x0 ||
+              rect[1] !== y0 ||
+              rect[2] !== x1 - x0 ||
+              rect[3] !== y1 - y0 ||
+              (refFrame?.activeDisplayId !== undefined &&
+                refFrame.activeDisplayId !== display) ||
+              (viewport && !viewport.every((n, i) => n === displayRect[i])))
+          ) {
+            return undefined;
+          }
           const dims = readJpegDimensions(roiFrame.roiJpeg);
           return {
             jpeg: roiFrame.roiJpeg,
             width: dims?.width ?? Math.max(1, roiFrame.meta.width),
             height: dims?.height ?? Math.max(1, roiFrame.meta.height),
             source: "companion_inspect",
+            ...(rect && refFrame && roiFrame.meta.request_id === requestId
+              ? {
+                  actualRect: projectRoiRect(
+                    rect,
+                    displayRect,
+                    params.coordinateSpace,
+                    refFrame,
+                  ),
+                }
+              : {}),
           };
         }
       }
@@ -3774,6 +3814,11 @@ export class LiveSkydiveHost extends EventEmitter {
       width: cropped.width,
       height: cropped.height,
       source: "frame_crop",
+      ...(refFrame
+        ? {
+            actualRect: localRoiRect(cropped, params.coordinateSpace, refFrame),
+          }
+        : {}),
     };
   }
 
@@ -4913,9 +4958,16 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #canActOnControl(): boolean {
+    return (
+      this.#loop.activeGoalAmendments.length === 0 && this.#hasControlAccess()
+    );
+  }
+
+  #hasControlAccess(): boolean {
     if (
       this.#speechHeld ||
       this.#nativeComputerHeld ||
+      this.#loop.isSoftPaused ||
       this.#privacyHoldActive ||
       this.#screenSuspended ||
       this.#pendingSpeechSeq !== undefined ||
@@ -4938,6 +4990,7 @@ export class LiveSkydiveHost extends EventEmitter {
     hasHighConfidenceAxHit(
       cmd: LiveCommand,
       frame: LiveFrame | undefined,
+      targetGoal?: string,
     ): boolean;
   } {
     const ext = baseExecutor as LiveExecutor & {
@@ -4947,6 +5000,7 @@ export class LiveSkydiveHost extends EventEmitter {
       hasHighConfidenceAxHit?: (
         cmd: LiveCommand,
         frame: LiveFrame | undefined,
+        targetGoal?: string,
       ) => boolean;
     };
     return {
@@ -4962,9 +5016,10 @@ export class LiveSkydiveHost extends EventEmitter {
       hasHighConfidenceAxHit: (
         cmd: LiveCommand,
         frame: LiveFrame | undefined,
+        targetGoal?: string,
       ): boolean =>
         typeof ext.hasHighConfidenceAxHit === "function"
-          ? ext.hasHighConfidenceAxHit(cmd, frame)
+          ? ext.hasHighConfidenceAxHit(cmd, frame, targetGoal)
           : false,
       prepareLocalTable: (goal, frame, signal) => {
         if (
@@ -4976,19 +5031,29 @@ export class LiveSkydiveHost extends EventEmitter {
         return this.#executor.prepareLocalTable(goal, frame, signal);
       },
       freezeActionBasis: (frame) => baseExecutor.freezeActionBasis?.(frame),
-      planExactControl: (goal, frame) => {
+      discardLocalCommand: (command) =>
+        this.#executor.discardLocalCommand(command),
+      planExactControl: (goal, frame, permitted) => {
         if (this.#customExecutor || !this.#canActOnControl()) return;
-        const plan = this.#executor.planExactControl(goal, frame);
-        if (!plan) return;
-        this.#beginFastStep();
         const epoch = this.#liveSpeechEpoch;
         const hold = this.#speechHoldEpoch;
         const current = () =>
+          permitted?.() !== false &&
           this.#canActOnControl() &&
           this.#liveSpeechEpoch === epoch &&
           this.#speechHoldEpoch === hold;
+        const plan = this.#executor.planExactControl(goal, frame, () => {
+          const age = this.#clock() - frame.ts;
+          return (
+            current() && age >= 0 && age < this.#params.finalVoiceFrameReuseMs
+          );
+        });
+        if (!plan) return;
+        this.#beginFastStep();
         return {
           command: plan.command,
+          contextCurrent: () =>
+            this.#hasControlAccess() && plan.contextCurrent(),
           waitForPostAx: (latest, signal) =>
             plan.waitForPostAx(
               () => (current() ? latest() : undefined),
@@ -5002,24 +5067,26 @@ export class LiveSkydiveHost extends EventEmitter {
       },
       endTask: () => baseExecutor.endTask(),
       releaseAll: () => baseExecutor.releaseAll(),
-      prepareScroll: (goal, frame) => {
+      prepareScroll: (goal, frame, permitted) => {
         if (baseExecutor !== this.#executor) return;
         const epoch = this.#liveSpeechEpoch;
-        const plan = this.#executor.prepareScroll(goal, frame, () => {
-          const { known, status } = this.#resolveEffectivePermissions();
-          return (
-            known &&
-            status.accessibility === "granted" &&
-            status.screen_recording === "granted" &&
-            !status.relaunch_required &&
-            !this.#speechHeld &&
+        const hold = this.#speechHoldEpoch;
+        const plan = this.#executor.prepareScroll(
+          goal,
+          frame,
+          () =>
+            permitted?.() !== false &&
+            this.#canActOnControl() &&
             this.#liveSpeechEpoch === epoch &&
-            !this.#privacyHoldActive &&
-            !this.#screenSuspended
-          );
-        });
-        if (plan) this.#beginFastStep();
-        return plan;
+            this.#speechHoldEpoch === hold,
+        );
+        if (!plan) return;
+        this.#beginFastStep();
+        return {
+          ...plan,
+          contextCurrent: () =>
+            this.#hasControlAccess() && plan.contextCurrent(),
+        };
       },
       execute: async (cmd, frame, signal): Promise<LiveActionResult> => {
         if (cmd.kind === "gui" || cmd.kind === "overlay") {
@@ -5344,7 +5411,8 @@ export class LiveSkydiveHost extends EventEmitter {
           }
 
           // A one-frame control choice must not survive a speech hold.
-          if (cmd.exactControl && !this.#canActOnControl()) {
+          const local = this.#executor.isLocalCommand(cmd);
+          if (local && !this.#canActOnControl()) {
             preemptReason = "control_context_changed";
           }
           if (
@@ -5367,6 +5435,7 @@ export class LiveSkydiveHost extends EventEmitter {
                 startedAt: now,
                 finishedAt: now,
                 error: "aborted",
+                ...(local ? { preempted: true, notDispatched: true } : {}),
               };
             }
           }
@@ -5383,8 +5452,9 @@ export class LiveSkydiveHost extends EventEmitter {
             const now = this.#clock();
             return {
               command: cmd,
-              ok: true,
+              ok: !local,
               preempted: true,
+              ...(local ? { notDispatched: true } : {}),
               startedAt: now,
               finishedAt: now,
               error: `preempted:${preemptReason}`,
@@ -5683,10 +5753,12 @@ export class LiveSkydiveHost extends EventEmitter {
           ) {
             this.#dispatchSay(
               replyText,
-              source === "voice" &&
-                this.#settings.spokenRepliesEnabled &&
-                this.#voice.voiceMode !== "off" &&
-                this.#voice.voiceMode !== "xai-live",
+              this.#settings.spokenRepliesEnabled &&
+                this.#voice.voiceMode !== "xai-live" &&
+                (source === "voice"
+                  ? this.#voice.voiceMode !== "off" ||
+                    Boolean(this.#voice.ttsAdapter)
+                  : Boolean(this.#voice.ttsAdapter)),
               true,
             );
           }
@@ -5866,9 +5938,12 @@ export class LiveSkydiveHost extends EventEmitter {
 
       this.#activeTurnAllowSpokenReply =
         options.allowSpokenReply ??
-        (source === "voice" &&
-          this.#voice.voiceMode !== "off" &&
-          this.#voice.voiceMode !== "xai-live");
+        (this.#voice.voiceMode !== "xai-live" &&
+          (source === "voice"
+            ? this.#voice.voiceMode !== "off" || Boolean(this.#voice.ttsAdapter)
+            : Boolean(
+                this.#settings.spokenRepliesEnabled && this.#voice.ttsAdapter,
+              )));
 
       const effectiveMode = this.#settings.mode;
       this.#hostEvents.publish({
@@ -5902,6 +5977,7 @@ export class LiveSkydiveHost extends EventEmitter {
         stepCount: 0,
         hasStatefulBrowserMutations: false,
         touchedProtectedSurface: false,
+        sawHumanVerificationChallenge: false,
         promptTokens: 0,
         cachedTokens: 0,
         completionTokens: 0,
@@ -5982,6 +6058,7 @@ export class LiveSkydiveHost extends EventEmitter {
         latestFrame?.secureInput !== true &&
         latestMeta?.secure_input !== true &&
         !onProtectedSurface &&
+        !collector.sawHumanVerificationChallenge &&
         !completedEvent.hadActiveMotion &&
         !isExplicitRepeatRequest(trustedFallbackGoal) &&
         isDelegationGoalSafe(trustedFallbackGoal) &&
@@ -6080,10 +6157,12 @@ export class LiveSkydiveHost extends EventEmitter {
           if (this.#server.isClientConnected && !this.#privacyHoldActive) {
             this.#dispatchSay(
               replyText,
-              source === "voice" &&
-                this.#settings.spokenRepliesEnabled &&
-                this.#voice.voiceMode !== "off" &&
-                this.#voice.voiceMode !== "xai-live",
+              this.#settings.spokenRepliesEnabled &&
+                this.#voice.voiceMode !== "xai-live" &&
+                (source === "voice"
+                  ? this.#voice.voiceMode !== "off" ||
+                    Boolean(this.#voice.ttsAdapter)
+                  : Boolean(this.#voice.ttsAdapter)),
               true,
             );
           }
@@ -6247,30 +6326,40 @@ export class LiveSkydiveHost extends EventEmitter {
         completedEvent.status === "superseded"
           ? (completedEvent.reason ?? completedEvent.status)
           : undefined;
+      const humanVerificationPaused =
+        completedEvent.status === "stuck" &&
+        collector.sawHumanVerificationChallenge &&
+        !cancelledReason;
+      const effectiveStatus = humanVerificationPaused
+        ? "paused"
+        : completedEvent.status;
       const errorCode =
-        !ok && hasUnrecoveredCommandFailure ? "command_failed" : undefined;
-      const error = !ok
-        ? (completedEvent.reason ??
-          (hasUnrecoveredCommandFailure
-            ? "command_failed"
-            : completedEvent.status))
-        : undefined;
+        !ok && !humanVerificationPaused && hasUnrecoveredCommandFailure
+          ? "command_failed"
+          : undefined;
+      const error =
+        !ok && !humanVerificationPaused
+          ? (completedEvent.reason ??
+            (hasUnrecoveredCommandFailure
+              ? "command_failed"
+              : completedEvent.status))
+          : undefined;
 
       if (
         !ok &&
         error &&
         !cancelledReason &&
-        completedEvent.status !== "paused"
+        effectiveStatus !== "paused"
       ) {
         this.#lastError = error;
         if (this.#server.isClientConnected && !this.#retiring) {
-          const label = error.length > 64 ? `${error.slice(0, 61)}...` : error;
+          const label = formatUserFacingErrorLabel(error);
           this.#server.sendJson("computer.label.updated", {
             state: "error",
             label,
           });
         }
-      } else if (ok || completedEvent.status === "paused") {
+      } else if (ok || effectiveStatus === "paused") {
         this.#lastError = undefined;
       }
 
@@ -6305,6 +6394,30 @@ export class LiveSkydiveHost extends EventEmitter {
           text: takeoverNotice,
           speak: false,
         });
+      } else if (
+        humanVerificationPaused &&
+        collector.replies.length === 0 &&
+        !this.#privacyHoldActive &&
+        this.#server.isClientConnected &&
+        !this.#retiring
+      ) {
+        const challengeNotice =
+          collector.lastChallengeUserReply &&
+          collector.lastChallengeUserReply.length > 0
+            ? collector.lastChallengeUserReply
+            : /[\u4e00-\u9fff]/.test(text)
+              ? "检测到页面人机验证，请你在当前屏幕上手动完成验证。"
+              : "Human verification detected on screen. Please complete it manually.";
+        this.#dispatchSay(
+          challengeNotice,
+          this.#settings.spokenRepliesEnabled &&
+            this.#voice.voiceMode !== "xai-live" &&
+            (source === "voice"
+              ? this.#voice.voiceMode !== "off" ||
+                Boolean(this.#voice.ttsAdapter)
+              : Boolean(this.#voice.ttsAdapter)),
+          true,
+        );
       }
 
       if (memoryTurn && this.#memory) {
@@ -6344,7 +6457,7 @@ export class LiveSkydiveHost extends EventEmitter {
       const result: LiveHostTurnResult = {
         turnId,
         ok,
-        status: completedEvent.status,
+        status: effectiveStatus,
         ...(collector.doneSummary !== undefined
           ? { doneSummary: collector.doneSummary }
           : {}),
@@ -6470,6 +6583,28 @@ export class LiveSkydiveHost extends EventEmitter {
           break;
         }
 
+        case "slow_decision": {
+          const col = this.#activeCollectors.get(event.taskId);
+          if (col) {
+            const reply = event.decision.userReply?.trim();
+            const combined = `${event.decision.nextActionPlan ?? ""} ${reply ?? ""}`;
+            const mentionsChallenge =
+              HUMAN_VERIFICATION_OR_CAPTCHA_RE.test(combined);
+            if (mentionsChallenge) {
+              col.sawHumanVerificationChallenge = true;
+              col.lastChallengeUserReply =
+                reply && reply.length > 0 ? reply : undefined;
+            } else if (
+              event.decision.progressMade === true &&
+              event.decision.stuck !== true
+            ) {
+              col.sawHumanVerificationChallenge = false;
+              col.lastChallengeUserReply = undefined;
+            }
+          }
+          break;
+        }
+
         case "command.dispatched": {
           const col = this.#activeCollectors.get(event.taskId);
           if (col && event.command.verb === "done") {
@@ -6494,6 +6629,7 @@ export class LiveSkydiveHost extends EventEmitter {
         }
 
         case "command.result": {
+          if (event.result.notDispatched) break;
           if (event.result.landing) {
             const settledSeq = event.result.settledFrameSeq;
             const minFrameSeq =
@@ -6655,6 +6791,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#companionConnected = true;
       this.#captureFramesClosed = false;
       this.#lastIngestedCompanionSeq = -1;
+      this.#rejectedCaptureThrough = -1;
       this.#lastPointerLanding = undefined;
       this.#frameStore.resetPreflightProbe();
       this.#companionCapabilities = new Set(auth.capabilities ?? []);
@@ -6807,9 +6944,9 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#speechHeld = false;
       this.#nativeComputerHeld = false;
       this.#pendingSpeechSeq = undefined;
-      this.#releaseSpeechHold();
-      this.#abortStreamingTts();
       this.#cancelIntent(true);
+      this.#releaseSpeechHold("discard");
+      this.#abortStreamingTts();
       this.#voice.resetSession();
       void this.#loop.stop("companion_disconnected");
       this.#executor.onDisconnected();
@@ -6852,6 +6989,7 @@ export class LiveSkydiveHost extends EventEmitter {
       }
       this.emit("frame", frame);
     } else if (frame.kind === BINARY_KIND_ROI_JPEG) {
+      if (this.#privacyHoldActive) return;
       if (
         isProtectedBundleId(this.#composition.frontmostBundleId) ||
         this.#composition.secureInput
@@ -6884,13 +7022,17 @@ export class LiveSkydiveHost extends EventEmitter {
     switch (msg.type) {
       case "media.frame.meta": {
         if (this.#screenSuspended || this.#captureFramesClosed) return;
-        if (msg.data.frame_gen < this.#minimumWakeFrameGen) return;
+        if (msg.data.frame_gen < this.#minimumWakeFrameGen) {
+          this.#rejectCapture(msg.data.seq);
+          return;
+        }
         if (
           (this.#exclusionEpoch ||
             this.#excludedWindowIds.length ||
             msg.data.exclusion_epoch !== undefined) &&
           msg.data.exclusion_epoch !== this.#exclusionEpoch
         ) {
+          this.#rejectCapture(msg.data.seq);
           return;
         }
 
@@ -6912,15 +7054,31 @@ export class LiveSkydiveHost extends EventEmitter {
           isProtectedBundleId(msg.data.frontmost_bundle_id) ||
           isProtectedBundleId(msg.data.capture_bundle_id);
 
-        this.#updatePrivacyState(
-          isPrivacyProtected,
-          Boolean(msg.data.secure_input),
-        );
-
+        // A cached image can get a new sequence but keep its original
+        // timestamp. It must not advance the input target or lift a hold.
+        if (isPrivacyProtected)
+          this.#updatePrivacyState(true, Boolean(msg.data.secure_input));
+        // A crop only answers an inspect request. It cannot clear a privacy hold.
+        const crop =
+          msg.data.roi_native_1x === true || msg.data.roi_rect !== undefined;
+        if (
+          (crop && this.#privacyHoldActive) ||
+          this.#isStaleCapture(msg.data)
+        ) {
+          this.#rejectCapture(msg.data.seq);
+          this.#frameRing.recordDrop("seq_stale");
+          this.#executor.invalidateAx();
+          this.#frameRing.invalidateAx();
+          break;
+        }
         const { ignoredStaleGeneration } = this.#composition.updateFromMeta(
           msg.data,
         );
-        if (ignoredStaleGeneration) break;
+        if (ignoredStaleGeneration) {
+          this.#rejectCapture(msg.data.seq);
+          break;
+        }
+        if (!isPrivacyProtected) this.#updatePrivacyState(false, false);
 
         this.#executor.onFrameMeta(msg.data);
         this.#frameRing.pushMeta(msg.data, msg.ts);
@@ -6941,7 +7099,9 @@ export class LiveSkydiveHost extends EventEmitter {
         if (
           this.#privacyHoldActive ||
           this.#screenSuspended ||
-          !this.#acceptsCapturePart(msg.data.frame_seq)
+          this.#captureFramesClosed ||
+          (msg.type !== "ax.invalidated" &&
+            !this.#acceptsCapturePart(msg.data.frame_seq, true))
         ) {
           return;
         }
@@ -6965,7 +7125,13 @@ export class LiveSkydiveHost extends EventEmitter {
           break;
         }
         if (msg.type === "ax.invalidated") {
-          if (revisions && this.#observations.invalidate(msg.data)) {
+          if (
+            revisions &&
+            this.#observations.invalidate(
+              msg.data,
+              this.#executor.latestAxElements ?? this.#frameRing.latestAx,
+            )
+          ) {
             this.#metrics.recordObservation("axInvalidated");
             this.#frameRing.invalidateAx();
             this.#executor.invalidateAx();
@@ -7142,9 +7308,21 @@ export class LiveSkydiveHost extends EventEmitter {
         if (msg.data.generation < this.#lastCompanionCaptureGeneration) {
           break;
         }
+        const refresh =
+          msg.data.state === "active" && msg.data.reason === "wake_refresh";
+        // A duplicate refresh within one power generation must not fence
+        // out the first valid frame. A new power transition always invalidates.
+        if (
+          refresh &&
+          msg.data.generation === this.#lastCompanionCaptureGeneration &&
+          msg.data.frame_gen !== undefined &&
+          this.#minimumWakeFrameGen > 0 &&
+          msg.data.frame_gen <= this.#minimumWakeFrameGen
+        )
+          break;
         this.#lastCompanionCaptureGeneration = msg.data.generation;
         this.#companionCaptureState = msg.data;
-        if (msg.data.state === "active" && msg.data.reason === "wake_refresh") {
+        if (refresh) {
           // The native stream may still exist, but its pre-sleep observations
           // cannot authorize an action, even if the next JPEG is identical.
           // Native bumps frame_gen before sending this control message. An
@@ -7152,6 +7330,7 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#minimumWakeFrameGen = Math.max(
             this.#minimumWakeFrameGen,
             (this.#executor.latestFrameMeta?.frame_gen ?? 0) + 1,
+            msg.data.frame_gen ?? 0,
           );
           this.#needsPostWakeInspect = true;
           this.#directActionAbort?.abort();
@@ -7205,6 +7384,7 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         if (lostScreen) {
           this.#cancelIntent(true);
+          this.#releaseSpeechHold("discard");
           void this.#loop.stop("screen_permission_revoked");
         }
         if (this.#pendingPermissionsWaiter) {
@@ -7609,20 +7789,27 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
+  #isStaleCapture(meta: MediaFrameMetaData): boolean {
+    // The previous JPEG may still be in flight or cleared for privacy.
+    const previousCapture = Math.max(
+      this.#frameStore.latest()?.captureMonotonicMs ?? -Infinity,
+      this.#executor.latestFrameMeta?.capture_monotonic_ms ?? -Infinity,
+    );
+    return (
+      meta.seq <= this.#lastIngestedCompanionSeq ||
+      (meta.capture_monotonic_ms !== undefined &&
+        meta.capture_monotonic_ms < previousCapture)
+    );
+  }
+
   #ingestCompleteCompanionFrame(completed: CompleteFrame): void {
     if (this.#retiring) return;
     if (completed.meta.peek_static === true) {
       this.emit("peekFrame", completed);
       return;
     }
-    if (completed.seq <= this.#lastIngestedCompanionSeq) return;
-    const previousCapture = this.#frameStore.latest()?.captureMonotonicMs;
-    if (
-      previousCapture !== undefined &&
-      completed.meta.capture_monotonic_ms !== undefined &&
-      completed.meta.capture_monotonic_ms < previousCapture
-    )
-      return;
+    // JPEG and metadata may arrive separately. Recheck at completion.
+    if (this.#isStaleCapture(completed.meta)) return;
     this.#lastIngestedCompanionSeq = completed.seq;
     if (this.#capturePowerState === "active") {
       this.#needsPostWakeInspect = false;
@@ -7754,7 +7941,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#memory?.setPrivacyHold(true);
       if (enteringHold) {
         this.#loop.clearObservations();
-        this.#releaseSpeechHold();
+        this.#releaseSpeechHold("discard");
         this.#voice.handleAudioClear("voice_reconfigure");
       }
       if (!isSecureInput) {
@@ -8963,8 +9150,8 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#settings.spokenRepliesEnabled &&
       !this.#privacyHoldActive &&
       (progress || this.#activeTurnAllowSpokenReply) &&
-      this.#voice.voiceMode !== "off" &&
-      this.#voice.voiceMode !== "xai-live",
+      this.#voice.voiceMode !== "xai-live" &&
+      (this.#voice.voiceMode !== "off" || Boolean(this.#voice.ttsAdapter)),
     );
     if (!shouldSpeak) {
       this.#server.sendJson("say", { text: trimmed, speak: false });
@@ -9102,15 +9289,38 @@ export class LiveSkydiveHost extends EventEmitter {
     return [...set].sort((a, b) => a - b);
   }
 
-  #acceptsCapturePart(seq: number): boolean {
+  #rejectCapture(seq: number): void {
+    this.#rejectedCaptureThrough = Math.max(this.#rejectedCaptureThrough, seq);
+  }
+
+  #acceptsCapturePart(seq: number, forAx = false): boolean {
     if (this.#captureFramesClosed) return false;
-    if (!this.#exclusionEpoch && !this.#excludedWindowIds.length) return true;
+    const checkExclusion =
+      this.#exclusionEpoch > 0 || this.#excludedWindowIds.length > 0;
+    // A rejected capture's JPEG or legacy AX table can still arrive later.
+    // After wake, require an admitted anchor for AX even on legacy peers.
+    if (
+      !(forAx && this.#minimumWakeFrameGen > 0) &&
+      !checkExclusion &&
+      seq > this.#rejectedCaptureThrough
+    )
+      return true;
+    if (
+      forAx &&
+      this.#observations.hasCapture(
+        seq,
+        this.#minimumWakeFrameGen,
+        checkExclusion ? this.#exclusionEpoch : undefined,
+      )
+    )
+      return true;
     return this.#frameRing
       .snapshot()
       .some(
-        (entry) =>
-          entry.seq === seq &&
-          entry.meta?.exclusion_epoch === this.#exclusionEpoch,
+        ({ meta }) =>
+          meta?.seq === seq &&
+          meta.frame_gen >= this.#minimumWakeFrameGen &&
+          (!checkExclusion || meta.exclusion_epoch === this.#exclusionEpoch),
       );
   }
 
@@ -9281,30 +9491,26 @@ export class LiveSkydiveHost extends EventEmitter {
   #formatVoiceErrorLabel(code: string): string {
     switch (code) {
       case "voice_hold_too_long":
-        return "Recording cancelled after two minutes. Try a shorter request.";
       case "voice_request_too_long":
-        return "Request too long. Nothing submitted. Try a shorter request.";
+        return "Recording too long";
       case "xai_missing_api_key":
-        return "Add an xAI API key in Linger Voice settings";
       case "openai_missing_api_key":
-        return "Add an OpenAI API key in Linger Voice settings";
       case "gemini_missing_api_key":
-        return "Add a Google Gemini API key in Linger Voice settings";
+      case "ptt_stt_unconfigured":
+        return "Voice not configured";
       case "xai_http_401":
       case "xai_http_403":
-        return "xAI voice key was rejected";
+        return "Invalid voice key";
       case "xai_connect_timeout":
-      case "xai_connect_failed":
       case "xai_session_timeout":
-        return "Could not reach xAI Live Voice";
+        return "Slow connection";
+      case "xai_connect_failed":
+        return "Connection failed";
       case "local_voice_sidecar_unavailable":
-        return "Local speech is unavailable. Check Voice settings.";
       case "local_voice_transcription_failed":
-        return "Local transcription failed. Check Voice settings and try again.";
-      case "ptt_stt_unconfigured":
-        return "Configure a speech provider in Voice settings";
+        return "Voice unavailable";
       default:
-        return "Voice connection error";
+        return "Voice unavailable";
     }
   }
 

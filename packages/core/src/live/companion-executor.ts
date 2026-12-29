@@ -303,6 +303,85 @@ function execFileAsync(
 
 const DEFAULT_TASK_LEASE_TTL_MS = 60_000;
 const DEFAULT_CONFIRM_COUNTDOWN_S = 15;
+const AX_GOAL_ASCII_STOPWORDS = new Set([
+  "click",
+  "double",
+  "right",
+  "tap",
+  "press",
+  "hit",
+  "select",
+  "choose",
+  "open",
+  "close",
+  "toggle",
+  "check",
+  "uncheck",
+  "focus",
+  "locate",
+  "the",
+  "this",
+  "that",
+  "on",
+  "in",
+  "at",
+  "to",
+  "for",
+  "and",
+  "or",
+  "button",
+  "icon",
+  "tab",
+  "link",
+  "menu",
+  "item",
+  "bar",
+  "folder",
+  "bookmark",
+  "bookmarks",
+  "please",
+  "now",
+  "here",
+  "there",
+  "inside",
+  "target",
+  "request",
+  "objective",
+]);
+
+function extractGoalAsciiTargetTokens(goal: string): readonly string[] {
+  const lower = goal.toLowerCase();
+  const out: string[] = [];
+  for (const m of lower.matchAll(/[a-z0-9][a-z0-9._-]{1,31}/g)) {
+    const tok = m[0];
+    if (!AX_GOAL_ASCII_STOPWORDS.has(tok) && !/^\d+$/.test(tok)) {
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
+function extractGoalCjkTargetTokens(goal: string): readonly string[] {
+  const cleaned = goal
+    .replace(
+      /(?:请|帮我|给我|把|一下|点开|点击|双击|右键|打开|选中|按一下|点一下|那个|这个|里的|里面|里面的|收藏夹|书签|按钮|图标|菜单|栏|内了|了吧|吧|的|了)/g,
+      " ",
+    )
+    .trim();
+  const out: string[] = [];
+  for (const m of cleaned.matchAll(/[\u4e00-\u9fff]{2,12}/g)) {
+    const phrase = m[0];
+    if (phrase.length <= 4) {
+      out.push(phrase);
+    } else {
+      for (let i = 0; i <= phrase.length - 2; i += 2) {
+        out.push(phrase.slice(i, i + 2));
+      }
+    }
+  }
+  return out;
+}
+
 const DEFAULT_OVERLAY_TTL_MS = 4_000;
 const DEFAULT_STALE_CONTEXT_META_WAIT_MS = 650;
 const DEFAULT_POST_OPEN_META_WAIT_MS = 350;
@@ -339,6 +418,19 @@ const CONTAINER_AX_ROLES = new Set([
   "AXTable",
   "AXOutline",
   "AXToolbar",
+]);
+
+// An element hit identifies the control, but only some controls have
+// interchangeable click positions. Keep the AX binding for pre-down checks.
+const POSITIONAL_AX_ROLES = new Set([
+  "AXSlider",
+  "AXIncrementor",
+  "AXTextField",
+  "AXSearchField",
+  "AXTextArea",
+  "AXComboBox",
+  "AXCell",
+  "AXRow",
 ]);
 
 const CLICKABLE_AX_ROLES = new Set([
@@ -537,6 +629,23 @@ interface BuiltGuiCommands {
   readonly holdsInput: boolean;
   readonly releasesMouse: boolean;
   readonly preDownTarget?: { readonly gx: number; readonly gy: number };
+}
+
+function frameIndex(
+  point: number,
+  origin: number,
+  extent: number,
+  pixels: number,
+): number {
+  return Math.max(
+    0,
+    Math.min(pixels - 1, Math.round(((point - origin) / extent) * pixels)),
+  );
+}
+
+// Match Rust f64::round in the Windows helper, including negative origins.
+function windowsPixel(n: number): number {
+  return n < 0 ? -Math.round(-n) : Math.round(n);
 }
 
 function round2(n: number): number {
@@ -763,7 +872,7 @@ function hitTestAxControlsDirect(
     if (!isClickableAxControl(el) || (owner && isControlText(el, owner)))
       continue;
     const [bx, by, bw, bh] = el.bounds;
-    if (gx >= bx && gx <= bx + bw && gy >= by && gy <= by + bh) {
+    if (gx >= bx && gx < bx + bw && gy >= by && gy < by + bh) {
       const area = bw * bh;
       if (!best || area < best.area) {
         best = { el, area };
@@ -797,7 +906,7 @@ function hitTestAxSnapshot(
   for (const el of pool) {
     if (!isClickableAxControl(el)) continue;
     const [bx, by, bw, bh] = el.bounds;
-    if (gx >= bx && gx <= bx + bw && gy >= by && gy <= by + bh) {
+    if (gx >= bx && gx < bx + bw && gy >= by && gy < by + bh) {
       const area = bw * bh;
       if (!best || area < best.area) {
         best = { el, area };
@@ -1078,7 +1187,11 @@ export class CompanionExecutor implements LiveExecutor {
   #actionBasis: { frame: LiveFrame; ax: AxElementsData } | undefined;
   // One-use local binding. Any new observation invalidates the old reference,
   // even if its producer reused frame sequence, table id and element index.
-  #controlBinding: LiveCommand["exactControl"];
+  #controlBinding?: {
+    target: NonNullable<LiveCommand["exactControl"]>;
+    claimed?: boolean;
+    current: () => boolean;
+  };
   #everReceivedAx = false;
   readonly #axByCompanionSeq = new Map<number, AxElementsData>();
   #secureInputFlag = false;
@@ -1305,6 +1418,21 @@ export class CompanionExecutor implements LiveExecutor {
     });
   }
 
+  isLocalCommand(command: LiveCommand): boolean {
+    return !!command.exactControl || this.#localScroll.has(command);
+  }
+
+  discardLocalCommand(command: LiveCommand): void {
+    if (
+      command.exactControl &&
+      this.#controlBinding?.target === command.exactControl
+    )
+      this.#controlBinding = undefined;
+    // Keep the identity so replay cannot turn it into an unbound model scroll.
+    const scroll = this.#localScroll.get(command);
+    if (scroll) scroll.current = () => false;
+  }
+
   prepareScroll(goal: string, frame: LiveFrame, permitted = () => true) {
     const meta = this.#latestMeta,
       ax = this.#latestAx;
@@ -1316,10 +1444,12 @@ export class CompanionExecutor implements LiveExecutor {
       this.#targetOs !== "macos"
     )
       return;
+    const session = this.#getSessionId();
     const eligible = () => {
       const now = this.#clock();
       return (
         this.#getMode() === "drive" &&
+        this.#getSessionId() === session &&
         this.#suppressedDisplayMismatchSeq === undefined &&
         !this.#isSecureInputActive(frame) &&
         this.#isScreenCaptureAvailable?.() !== false &&
@@ -1330,27 +1460,29 @@ export class CompanionExecutor implements LiveExecutor {
           Math.abs(now - meta.capture_ntp_ms) <= 500) &&
         !this.hasPendingConfirmation &&
         !this.hasHeldInput &&
-        permitted()
+        !this.hasActiveHeldInput
       );
     };
-    if (!eligible()) return;
+    if (!eligible() || !permitted()) return;
     if (!explicitScrollDirection(goal)) return;
     this.#useAx(ax);
     const plan = planExplicitScroll(goal, frame, this.#scrollMeta, ax, space);
     if (!plan) return;
     this.#onAxObservation?.("axLocalPlans");
+    const contextCurrent = () =>
+      eligible() &&
+      this.#latestMeta === meta &&
+      this.#scrollMeta === meta &&
+      this.#latestAx === ax &&
+      this.#getCoordinateSpace() === space;
     this.#localScroll.set(plan.command, {
       pid: meta.capture_pid,
       current: (executionFrame) =>
-        executionFrame === frame &&
-        eligible() &&
-        this.#latestMeta === meta &&
-        this.#scrollMeta === meta &&
-        this.#latestAx === ax &&
-        this.#getCoordinateSpace() === space,
+        executionFrame === frame && contextCurrent() && permitted(),
     });
     return {
       command: plan.command,
+      contextCurrent,
       requestEvidence: (after: LiveFrame, signal: AbortSignal) =>
         permitted() ? this.#requestTable(after, signal) : undefined,
       verified: (after: LiveFrame) => {
@@ -1364,6 +1496,10 @@ export class CompanionExecutor implements LiveExecutor {
           return false;
         if (this.#latestAx) this.#useAx(this.#latestAx);
         const ok =
+          this.#getSessionId() === session &&
+          this.#getMode() === "drive" &&
+          this.#transport.isClientConnected &&
+          this.#suppressedDisplayMismatchSeq === undefined &&
           !!this.#latestMeta &&
           !!this.#latestAx &&
           !this.#isSecureInputActive(after) &&
@@ -1478,6 +1614,8 @@ export class CompanionExecutor implements LiveExecutor {
   setSecureInput(active: boolean): void {
     this.#secureInputFlag = active;
     if (active) {
+      this.#controlBinding = undefined;
+      this.#scrollMeta = undefined;
       this.#cancelPendingConfirm("secure_input");
     }
   }
@@ -1609,10 +1747,11 @@ export class CompanionExecutor implements LiveExecutor {
     }
   }
 
-  planExactControl(goal: string, frame: LiveFrame) {
+  planExactControl(goal: string, frame: LiveFrame, permitted = () => true) {
     if (
       this.#targetOs !== "macos" ||
       this.#getMode() !== "drive" ||
+      this.#suppressedDisplayMismatchSeq !== undefined ||
       this.hasPendingConfirmation ||
       this.#heldModifiers.size ||
       this.#mouseHeld ||
@@ -1629,7 +1768,8 @@ export class CompanionExecutor implements LiveExecutor {
     if (!control) return;
     const [left, top, w, h] = control.bounds;
     const [x, y] = this.#unprojectGlobalPoint(left + w / 2, top + h / 2, frame);
-    const norm = this.#getCoordinateSpace() === "norm1000";
+    const space = this.#getCoordinateSpace();
+    const norm = space === "norm1000";
     const click = parseLiveCommand(
       "click " +
         (norm ? Math.round((1000 * x) / frame.width) : x) +
@@ -1658,7 +1798,25 @@ export class CompanionExecutor implements LiveExecutor {
     const command: LiveCommand = alreadySelected
       ? { ...parseLiveCommand("done")!, exactControl: binding }
       : boundClick;
-    if (!alreadySelected) this.#controlBinding = binding;
+    const session = this.#getSessionId();
+    const contextCurrent = () =>
+      this.#getSessionId() === session &&
+      this.#getCoordinateSpace() === space &&
+      this.#latestMeta === meta &&
+      this.#latestAx === ax &&
+      this.#suppressedDisplayMismatchSeq === undefined &&
+      this.#getMode() === "drive" &&
+      this.#transport.isClientConnected &&
+      !this.#isSecureInputActive(frame) &&
+      this.#isScreenCaptureAvailable?.() !== false &&
+      !this.hasPendingConfirmation &&
+      !this.hasActiveHeldInput;
+    if (!alreadySelected) {
+      this.#controlBinding = {
+        target: binding,
+        current: () => contextCurrent() && permitted(),
+      };
+    }
     this.#onAxObservation?.("axLocalPlans");
     // Only a still-bound, safe observation can be pending. A different
     // window, task epoch or permission state must never be retried.
@@ -1669,6 +1827,8 @@ export class CompanionExecutor implements LiveExecutor {
         !this.#transport.isClientConnected ||
         !next ||
         this.#isSecureInputActive(after) ||
+        this.#getSessionId() !== session ||
+        this.#suppressedDisplayMismatchSeq !== undefined ||
         next.frame_gen !== meta.frame_gen ||
         next.display_id !== meta.display_id ||
         !next.active_display_rect.every(
@@ -1698,6 +1858,7 @@ export class CompanionExecutor implements LiveExecutor {
     };
     return {
       command,
+      contextCurrent,
       waitForPostAx: async (
         latest: () => LiveFrame | undefined,
         signal: AbortSignal,
@@ -1853,7 +2014,7 @@ export class CompanionExecutor implements LiveExecutor {
     ) {
       return undefined;
     }
-    const pt = this.#projectPoint(
+    const pt = this.#projectPointerPoint(
       Number(cmd.args.x ?? 0),
       Number(cmd.args.y ?? 0),
       frame,
@@ -1898,7 +2059,7 @@ export class CompanionExecutor implements LiveExecutor {
     ) {
       return undefined;
     }
-    const pt = this.#projectPoint(
+    const pt = this.#projectPointerPoint(
       Number(cmd.args.x ?? 0),
       Number(cmd.args.y ?? 0),
       frame,
@@ -2345,6 +2506,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   invalidateCapture(): void {
+    this.#controlBinding = undefined;
     this.#actionBasis = undefined;
     this.#taskSurfaceRefreshedCaptureMs = undefined;
     this.#cancelPendingConfirm("confirm_stale_context");
@@ -2496,6 +2658,8 @@ export class CompanionExecutor implements LiveExecutor {
   ): Promise<LiveActionResult> {
     const startedAt = this.#clock();
     if (signal.aborted) {
+      if (this.isLocalCommand(cmd))
+        return this.#rejectLocalTarget(cmd, startedAt, "aborted");
       return this.#finishResult(cmd, startedAt, false, "aborted");
     }
 
@@ -2534,7 +2698,7 @@ export class CompanionExecutor implements LiveExecutor {
         (cmd.args.button === undefined ||
           String(cmd.args.button).toLowerCase() === "left")
       ) {
-        const pt = this.#projectPoint(
+        const pt = this.#projectPointerPoint(
           Number(cmd.args.x ?? 0),
           Number(cmd.args.y ?? 0),
           frame,
@@ -2823,19 +2987,37 @@ export class CompanionExecutor implements LiveExecutor {
       return await this.#executeSwitchDisplay(cmd, frame, signal, startedAt);
     }
 
+    // Local proposals are never retried. Only a refusal before transport
+    // proves that no input was dispatched, regardless of any wire error code.
+    const local = this.isLocalCommand(cmd);
+    const refuse = (
+      error: string,
+      landing?: [number, number],
+      verdict?: SafetyVerdict,
+    ) =>
+      local
+        ? this.#rejectLocalTarget(cmd, startedAt, error, verdict)
+        : this.#finishResult(cmd, startedAt, false, error, landing, verdict);
     const mode = this.#getMode();
+    if (local && mode !== "drive") return refuse("mode_changed");
     if (mode === "guide") {
+      if (cmd.verb === "circle" || cmd.verb === "ellipse") {
+        const promoted: LiveCommand = {
+          ...cmd,
+          kind: "overlay",
+          args: {
+            ...cmd.args,
+            color: cmd.args.color ?? "coral",
+            width: cmd.args.width ?? 5,
+            ttlMs: cmd.args.ttlMs ?? 10_000,
+          },
+        };
+        return this.#executeOverlay(promoted, frame, startedAt);
+      }
       const guideVerdict =
         this.assessCommandSafetySync(cmd, frame) ??
         (await this.assessCommandSafety(cmd, frame, signal));
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        "guide_mode_readonly",
-        undefined,
-        guideVerdict,
-      );
+      return refuse("guide_mode_readonly", undefined, guideVerdict);
     }
 
     const initialBuilt =
@@ -2859,17 +3041,16 @@ export class CompanionExecutor implements LiveExecutor {
           }
         : this.#buildGuiCommands(cmd, frame);
     if (!initialBuilt) {
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        `unsupported_gui_verb:${cmd.verb}`,
-      );
+      return refuse(`unsupported_gui_verb:${cmd.verb}`);
     }
     let built = initialBuilt;
 
-    if (cmd.exactControl && cmd.exactControl !== this.#controlBinding) {
-      return this.#finishResult(cmd, startedAt, false, "stale_control_target");
+    if (
+      cmd.exactControl &&
+      (cmd.exactControl !== this.#controlBinding?.target ||
+        this.#controlBinding.claimed)
+    ) {
+      return refuse("stale_control_target");
     }
     const actionId = this.#randomId();
     const safetyVerdict =
@@ -2890,14 +3071,7 @@ export class CompanionExecutor implements LiveExecutor {
           : safetyVerdict.reason === "secure_input"
             ? "secure_input_blocked"
             : `safety_blocked:${safetyVerdict.reason}`;
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        legacyError,
-        built.landing,
-        safetyVerdict,
-      );
+      return refuse(legacyError, built.landing, safetyVerdict);
     }
 
     if (
@@ -2916,14 +3090,7 @@ export class CompanionExecutor implements LiveExecutor {
         verb: cmd.verb,
         frame_seq: frame?.companionSeq,
       });
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        "target_swap_detected",
-        undefined,
-        safetyVerdict,
-      );
+      return refuse("target_swap_detected", undefined, safetyVerdict);
     }
 
     if (mode === "dry-run" && !this.#transport.isClientConnected) {
@@ -2963,10 +3130,7 @@ export class CompanionExecutor implements LiveExecutor {
         signal,
       });
       if (!confirmOutcome.approved) {
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
+        return refuse(
           confirmOutcome.error ?? "user_declined_confirmation",
           built.landing,
           safetyVerdict,
@@ -3003,26 +3167,12 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     if (!this.#transport.isClientConnected) {
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        "companion_disconnected",
-        undefined,
-        safetyVerdict,
-      );
+      return refuse("companion_disconnected", undefined, safetyVerdict);
     }
 
     const needsLease = mode === "drive" || mode === "background";
     if (needsLease && !this.#ensureTaskLease()) {
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        "lease_preempted",
-        undefined,
-        safetyVerdict,
-      );
+      return refuse("lease_preempted", undefined, safetyVerdict);
     }
 
     this.#onStatusLabel?.(
@@ -3032,38 +3182,19 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestAx?.table_id,
     );
 
-    if (built.holdsInput) {
-      this.#anyHeldDuringTask = true;
-    }
-
     let retriedLease = false;
     let retriedContext = false;
     let retriedAxFallback = false;
 
     while (true) {
       if (signal.aborted) {
-        this.#anyHeldDuringTask = true;
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          "aborted",
-          undefined,
-          safetyVerdict,
-        );
+        return refuse("aborted", undefined, safetyVerdict);
       }
 
       if (retriedContext) {
         // A one-time NativeGuardian Permit cannot be replayed across a new frame_gen.
         if (approvedGrant) {
-          return this.#finishResult(
-            cmd,
-            startedAt,
-            false,
-            "confirm_stale_context",
-            built.landing,
-            safetyVerdict,
-          );
+          return refuse("confirm_stale_context", built.landing, safetyVerdict);
         }
         built =
           this.#buildGuiCommands(cmd, frame, {
@@ -3072,19 +3203,12 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (needsLease && !this.#ensureTaskLease()) {
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          "lease_preempted",
-          undefined,
-          safetyVerdict,
-        );
+        return refuse("lease_preempted", undefined, safetyVerdict);
       }
 
       const localScroll = this.#localScroll.get(cmd);
       if (localScroll && !localScroll.current(frame)) {
-        return this.#finishResult(cmd, startedAt, false, "stale_scroll_target");
+        return refuse("stale_scroll_target");
       }
       const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
@@ -3095,9 +3219,10 @@ export class CompanionExecutor implements LiveExecutor {
       if (
         binding &&
         (mode !== "drive" ||
-          this.#getMode() !== "drive" ||
           !permitsControl(safetyVerdict) ||
-          binding !== this.#controlBinding ||
+          binding !== this.#controlBinding?.target ||
+          this.#controlBinding.claimed ||
+          !this.#controlBinding.current() ||
           this.#latestMeta?.seq !== binding.seq ||
           this.#latestMeta.frame_gen !== frame?.frameGen ||
           this.#latestMeta.capture_pid !== binding.pid ||
@@ -3108,14 +3233,12 @@ export class CompanionExecutor implements LiveExecutor {
           cmdsToSend[0]?.element?.table_id !== binding.tableId ||
           cmdsToSend[0].element.index !== binding.index)
       ) {
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          "stale_control_target",
-        );
+        return refuse("stale_control_target");
       }
-      if (binding) this.#controlBinding = undefined;
+      // Reserve this one-shot binding before yielding. Denial, cancellation
+      // and concurrent attempts must not enable a second use.
+      if (binding && this.#controlBinding) this.#controlBinding.claimed = true;
+      const leaseEpoch = this.#taskLease?.epoch;
       const summary = cmdsToSend.map((c) => c.line).join("; ") || cmd.raw;
 
       if (needsLease && mode === "drive" && this.#onBeforePhysicalInput) {
@@ -3126,19 +3249,42 @@ export class CompanionExecutor implements LiveExecutor {
           signal,
         });
         if (signal.aborted) {
-          return this.#finishResult(cmd, startedAt, false, "aborted");
+          return refuse("aborted");
         }
         if (this.#getMode() !== "drive") {
-          return this.#finishResult(cmd, startedAt, false, "mode_changed");
+          return refuse("mode_changed");
         }
         if (barrier && barrier.allowed === false) {
-          return this.#finishResult(
-            cmd,
-            startedAt,
-            false,
-            barrier.reason ?? "foreground_lease_denied",
-          );
+          return refuse(barrier.reason ?? "foreground_lease_denied");
         }
+      }
+
+      // Report lease loss before checking for a superseded utterance. A new
+      // goal cannot turn an expired reservation into a fresh model turn.
+      if (
+        local &&
+        (leaseEpoch === undefined ||
+          this.#leaseManager.currentSnapshot()?.epoch !== leaseEpoch)
+      ) {
+        return refuse("lease_preempted");
+      }
+
+      // The foreground lease handshake can outlive the observation. Never
+      // pair the new frame number with a previously checked AX handle or PID.
+      if (localScroll && !localScroll.current(frame)) {
+        return refuse("stale_scroll_target");
+      }
+      if (binding) {
+        if (
+          binding !== this.#controlBinding?.target ||
+          !this.#controlBinding.current()
+        ) {
+          return refuse("stale_control_target");
+        }
+        this.#controlBinding = undefined;
+      }
+      if (needsLease && !this.#isCurrentInputLease(sessionId, leaseEpoch)) {
+        return refuse("lease_preempted");
       }
 
       const frameSeq =
@@ -3193,6 +3339,9 @@ export class CompanionExecutor implements LiveExecutor {
         needsLease && this.#taskLease
           ? this.#leaseManager.reserveInput(this.#taskLease)
           : undefined;
+      if (needsLease && !releaseInput) {
+        return refuse("lease_preempted");
+      }
       this.#pinSessionInput(sessionId, releaseInput, cmdId);
       this.#onBeforeDispatch?.(cmdId, summary);
 
@@ -3205,6 +3354,8 @@ export class CompanionExecutor implements LiveExecutor {
         signal,
         receiptTimeoutOverride,
       );
+      // Only a command crossing the transport boundary can require cleanup.
+      if (built.holdsInput) this.#anyHeldDuringTask = true;
       const sent = this.#transport.sendJson("computer.commands", payload);
       if (!sent) {
         this.#cancelReceiptWaiter(cmdId);
@@ -3861,9 +4012,6 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestMeta?.seq,
       this.#latestAx?.table_id,
     );
-    this.#anyHeldDuringTask = true;
-    this.#activeHeldKeys.add(key);
-
     const downItems: readonly ComputerCommandItem[] = approvedGrant
       ? [approvedGrant.command]
       : [{ line: `hold ${key}`, verb: "hold", args: [key] }];
@@ -3875,12 +4023,13 @@ export class CompanionExecutor implements LiveExecutor {
       signal,
       this.#receiptTimeoutMs,
       approvedGrant,
+      key,
     );
     if (!downRes.sent || (!downRes.ok && !signal.aborted)) {
       if (
-        !downRes.sent ||
-        (downRes.error !== "effect_unknown" &&
-          downRes.error !== "command_result_timeout")
+        downRes.sent &&
+        downRes.error !== "effect_unknown" &&
+        downRes.error !== "command_result_timeout"
       ) {
         this.#activeHeldKeys.delete(key);
       }
@@ -3950,6 +4099,7 @@ export class CompanionExecutor implements LiveExecutor {
     signal: AbortSignal,
     receiptTimeoutMs: number,
     approvedGrant?: ApprovedGuardianGrant,
+    heldKey?: string,
   ): Promise<{
     readonly sent: boolean;
     readonly ok: boolean;
@@ -3972,6 +4122,7 @@ export class CompanionExecutor implements LiveExecutor {
 
       const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
+      const leaseEpoch = this.#taskLease?.epoch;
 
       if (needsLease && mode === "drive" && this.#onBeforePhysicalInput) {
         const barrier = await this.#onBeforePhysicalInput({
@@ -3993,6 +4144,9 @@ export class CompanionExecutor implements LiveExecutor {
             error: barrier.reason ?? "foreground_lease_denied",
           };
         }
+      }
+      if (needsLease && !this.#isCurrentInputLease(sessionId, leaseEpoch)) {
+        return { sent: false, ok: false, error: "lease_preempted" };
       }
 
       const frameSeq =
@@ -4044,6 +4198,9 @@ export class CompanionExecutor implements LiveExecutor {
         needsLease && this.#taskLease
           ? this.#leaseManager.reserveInput(this.#taskLease)
           : undefined;
+      if (needsLease && !releaseInput) {
+        return { sent: false, ok: false, error: "lease_preempted" };
+      }
       this.#pinSessionInput(sessionId, releaseInput, cmdId);
       this.#onBeforeDispatch?.(cmdId, summary);
 
@@ -4052,6 +4209,10 @@ export class CompanionExecutor implements LiveExecutor {
         signal,
         receiptTimeoutMs,
       );
+      if (heldKey !== undefined) {
+        this.#anyHeldDuringTask = true;
+        this.#activeHeldKeys.add(heldKey);
+      }
       const sent = this.#transport.sendJson("computer.commands", payload);
       if (!sent) {
         this.#cancelReceiptWaiter(cmdId);
@@ -4300,7 +4461,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "move": {
-        const pt = this.#projectPoint(
+        const pt = this.#projectPointerPoint(
           Number(cmd.args.x ?? 0),
           Number(cmd.args.y ?? 0),
           frame,
@@ -4325,7 +4486,7 @@ export class CompanionExecutor implements LiveExecutor {
       case "double_click": {
         const rawX = Number(cmd.args.x ?? 0);
         const rawY = Number(cmd.args.y ?? 0);
-        const pt = this.#projectPoint(rawX, rawY, frame);
+        const pt = this.#projectPointerPoint(rawX, rawY, frame);
         const isDouble = cmd.verb === "double_click";
         const button =
           cmd.verb === "right_click"
@@ -4340,8 +4501,14 @@ export class CompanionExecutor implements LiveExecutor {
             : this.#resolveAxHit(pt.gx, pt.gy, cmd.exactControl);
         if (axMatch) {
           const [bx, by, bw, bh] = axMatch.element.bounds;
-          const cx = round2(bx + bw / 2);
-          const cy = round2(by + bh / 2);
+          const preservePoint =
+            !cmd.exactControl &&
+            this.#getMode() === "drive" &&
+            POSITIONAL_AX_ROLES.has(axMatch.element.role);
+          // Windows center() uses integer division for element bounds.
+          const center = this.#targetOs === "windows" ? Math.floor : round2;
+          const cx = preservePoint ? pt.gx : center(bx + bw / 2);
+          const cy = preservePoint ? pt.gy : center(by + bh / 2);
           const snappedLanding = this.#unprojectGlobalPoint(cx, cy, frame);
           const wireVerb = isDouble ? "double" : "click";
           const wireArgs = isDouble
@@ -4359,6 +4526,7 @@ export class CompanionExecutor implements LiveExecutor {
                 element: {
                   table_id: axMatch.tableId,
                   index: axMatch.element.n,
+                  ...(preservePoint ? { preserve_point: true } : {}),
                 },
                 target: makeTarget(cx, cy, pt.displayId),
                 click_count: isDouble ? 2 : 1,
@@ -4413,12 +4581,12 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "drag": {
-        const start = this.#projectPoint(
+        const start = this.#projectPointerPoint(
           Number(cmd.args.x1 ?? 0),
           Number(cmd.args.y1 ?? 0),
           frame,
         );
-        const end = this.#projectPoint(
+        const end = this.#projectPointerPoint(
           Number(cmd.args.x2 ?? 0),
           Number(cmd.args.y2 ?? 0),
           frame,
@@ -4441,7 +4609,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "mouse_down": {
-        const pt = this.#projectPoint(
+        const pt = this.#projectPointerPoint(
           Number(cmd.args.x ?? 0),
           Number(cmd.args.y ?? 0),
           frame,
@@ -4470,7 +4638,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "mouse_up": {
-        const pt = this.#projectPoint(
+        const pt = this.#projectPointerPoint(
           Number(cmd.args.x ?? 0),
           Number(cmd.args.y ?? 0),
           frame,
@@ -4498,7 +4666,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "scroll": {
-        const pt = this.#projectPoint(
+        const pt = this.#projectPointerPoint(
           Number(cmd.args.x ?? 0),
           Number(cmd.args.y ?? 0),
           frame,
@@ -4682,7 +4850,7 @@ export class CompanionExecutor implements LiveExecutor {
   ): BuiltGuiCommands | undefined {
     if (framePairs.length < 2) return undefined;
     const projected = framePairs.map(([fx, fy]) =>
-      this.#projectPoint(fx, fy, frame),
+      this.#projectPointerPoint(fx, fy, frame),
     );
     const first = projected[0]!;
     const last = projected[projected.length - 1]!;
@@ -4797,10 +4965,19 @@ export class CompanionExecutor implements LiveExecutor {
     return await this.#switchCaptureToDisplay(targetDisplay, frame, signal);
   }
 
+  #projectPointerPoint(
+    fx: number,
+    fy: number,
+    frame: LiveFrame | undefined,
+  ): ProjectedPoint {
+    return this.#projectPoint(fx, fy, frame, true);
+  }
+
   #projectPoint(
     fx: number,
     fy: number,
     frame: LiveFrame | undefined,
+    pointer = false,
   ): ProjectedPoint {
     const {
       frameW,
@@ -4831,13 +5008,25 @@ export class CompanionExecutor implements LiveExecutor {
       gx = Math.min(gx, rx + rw - 1);
       gy = Math.min(gy, ry + rh - 1);
     }
-    const primaryFrameX = Math.round((rawX / rawW) * frameW);
-    const primaryFrameY = Math.round((rawY / rawH) * frameH);
+    // Hit testing, delivery and feedback must all use the same pixel.
+    // Keep rectangle extents separate: they may end at the display edge.
+    const quantize =
+      pointer && this.#targetOs === "windows" ? windowsPixel : round2;
+    gx = quantize(gx);
+    gy = quantize(gy);
+    if (pointer) {
+      if (gx >= rx + rw) gx = rx + rw - 1;
+      if (gy >= ry + rh) gy = ry + rh - 1;
+    }
     return {
-      gx: round2(gx),
-      gy: round2(gy),
-      frameX: primaryFrameX,
-      frameY: primaryFrameY,
+      gx,
+      gy,
+      frameX: pointer
+        ? frameIndex(gx, rx, rw, frameW)
+        : Math.round(nx * frameW),
+      frameY: pointer
+        ? frameIndex(gy, ry, rh, frameH)
+        : Math.round(ny * frameH),
       ...(activeDisplayId !== undefined ? { displayId: activeDisplayId } : {}),
     };
   }
@@ -4850,9 +5039,7 @@ export class CompanionExecutor implements LiveExecutor {
     const { frameW, frameH, activeRect } =
       this.#resolveFrameMosaicGeometry(frame);
     const [rx, ry, rw, rh] = activeRect;
-    const nx = Math.max(0, Math.min(1, (gx - rx) / Math.max(1, rw)));
-    const ny = Math.max(0, Math.min(1, (gy - ry) / Math.max(1, rh)));
-    return [Math.round(nx * frameW), Math.round(ny * frameH)];
+    return [frameIndex(gx, rx, rw, frameW), frameIndex(gy, ry, rh, frameH)];
   }
 
   #projectPointPairs(
@@ -4902,6 +5089,7 @@ export class CompanionExecutor implements LiveExecutor {
   hasHighConfidenceAxHit(
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
+    targetGoal?: string,
   ): boolean {
     if (
       cmd.kind !== "gui" ||
@@ -4921,16 +5109,39 @@ export class CompanionExecutor implements LiveExecutor {
     ) {
       return false;
     }
-    const pt = this.#projectPoint(rawX, rawY, frame);
+    const pt = this.#projectPointerPoint(rawX, rawY, frame);
     const hit = this.#resolveAxHit(pt.gx, pt.gy, undefined, {
       allowVerifiedHintFreshness: true,
     });
-    return (
-      hit !== undefined &&
-      hit.element.enabled !== false &&
-      hit.element.bounds[2] > 0 &&
-      hit.element.bounds[3] > 0
-    );
+    if (
+      hit === undefined ||
+      hit.element.enabled === false ||
+      hit.element.bounds[2] <= 0 ||
+      hit.element.bounds[3] <= 0
+    ) {
+      return false;
+    }
+    if (targetGoal && hit.element.name.trim().length > 0) {
+      const axText =
+        `${hit.element.name} ${hit.element.value ?? ""} ${hit.element.ax_identifier ?? ""}`.toLowerCase();
+      const asciiTargetTokens = extractGoalAsciiTargetTokens(targetGoal);
+      if (
+        asciiTargetTokens.length > 0 &&
+        !asciiTargetTokens.some((tok) => axText.includes(tok))
+      ) {
+        return false;
+      }
+      if (asciiTargetTokens.length === 0 && /[\u4e00-\u9fff]/.test(axText)) {
+        const cjkTargetTokens = extractGoalCjkTargetTokens(targetGoal);
+        if (
+          cjkTargetTokens.length > 0 &&
+          !cjkTargetTokens.some((tok) => axText.includes(tok))
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   #resolveAxHit(
@@ -5035,6 +5246,14 @@ export class CompanionExecutor implements LiveExecutor {
   // ---------------------------------------------------------------------------
   // Lease & non-blocking receipt helpers
   // ---------------------------------------------------------------------------
+
+  #isCurrentInputLease(sessionId: string, epoch: number | undefined): boolean {
+    return (
+      epoch !== undefined &&
+      this.#getSessionId() === sessionId &&
+      this.#taskLease?.epoch === epoch
+    );
+  }
 
   #ensureTaskLease(forceHeartbeat = false): DesktopActuatorLease | undefined {
     const existing = this.#taskLease;
@@ -5879,9 +6098,9 @@ export class CompanionExecutor implements LiveExecutor {
         bw > 0 &&
         bh > 0 &&
         gx >= bx &&
-        gx <= bx + bw &&
+        gx < bx + bw &&
         gy >= by &&
-        gy <= by + bh
+        gy < by + bh
       ) {
         const area = bw * bh;
         if (!best || area < best.area) {
@@ -6169,6 +6388,24 @@ export class CompanionExecutor implements LiveExecutor {
         targetBundleId,
         command: primaryCmd,
       },
+    };
+  }
+
+  #rejectLocalTarget(
+    command: LiveCommand,
+    startedAt: number,
+    error: string,
+    verdict?: SafetyVerdict,
+  ): LiveActionResult {
+    return {
+      command,
+      ...(verdict ? { verdict } : {}),
+      startedAt,
+      finishedAt: Math.max(startedAt, this.#clock()),
+      ok: false,
+      preempted: true,
+      notDispatched: true,
+      error,
     };
   }
 

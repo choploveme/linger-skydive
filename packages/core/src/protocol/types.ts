@@ -297,6 +297,8 @@ export interface ComputerLabelUpdatedData {
 }
 
 export interface ComputerCommandElementRef {
+  /** Keep the requested foreground click position while revalidating this element. */
+  readonly preserve_point?: boolean;
   /** Revalidate a model-selected text cue just before a dependent click. */
   readonly cue_index?: number;
   readonly table_id: string;
@@ -900,7 +902,10 @@ export interface CapturePowerData {
 
 export interface CaptureStateData {
   readonly state: SkydiveCaptureLifecycleState;
+  /** Power lifecycle generation, independent of the frame fence. */
   readonly generation: number;
+  /** Minimum valid frame generation after wake_refresh (newer companions). */
+  readonly frame_gen?: number;
   readonly drained_commands: number;
   readonly drained_inspects: number;
   readonly reason?: string;

@@ -477,17 +477,20 @@ public struct ElementRef: Codable, Equatable, Sendable {
     public let tableId: String
     public let index: Int
     public let cueIndex: Int?
+    public let preservePoint: Bool?
 
-    public init(tableId: String, index: Int, cueIndex: Int? = nil) {
+    public init(tableId: String, index: Int, cueIndex: Int? = nil, preservePoint: Bool? = nil) {
         self.tableId = tableId
         self.index = index
         self.cueIndex = cueIndex
+        self.preservePoint = preservePoint
     }
 
     enum CodingKeys: String, CodingKey {
         case tableId = "table_id"
         case index
         case cueIndex = "cue_index"
+        case preservePoint = "preserve_point"
     }
 }
 

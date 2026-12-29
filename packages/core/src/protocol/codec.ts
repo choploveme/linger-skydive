@@ -1015,13 +1015,14 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           d.state === "draining" ||
           d.state === "hibernated") &&
           isNonNegativeSafeInt(d.generation) &&
+          (d.frame_gen === undefined || isNonNegativeSafeInt(d.frame_gen)) &&
           isNonNegativeSafeInt(d.drained_commands) &&
           isNonNegativeSafeInt(d.drained_inspects) &&
           (d.reason === undefined || typeof d.reason === "string") &&
           (d.request_id === undefined ||
             (isNonEmptyString(d.request_id) && d.request_id.length <= 128)),
         env.type,
-        "requires state in {active, draining, hibernated}, safe integer generation, drained_commands, drained_inspects, and optional request_id (1..128 chars)",
+        "requires state in {active, draining, hibernated}, safe integer generation, optional frame_gen, drained_commands, drained_inspects, and optional request_id (1..128 chars)",
       );
       return env as unknown as CompanionToHostMessage;
 

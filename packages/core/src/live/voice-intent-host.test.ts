@@ -99,7 +99,7 @@ async function fixture(
   const send = (text: string) =>
     client.sendEnvelope("input.text", { source: "voice", text });
   const counters = () => host.getFullDuplexRuntimeSnapshot().voiceTriage;
-  return { host, client, send, counters, says, synthesized };
+  return { host, client, send, counters, says, synthesized, pair };
 }
 
 describe("voice final intent routing", () => {
@@ -215,6 +215,52 @@ describe("voice final intent routing", () => {
       );
       expect(counters().new_task).toBe(1);
       expect(counters().progress_query).toBe(0);
+    },
+  );
+  it.each(["disconnect", "screen revocation"])(
+    "clears speaking state when %s interrupts classification",
+    async (reason) => {
+      const pending = vi.fn<VoiceIntentClassifier>(() => new Promise(() => {}));
+      const { host, client, send, pair } = await fixture(pending);
+      await host.reconfigureVoice({ voiceMode: "push-to-talk" });
+      const frame = {
+        seq: 1,
+        companionSeq: 1,
+        frameGen: 1,
+        ts: Date.now(),
+        jpeg: Uint8Array.of(1),
+        width: 100,
+        height: 80,
+      };
+      const route = () => host.triggerRouter.onFrame(frame, 0).action;
+      client.sendEnvelope("voice.speech_onset", { seq: 1, monotonic_ms: 1000 });
+      expect(route()).toBe("skipped_speaking");
+      send("往下滑");
+      expect(pending).toHaveBeenCalledOnce();
+      if (reason === "screen revocation") {
+        client.sendEnvelope("permissions.status", {
+          screen_recording: "denied",
+          accessibility: "granted",
+          microphone: "granted",
+          relaunch_required: false,
+        });
+      } else {
+        client.close();
+        const next = pair.createCompanionClient();
+        next.connect();
+        next.sendEnvelope("auth", {
+          token: host.authToken,
+          protocol_version: 1,
+          protocol_minor: 1,
+          app_version: "test",
+          pid: 1234,
+          capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+        });
+      }
+      expect(host.loop.isSoftPaused).toBe(false);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(pending.mock.calls[0]?.[1].aborted).toBe(true);
+      expect(route()).toBe("skipped_threshold");
     },
   );
   it.each(["stop", "privacy", "newer final", "disconnect"])(

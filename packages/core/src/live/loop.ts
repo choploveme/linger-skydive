@@ -53,6 +53,10 @@ import {
   downscaleJpegWithDimensions,
   extractRoiTargetObjective,
   formatMotionKinematicsNote,
+  isRoiPointClick,
+  isSingleTargetReviewGoal,
+  localRoiRect,
+  type RoiRect,
   parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
   selectRoiZoomProfile,
@@ -208,6 +212,7 @@ export interface LiveLoopOptions {
   readonly hasHighConfidenceAxHit?: (
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
+    targetGoal?: string,
   ) => boolean;
   /** Optional shared per-task and UTC-daily token budget guard. */
   readonly tokenBudgetGuard?: TokenBudgetGuard;
@@ -506,6 +511,59 @@ function matchInstantClear(text: string): LiveCommand | undefined {
   return matchInstantLiveClear(text);
 }
 
+const CANVAS_DRAWING_APP_RE =
+  /(?:freeform|无边记|figma|excalidraw|sketch|photoshop|illustrator|procreate|\bpaint\b|paintbrush|tldraw|miro|whiteboard|canva|krita|gimp|pixelmator|affinity|preview|预览|keynote|powerpoint|onenote|goodnotes|notability|concepts|画图|画板|白板)/i;
+
+const CANVAS_DRAWING_GOAL_RE =
+  /(?:画板|白板|涂鸦|手绘|canvas|freeform|figma|excalidraw|sketchpad|draw (?:a |an )?(?:circle|ellipse) (?:in|on|inside))/i;
+
+const SCREEN_ANNOTATION_SHAPE_GOAL_RE =
+  /(?:圈出|圈一下|圈出来|再圈|画个?红圈|标出|标注|框出|框一下|红圈|\bcircle (?:the|that|this|it|where)\b|\bhighlight (?:the|that|this)\b|\boutline (?:the|that|this)\b|\bannotate\b)/i;
+
+function isCanvasDrawingSurface(
+  frontmostApp: string | undefined,
+  targetGoal: string | undefined,
+): boolean {
+  if (frontmostApp && CANVAS_DRAWING_APP_RE.test(frontmostApp)) return true;
+  if (targetGoal && CANVAS_DRAWING_GOAL_RE.test(targetGoal)) return true;
+  return false;
+}
+
+function isScreenAnnotationShapeGoal(targetGoal: string | undefined): boolean {
+  if (!targetGoal) return false;
+  if (CANVAS_DRAWING_GOAL_RE.test(targetGoal)) return false;
+  return SCREEN_ANNOTATION_SHAPE_GOAL_RE.test(targetGoal);
+}
+
+function promoteBareAnnotationShape(
+  cmd: LiveCommand,
+  mode: SkydiveMode,
+  frontmostApp: string | undefined,
+  targetGoal: string | undefined,
+): LiveCommand {
+  if (
+    cmd.kind !== "gui" ||
+    (cmd.verb !== "circle" && cmd.verb !== "ellipse")
+  ) {
+    return cmd;
+  }
+  const shouldPromote =
+    mode === "guide" ||
+    (isScreenAnnotationShapeGoal(targetGoal) &&
+      !isCanvasDrawingSurface(frontmostApp, targetGoal));
+  if (!shouldPromote) return cmd;
+  return {
+    ...cmd,
+    kind: "overlay",
+    args: {
+      ...cmd.args,
+      color: cmd.args.color ?? "coral",
+      width: cmd.args.width ?? 5,
+      ttlMs: cmd.args.ttlMs ?? 10_000,
+    },
+  };
+}
+
 function extractLeadingSayCommand(plan: string): LiveCommand | undefined {
   const firstLine = plan
     .split(/\r?\n/)
@@ -633,7 +691,11 @@ export class LiveLoop {
     | undefined;
   readonly #inspectRoi: LiveRoiInspector | undefined;
   readonly #customHasHighConfidenceAxHit:
-    | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
+    | ((
+        cmd: LiveCommand,
+        frame: LiveFrame | undefined,
+        targetGoal?: string,
+      ) => boolean)
     | undefined;
 
   #maxModelLenChecked = false;
@@ -2723,6 +2785,7 @@ export class LiveLoop {
     let realtimePrematureDoneNudges = 0;
     // Cross-burst progress-renewed stall budget (never blindly wiped on SlowGear `keep_running`).
     let consecutiveStalledBursts = 0;
+    let consecutivePlannedWaitReflects = 0;
     let postRoiZoomMisses = 0;
     let awaitingSlowRoiVerification = false;
     let slowReflectionCount = 0;
@@ -2761,7 +2824,7 @@ export class LiveLoop {
     // Keep the landing through a fast done until the corresponding reflection.
     // The frame is an anchor for scope/coordinates, never an extra attachment.
     let lastLanding:
-      | { point: readonly [number, number]; frame: LiveFrame }
+      | { point: readonly [number, number]; frame: LiveFrame; scope?: number }
       | undefined;
     const landingFor = (image: LiveFrame | undefined) => {
       if (!lastLanding || !image || image.secureInput) return undefined;
@@ -2770,8 +2833,8 @@ export class LiveLoop {
         frame.width <= 0 ||
         frame.height <= 0 ||
         (this.#observations &&
-          (!this.#observations.contains(frame) ||
-            !this.#observations.contains(image)))
+          (lastLanding.scope === undefined ||
+            lastLanding.scope !== this.#observations.scopeOf(image)))
       )
         return undefined;
       const landing: readonly [number, number] =
@@ -2848,6 +2911,7 @@ export class LiveLoop {
         nearClickWindow.clear();
         consecutiveStaticNoProgressGuiSteps = 0;
         consecutiveStalledBursts = 0;
+        consecutivePlannedWaitReflects = 0;
         postRoiZoomMisses = 0;
         awaitingSlowRoiVerification = false;
         lastStuckSignal = undefined;
@@ -3079,24 +3143,27 @@ export class LiveLoop {
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
       const executionFrame = currentFrame;
-      // Only the two local planners can request a structural table. All other
-      // steps enter Fast synchronously, even on a peer with no AX data.
-      if (
-        executionFrame &&
+      // The input barrier can yield after planning. Direct executors need
+      // the same live-intent check as the host wrapper at dispatch time.
+      const permitted = () =>
+        !signal.aborted &&
+        !this.#softPaused &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#goalAmendments.length;
+      const mayPropose =
         turnIndex === 1 &&
+        !drainedNotes.length &&
+        this.#params.reflectMode === "smart" &&
+        permitted();
+      if (
+        mayPropose &&
         this.#os === "macos" &&
         this.#getMode() === "drive" &&
-        this.#params.reflectMode === "smart" &&
-        !this.#softPaused &&
-        !drainedNotes.length &&
-        !this.#hasPendingLiveSpeech &&
-        !this.#goalAmendments.length &&
+        executionFrame &&
         this.#frames.latest() === executionFrame
       ) {
         const lookup = this.#executor.prepareLocalTable?.(
-          effectiveGoal,
-          executionFrame,
-          signal,
+          effectiveGoal, executionFrame, signal,
         );
         if (lookup) {
           await lookup;
@@ -3104,32 +3171,31 @@ export class LiveLoop {
         }
       }
       const scroll =
-        turnIndex === 1 &&
+        mayPropose && permitted() &&
         this.#os === "macos" &&
         this.#getMode() === "drive" &&
-        this.#params.reflectMode === "smart" &&
-        !this.#softPaused &&
-        !drainedNotes.length &&
-        !this.#hasPendingLiveSpeech &&
-        !this.#goalAmendments.length &&
         executionFrame
-          ? this.#executor.prepareScroll?.(effectiveGoal, executionFrame)
+          ? this.#executor.prepareScroll?.(
+              effectiveGoal,
+              executionFrame,
+              permitted,
+            )
           : undefined;
       // A miss goes straight to the regular Fast / Slow path.
       const control =
         !scroll &&
-        turnIndex === 1 &&
-        !this.#softPaused &&
-        !drainedNotes.length &&
-        !this.#hasPendingLiveSpeech &&
-        !this.#goalAmendments.length &&
-        this.#params.reflectMode === "smart" &&
+        mayPropose && permitted() &&
         executionFrame &&
         stepTs - executionFrame.ts < this.#params.finalVoiceFrameReuseMs &&
         this.#frames.latest()?.seq === executionFrame.seq
-          ? this.#executor.planExactControl?.(effectiveGoal, executionFrame)
+          ? this.#executor.planExactControl?.(
+              effectiveGoal,
+              executionFrame,
+              permitted,
+            )
           : undefined;
-      const localCommand = scroll?.command ?? control?.command;
+      const proposal = scroll ?? control;
+      const localCommand = proposal?.command;
       const shouldSkip4KRoiZoom = skipNext4KRoiZoom || !!control;
       skipNext4KRoiZoom = false;
       const stepRes = await this.#runFastStep({
@@ -3153,6 +3219,40 @@ export class LiveLoop {
         targetAbortState,
         onFirstAction,
       });
+
+      // These shortcuts are first-step proposals only. A local refusal has
+      // no OS receipt. Never infer this from a wire error or retry the action.
+      if (proposal && stepRes.results[0]?.notDispatched) {
+        this.#currentTaskStep = 0;
+        if (signal.aborted || stepRes.interrupted)
+          return {
+            steps: 0,
+            status: handle.interruptStatus ?? "cancelled",
+            reason: handle.interruptReason,
+          };
+        // A new utterance can supersede the proposal, never a lease denial,
+        // safety refusal or change of capture context.
+        const reason = stepRes.results[0].error;
+        if (
+          (this.#goalAmendments.length || this.#hasPendingLiveSpeech) &&
+          (reason === "stale_control_target" ||
+            reason === "stale_scroll_target" ||
+            reason === "preempted:control_context_changed") &&
+          proposal.contextCurrent?.() === true &&
+          !this.#softPaused &&
+          executionFrame &&
+          !executionFrame.secureInput &&
+          this.#getMode() === "drive" &&
+          this.#observations?.contains(executionFrame) !== false
+        ) {
+          // The new notes suppress both shortcuts on the new first turn.
+          turnIndex--;
+          step--;
+          burst--;
+          continue;
+        }
+        return { steps: 0, status: "paused", reason };
+      }
 
       if (turnIndex === 1 && stepRes.ttftMs !== undefined) {
         firstStepTtftMs = stepRes.ttftMs;
@@ -3640,6 +3740,7 @@ export class LiveLoop {
             !stepRes.lastDragStart && marked?.pointerMarker
               ? { point: marked.pointerMarker, frame: marked }
               : { point: stepRes.lastPointerLanding, frame: executionFrame };
+          lastLanding.scope = this.#observations?.scopeOf(lastLanding.frame);
         }
         prevDragStart = stepRes.lastDragStart;
 
@@ -4316,7 +4417,7 @@ export class LiveLoop {
       }
       if (bareDoneWithoutAction) {
         slowWarnings.push(
-          "Fast gear emitted done without executing any GUI, overlay, or say action — critically verify from the screenshot whether the requested target is genuinely absent/already complete or if an action is still required.",
+          "Fast gear emitted done without executing any GUI, overlay, or say action — verify from the screenshot whether the request is satisfied or an action is still required.",
         );
       }
       if (prematureProgressDone) {
@@ -4453,8 +4554,39 @@ export class LiveLoop {
           "slow",
           this.#lastActionFinishedAt,
         );
+        // A clean first-turn stop can mean uncertainty, regardless of the
+        // wording (or language) of the Fast summary. Never shortcut execution.
+        const reviewGoal = resolveEffectiveGoal();
+        const singleTarget =
+          turnIndex === 1 &&
+          handle.kind === "task" &&
+          (bareDoneWithoutAction || gaveUpWithNoop) &&
+          !prematureProgressDone &&
+          !explicitRepeat &&
+          !stepHadPreempted &&
+          !stepHadError &&
+          !stepRes.parseErrorCount &&
+          !burstExecutedAccumulator.length &&
+          !stepRes.waitCount &&
+          !drainedNotes.length &&
+          !realtimeStreamActive &&
+          !executorIsMouseHeld &&
+          !windowHasSecureInput &&
+          slowPostFrame !== undefined &&
+          slowPostFrame === executionFrame &&
+          isSingleTargetReviewGoal(reviewGoal);
         slowRes = await this.#slowGear.reflect({
-          goal: resolveEffectiveGoal(),
+          goal: reviewGoal,
+          ...(singleTarget
+            ? {
+                isTargetFrameCurrent: () =>
+                  permitted() &&
+                  this.#getMode() === "drive" &&
+                  !this.#liveNotes.length &&
+                  this.#frames.latest() === slowPostFrame &&
+                  this.#getCoordinateSpace() === coordSpace,
+              }
+            : {}),
           step: reportedSteps(),
           maxSteps,
           executed: burstExecutedAccumulator,
@@ -4717,6 +4849,16 @@ export class LiveLoop {
       };
 
       if (reflectSignal.aborted) continue;
+      // Exhausting repeated probes is not a negative visual verdict. Do not
+      // launch quadrant rescue solely on the original unverified Fast summary.
+      if (slowRes.repeatedRoi) {
+        return {
+          steps: reportedSteps(),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+          status: "paused",
+          reason: "repeated_roi",
+        };
+      }
       if (slowRes.decision.taskCompleted || !slowRes.decision.shouldContinue) {
         if (
           !slowRes.decision.taskCompleted &&
@@ -4808,19 +4950,37 @@ export class LiveLoop {
         const leadingSay =
           extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
           buildReplyCommand(slowRes.decision.userReply);
-        if (leadingSay && !signal.aborted) {
-          onFirstAction(this.#clock());
+        if (leadingSay && !reflectSignal.aborted) {
+          const startedAt = this.#clock();
           this.#emit({
             type: "command.dispatched",
             taskId: handle.taskId,
             command: leadingSay,
             step: turnIndex,
           });
-          if (reflectSignal.aborted) continue;
+          // A dispatch listener may synchronously replace the intent.
+          // Close its event pair without executing or recording stale speech.
+          if (reflectSignal.aborted) {
+            this.#emit({
+              type: "command.result",
+              taskId: handle.taskId,
+              result: {
+                command: leadingSay,
+                ok: false,
+                preempted: true,
+                notDispatched: true,
+                error: "preempted:reflection_invalidated",
+                startedAt,
+                finishedAt: this.#clock(),
+              },
+            });
+            continue;
+          }
+          onFirstAction(startedAt);
           const sayRes = await this.#executor.execute(
             leadingSay,
             currentFrame,
-            signal,
+            reflectSignal,
           );
           if (!sayRes.preempted) {
             this.#recordActionFinished(sayRes.finishedAt);
@@ -4841,8 +5001,22 @@ export class LiveLoop {
         };
       }
 
+      const slowPlannedWaitWithProgress =
+        slowRes.decision.progressMade === true &&
+        slowRes.decision.stuck !== true &&
+        effectiveBurstStallSignal === undefined &&
+        !burstHadGuiAttempt &&
+        /^\s*(?:1\)\s*)?wait\b/i.test(slowRes.decision.nextActionPlan) &&
+        consecutivePlannedWaitReflects < 4;
+      if (slowPlannedWaitWithProgress) {
+        consecutivePlannedWaitReflects += 1;
+      } else {
+        consecutivePlannedWaitReflects = 0;
+      }
+
       const burstStalled =
         !realtimeStallExcluded &&
+        !slowPlannedWaitWithProgress &&
         (effectiveBurstStallSignal !== undefined ||
           slowRes.decision.stuck === true ||
           slowRes.decision.progressMade === false ||
@@ -4978,7 +5152,8 @@ export class LiveLoop {
     timingOut?: { visionJoinMs?: number; visionJoined?: boolean },
   ): Promise<LiveFrame | undefined> {
     const store = this.#observations;
-    if (!store?.contains(frame) || frame.secureInput) return frame;
+    const revision = store?.scopeOf(frame);
+    if (!store || revision === undefined || frame.secureInput) return;
     const selected = store.select(frame);
     const session = this.#sessionId;
     let joined = false;
@@ -4994,13 +5169,9 @@ export class LiveLoop {
         timingOut.visionJoinMs = Math.max(0, this.#clock() - joinStart);
       }
     }
-    if (
-      signal.aborted ||
-      session !== this.#sessionId ||
-      !store.contains(selected)
-    )
-      return undefined;
-    const finalFrame = store.select(selected);
+    if (signal.aborted || session !== this.#sessionId) return;
+    const finalFrame = store.resolveJoin(selected, revision);
+    if (!finalFrame) return;
     if (timingOut) {
       timingOut.visionJoined =
         (joined && finalFrame.jpeg === selected.jpeg) ||
@@ -5056,22 +5227,16 @@ export class LiveLoop {
     let modelInputId: number | undefined;
     const userText = axHint ? input.userText + "\n" + axHint : input.userText;
 
-    let requestMessages: ChatMessage[];
-    if (input.ephemeral) {
-      const extraTokens =
-        estimateLiveTextTokens(userText) +
-        images.length * this.#params.imageTokenEstimate;
-      if (this.#ledger.evictIfNeeded(extraTokens)) {
-        this.#metrics?.increment("evictions");
-      }
-      requestMessages = this.#ledger.messagesWithEphemeralUser(
+    const commitUserTurn = () => {
+      // Capture can be invalidated while a local command awaits its receipt.
+      // Keep the text record without restoring a revoked frame for voice reuse.
+      const attach = !input.localCommand || !signal.aborted;
+      this.#ledger.appendUser(
         userText,
-        images,
-        handle.kind,
+        attach ? images : [],
+        input.appendOptions,
       );
-    } else {
-      this.#ledger.appendUser(userText, images, input.appendOptions);
-      if (safeFrames.length > 0) {
+      if (attach && safeFrames.length > 0) {
         this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
       }
       if (
@@ -5166,6 +5331,27 @@ export class LiveLoop {
       if (this.#ledger.evictIfNeeded()) {
         this.#metrics?.increment("evictions");
       }
+    };
+
+    // A local proposal needs no model request. Commit its user turn only
+    // once we know the proposal was not refused before dispatch.
+    let requestMessages: ChatMessage[];
+    if (input.localCommand) {
+      requestMessages = [];
+    } else if (input.ephemeral) {
+      const extraTokens =
+        estimateLiveTextTokens(userText) +
+        images.length * this.#params.imageTokenEstimate;
+      if (this.#ledger.evictIfNeeded(extraTokens)) {
+        this.#metrics?.increment("evictions");
+      }
+      requestMessages = this.#ledger.messagesWithEphemeralUser(
+        userText,
+        images,
+        handle.kind,
+      );
+    } else {
+      commitUserTurn();
       requestMessages = this.#ledger.messages();
     }
 
@@ -5273,6 +5459,12 @@ export class LiveLoop {
       finishWorkerWait();
     };
     signal.addEventListener("abort", onSignalAbort, { once: true });
+
+    const recordUnsent = (result: LiveActionResult) => {
+      this.#executor.discardLocalCommand?.(result.command);
+      results.push(result);
+      this.#emit({ type: "command.result", taskId: handle.taskId, result });
+    };
 
     // Concurrent FIFO command worker (§9.3.2 & §9.3.3).
     const workerPromise = (async (): Promise<void> => {
@@ -5438,7 +5630,12 @@ export class LiveLoop {
           scheduleTerminalStreamAbort?.();
           break;
         }
-        let effectiveCmd = cmd;
+        let effectiveCmd = promoteBareAnnotationShape(
+          cmd,
+          this.#getMode(),
+          input.executionFrame?.frontmostApp,
+          input.targetGoal,
+        );
         const executorHasHeldInput =
           (this.#executor as { hasHeldInput?: boolean }).hasHeldInput === true;
         const hasMotionContext =
@@ -5453,7 +5650,11 @@ export class LiveLoop {
           queue.some(
             (c) => c.kind === "gui" || MOTION_OR_DRAG_VERBS.has(c.verb),
           );
-        const axHit = this.#hasHighConfidenceAxHit(cmd, input.executionFrame);
+        const axHit = this.#hasHighConfidenceAxHit(
+          effectiveCmd,
+          input.executionFrame,
+          input.targetGoal,
+        );
         if (
           !input.skipAuto4KRoiZoom &&
           !roiZoomUsedInStep &&
@@ -5592,7 +5793,7 @@ export class LiveLoop {
         }
 
         const dispatchAt = this.#clock();
-        input.onFirstAction(dispatchAt);
+        if (!input.localCommand) input.onFirstAction(dispatchAt);
         this.#emit({
           type: "command.dispatched",
           taskId: handle.taskId,
@@ -5602,16 +5803,27 @@ export class LiveLoop {
 
         // Dispatch observers can synchronously stop or amend a task.
         if (
-          cmd.exactControl &&
+          input.localCommand &&
           (signal.aborted ||
             this.#softPaused ||
             this.#hasPendingLiveSpeech ||
             this.#goalAmendments.length ||
             !input.executionFrame ||
-            this.#clock() - input.executionFrame.ts >=
-              this.#params.finalVoiceFrameReuseMs)
-        )
+            (cmd.exactControl &&
+              this.#clock() - input.executionFrame.ts >=
+                this.#params.finalVoiceFrameReuseMs))
+        ) {
+          recordUnsent({
+            command: effectiveCmd,
+            ok: false,
+            preempted: true,
+            notDispatched: true,
+            error: "preempted:control_context_changed",
+            startedAt: dispatchAt,
+            finishedAt: this.#clock(),
+          });
           break;
+        }
 
         const isGuiCmd = isLiveGuiCommand(effectiveCmd);
         if (isGuiCmd) {
@@ -5645,6 +5857,11 @@ export class LiveLoop {
         } finally {
           if (isGuiCmd) executingGuiAction = false;
         }
+        if (input.localCommand && res.notDispatched) {
+          recordUnsent(res);
+          break;
+        }
+        if (input.localCommand) input.onFirstAction(dispatchAt);
         if (!res.preempted) {
           this.#recordActionFinished(res.finishedAt);
         }
@@ -6092,6 +6309,22 @@ export class LiveLoop {
     const interrupted =
       abortedMidStream || signal.aborted || streamError !== undefined;
 
+    if (input.localCommand && results[0]?.notDispatched) {
+      // Do not append a fabricated assistant action or emit a Fast step.
+      return {
+        interrupted,
+        results,
+        executedInfos,
+        deferredCount,
+        waitCount,
+        noopCount,
+        parseErrorCount,
+        sawDone,
+        sawEscalate,
+      };
+    }
+    if (input.localCommand) commitUserTurn();
+
     if (interrupted) {
       // Lossless interrupt commit (§9.3.4).
       if (input.ephemeral) {
@@ -6226,18 +6459,20 @@ export class LiveLoop {
   #hasHighConfidenceAxHit(
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
+    targetGoal?: string,
   ): boolean {
     if (this.#customHasHighConfidenceAxHit) {
-      return this.#customHasHighConfidenceAxHit(cmd, frame);
+      return this.#customHasHighConfidenceAxHit(cmd, frame, targetGoal);
     }
     const candidate = this.#executor as {
       hasHighConfidenceAxHit?: (
         cmd: LiveCommand,
         frame: LiveFrame | undefined,
+        targetGoal?: string,
       ) => boolean;
     };
     if (typeof candidate.hasHighConfidenceAxHit === "function") {
-      return candidate.hasHighConfidenceAxHit(cmd, frame);
+      return candidate.hasHighConfidenceAxHit(cmd, frame, targetGoal);
     }
     return false;
   }
@@ -6256,6 +6491,7 @@ export class LiveLoop {
     readonly maxImageEdge?: number;
     readonly systemPromptFactory?: (coordSpec: string) => string;
     readonly precropped?: {
+      readonly actualRect: RoiRect;
       readonly jpeg: Uint8Array;
       readonly width: number;
       readonly height: number;
@@ -6321,10 +6557,12 @@ export class LiveLoop {
     let roiJpeg: Uint8Array | undefined;
     let roiW = 0;
     let roiH = 0;
+    let actualRect: RoiRect | undefined;
     if (input.precropped) {
       roiJpeg = input.precropped.jpeg;
       roiW = input.precropped.width;
       roiH = input.precropped.height;
+      actualRect = input.precropped.actualRect;
     } else if (this.#inspectRoi) {
       try {
         const res = await this.#inspectRoi({
@@ -6337,6 +6575,7 @@ export class LiveLoop {
           roiJpeg = res.jpeg;
           roiW = res.width;
           roiH = res.height;
+          actualRect = res.actualRect;
         }
       } catch {
         roiJpeg = undefined;
@@ -6358,6 +6597,7 @@ export class LiveLoop {
         roiJpeg = cropped.jpeg;
         roiW = cropped.width;
         roiH = cropped.height;
+        actualRect = localRoiRect(cropped, coordSpace, frame);
       }
     }
     if (!roiJpeg || roiW <= 0 || roiH <= 0 || signal.aborted) {
@@ -6419,6 +6659,7 @@ export class LiveLoop {
     const prevModelUsage = this.#model.lastUsage;
     let stage2Cmd: LiveCommand | undefined;
     let stage2Raw = "";
+    let streamComplete = false;
     let stage2BudgetExceeded = false;
     let stage2CallMetrics: LiveModelCallMetrics | undefined;
     let stage2StreamHandle: LiveModelStreamHandle | undefined;
@@ -6450,11 +6691,16 @@ export class LiveLoop {
       try {
         while (!stage2Ac.signal.aborted) {
           const next = await nextChunkOrAbort(iterator, stage2Ac.signal);
-          if (next === "aborted" || next.done) break;
+          if (next === "aborted") break;
+          if (next.done) {
+            streamComplete = !stage2Ac.signal.aborted;
+            break;
+          }
           if (next.value) {
             if (stage2Cmd !== undefined) {
               // Extra non-whitespace tokens arrived after line 1 -> abort immediately.
               if (next.value.trim().length > 0) {
+                stage2Raw += next.value;
                 stage2Ac.abort(new Error("roi_stage2_parsed"));
                 void iterator.return?.().catch(() => {});
                 break;
@@ -6507,9 +6753,8 @@ export class LiveLoop {
         }
       }
     } catch {
-      if (!signal.aborted && stage2Cmd === undefined) {
-        stage2Cmd = undefined;
-      }
+      // A transport or parser failure can leave a valid-looking prefix.
+      streamComplete = false;
     } finally {
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       signal.removeEventListener("abort", onAbort);
@@ -6536,35 +6781,36 @@ export class LiveLoop {
       }
     }
 
-    let stage2X: number | undefined;
-    let stage2Y: number | undefined;
-    let stage2Noop = false;
-    if (
-      stage2Cmd &&
-      stage2Cmd.kind === "gui" &&
-      typeof stage2Cmd.args.x === "number" &&
-      typeof stage2Cmd.args.y === "number"
-    ) {
-      stage2X = Number(stage2Cmd.args.x);
-      stage2Y = Number(stage2Cmd.args.y);
-    } else if (stage2Cmd) {
-      stage2Noop = true;
-    } else {
-      const maxX = coordSpace === "norm1000" ? 1000 : roiW;
-      const maxY = coordSpace === "norm1000" ? 1000 : roiH;
-      const fallback = parseRoiRefinementFallback(stage2Raw, maxX, maxY);
-      if (fallback?.kind === "point") {
-        stage2X = fallback.x;
-        stage2Y = fallback.y;
-      } else {
-        stage2Noop = fallback?.kind === "noop" || stage2Raw.trim().length > 0;
-      }
+    // A parsed line is not proof of completion. Keep the coarse point on
+    // timeout, truncation or interruption without retrying the same crop.
+    const finishReason =
+      stage2CallMetrics?.finishReason ??
+      stage2StreamHandle?.metrics.finishReason;
+    if (!streamComplete || finishReason === "length") {
+      return noopResult("unexpected_action", true, stage2BudgetExceeded, true);
     }
+    const reply = parseRoiRefinementFallback(
+      stage2Raw,
+      coordSpace === "norm1000" ? 1000 : roiW,
+      coordSpace === "norm1000" ? 1000 : roiH,
+      cmd,
+      coordSpace,
+    );
+    if (
+      (!reply && stage2Raw.trim()) ||
+      (stage2Cmd?.kind === "gui" && !isRoiPointClick(stage2Cmd))
+    ) {
+      return noopResult("unexpected_action", true, stage2BudgetExceeded, true);
+    }
+    const stage2Noop = reply?.kind === "noop";
+    const stage2X = reply?.kind === "point" ? reply.x : undefined;
+    const stage2Y = reply?.kind === "point" ? reply.y : undefined;
 
     const consistency = resolveRoiConsistencyRefinement({
       coarseX: centerX,
       coarseY: centerY,
       roiRectCoord: roiRect,
+      actualRect,
       roiImageWidth: roiW,
       roiImageHeight: roiH,
       stage2X,
@@ -6682,6 +6928,7 @@ export class LiveLoop {
           return cropped
             ? {
                 jpeg: cropped.jpeg,
+                actualRect: localRoiRect(cropped, coordSpace, frame),
                 width: cropped.width,
                 height: cropped.height,
               }
@@ -6902,6 +7149,9 @@ export class LiveLoop {
 
     if (!hop1.cropFound || signal.aborted) {
       reason = "crop_unavailable";
+    } else if (hop1.consistency.reason === "unexpected_action") {
+      // A different action gives no reason to widen the field of view.
+      reason = hop1.consistency.reason;
     } else if (!hop1.consistency.accepted) {
       // Hop 1 returned noop/invalid: zoom out once (up to 1024px) to re-acquire target.
       if (!totalBudgetExceeded && hops < profile.maxHops) {

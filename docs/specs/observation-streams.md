@@ -14,6 +14,23 @@ capture clock while retaining the same image sequence. `waitFresh` accepts
 that observation. `waitChangedAfter` additionally requires a different image
 sequence. Both support cancellation.
 
+A newer sequence with an older capture timestamp cannot replace the current
+input target or end a privacy hold. Equal timestamps are allowed. A crop
+cannot release a privacy hold, even when the crop itself is newer.
+
+On `capture.state` with reason `wake_refresh`, the optional `frame_gen`
+gives the new minimum frame generation. The power `generation` is independent.
+Older companions can omit the field. The host retains its previous minimum
+and the lower bound inferred from the last visible frame.
+
+An unexpected foreground stream stop can initiate one recovery attempt
+after 750 ms. Restart requires the same active session, display and capture
+state, with screen recording and privacy checks passing again. A user stop,
+background target, or hibernation drain cannot initiate this recovery.
+Releasing a task's lock on the same display or changing the foreground app
+can preserve the detached stream's original deadline. The old app's frames
+stay invalid. Recovery never replays an interrupted action.
+
 If typing has an uncertain outcome, a newer capture of the same target can
 go to Slow for review even when the pixels are identical. This never releases
 a queued Enter or permits retyping the same text in that run.
@@ -35,7 +52,10 @@ The fast step and the arbiter each check the admitted frame after any bounded
 vision join. They take the newest compatible frame once, even if it lacks an
 embedding. The prompt, JPEG, action basis and AX hint all use that frozen
 selection. The HTTP transport never waits for a second image. A scope reset
-during a join invalidates the pending selection.
+during a join invalidates the pending selection, even if the original app
+returns. If only the ring capacity was exceeded, the host can select a
+newer, fresh image with matching dimensions in the same uninterrupted
+scope and an identified process and bundle.
 
 A newer unmarked capture can supersede a one-shot landing marker. Keep the
 point in its original coordinate space through the next completion check,
@@ -87,6 +107,12 @@ original table for target comparison even if another scan arrives for the
 same screenshot. A click bound to an exact AX element skips the on-demand
 coordinate preflight capture, which would retire its own table. A frame or
 table change before dispatch still invalidates the binding.
+
+Exact clicks and explicit scrolls recheck their bindings after waiting for
+foreground input permission. A stale proposal rejected locally before any
+send pauses the task with zero actions. Only the executor can establish
+that no command was sent. An identical error string in a companion receipt
+cannot authorize a retry or erase the attempted action.
 
 ### Pilot for foreground drive
 

@@ -670,9 +670,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.commandExecutor.clickPacing.finish(tab: false)
             _ = self.modifierTracker.releaseIfPermitted()
         }
-        captureManager.onWakeRefresh = { [weak self] generation in
-            self?.emitCaptureState(state: "active", generation: generation, drainedCommands: 0,
-                                   drainedInspects: 0, reason: "wake_refresh")
+        captureManager.captureSessionGuard = { [weak self] in self?.captureSessionGuard() }
+        captureManager.onWakeRefresh = { [weak self] probe in
+            self?.emitCaptureState(state: "active", generation: probe.power, drainedCommands: 0,
+                                   drainedInspects: 0, reason: "wake_refresh", frameGen: probe.generation)
         }
         captureManager.onFrameReady = { [weak self] jpeg, meta, seq in
             guard let self else { return }
@@ -934,7 +935,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.stopMicIfNeeded(commit: false)
             if reason == "speech_unconfirmed" {
                 fputs("skydive.voice: native speech unconfirmed; preserving active GUI task\n", stderr)
-                self.overlayController.showBanner("Couldn't confirm what you said. Please try again.")
+                self.overlayController.showBanner("Didn't catch that")
             } else if reason == "speech_recognition_denied" {
                 self.overlayController.showBanner("Enable Speech Recognition in System Settings to use voice")
             } else if reason == "speech_recognition_error" || reason == "speech_recognizer_unavailable" {
@@ -1333,8 +1334,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     private func checkCaptureAfterWake() {
-        guard let session = stateLock.withLock({ sessionId }) else { return }
-        captureManager.checkCaptureAfterWake { [weak self] in
+        guard let ownsSession = captureSessionGuard() else { return }
+        captureManager.checkCaptureAfterWake(ownsSession: ownsSession)
+    }
+
+    private func captureSessionGuard() -> (@Sendable () -> Bool)? {
+        guard let session = stateLock.withLock({ sessionId }) else { return nil }
+        return { [weak self] in
             guard let self else { return false }
             return self.stateLock.withLock {
                 self.isStarted && self.sessionId == session && self.captureEnabledFromSession &&
@@ -1347,6 +1353,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         // A locked desktop can still produce ScreenCaptureKit frames and AX elements.
         // Reject pending work promptly, then require a new safe frame after unlock.
         let onLock: @Sendable (Notification) -> Void = { [weak self] note in
+            PrivacyPolicy.invalidateDesktopAvailabilityCache()
             guard let self else { return }
             self.stateLock.withLock {
                 self.voicePrivacy.enter(note.name == NSWorkspace.sessionDidResignActiveNotification ? .inactive : .locked)
@@ -1359,6 +1366,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.speechManager.clearAudio()
         }
         let onUnlock: @Sendable (Notification) -> Void = { [weak self] note in
+            PrivacyPolicy.invalidateDesktopAvailabilityCache()
             guard let self else { return }
             self.stateLock.withLock {
                 self.voicePrivacy.leave(note.name == NSWorkspace.sessionDidBecomeActiveNotification ? .inactive : .locked,
@@ -1370,7 +1378,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
             wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
                 forName: name, object: nil, queue: .main
-            ) { [weak self] _ in self?.checkCaptureAfterWake() })
+            ) { [weak self] _ in
+                PrivacyPolicy.invalidateDesktopAvailabilityCache()
+                self?.checkCaptureAfterWake()
+            })
         }
         lockObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: onLock)
@@ -2873,7 +2884,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         let request = stateLock.withLock { () -> AXObservationQueue.Request? in
             guard isStarted, supportsAXRevision, !voicePrivacy.blocked,
-                  (!Self.isTerminalTurnState(taskState) && taskState != .listening && taskState != .paused) || isMicStreaming,
+                  (!Self.isTerminalTurnState(taskState) && taskState != .listening && taskState != .paused)
+                    || axPendingSubmissionUntilMs > now,
                   let request = axObservations.latest, !request.target.background,
                   !axDemandLocked.active else { return nil }
             let interval = axObserverMonitor.coverageComplete(for: request.target.pid) ? 2000.0 : 500.0
@@ -4618,7 +4630,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         drainedCommands: Int,
         drainedInspects: Int,
         reason: String?,
-        requestId: String? = nil
+        requestId: String? = nil,
+        frameGen: UInt64? = nil
     ) {
         var payload: [String: JSONValue] = [
             "state": .string(state),
@@ -4626,6 +4639,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             "drained_commands": .int(Int64(max(0, drainedCommands))),
             "drained_inspects": .int(Int64(max(0, drainedInspects))),
         ]
+        if let frameGen {
+            payload["frame_gen"] = .int(Int64(bitPattern: frameGen & 0x7fff_ffff_ffff_ffff))
+        }
         if let reason, !reason.isEmpty {
             payload["reason"] = .string(reason)
         }

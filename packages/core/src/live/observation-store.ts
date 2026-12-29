@@ -20,8 +20,10 @@ export class ObservationStore {
   #reviewSeq?: number;
   #bytes = 0;
   #scope = "";
+  #scopeRevision = 0;
   #pid: number | undefined;
   #bundle: string | undefined;
+  #exclusionEpoch?: number;
   #generation = 0;
   #scanId = 0;
   #ax:
@@ -40,12 +42,13 @@ export class ObservationStore {
   ) {}
 
   clear(): void {
+    this.#scopeRevision++;
     this.#reviewSeq = undefined;
     this.#frames = [];
     this.#scope = "";
     this.#bytes = this.#generation = this.#scanId = 0;
     this.#ax = undefined;
-    this.#pid = this.#bundle = undefined;
+    this.#pid = this.#bundle = this.#exclusionEpoch = undefined;
   }
 
   record(
@@ -71,6 +74,9 @@ export class ObservationStore {
       frame.frameGen,
       meta.display_id,
       meta.active_display_rect,
+      meta.scale,
+      meta.interruption_revision,
+      meta.frontmost_bundle_id,
       meta.width,
       meta.height,
       meta.exclusion_epoch,
@@ -79,6 +85,7 @@ export class ObservationStore {
     ]);
     const changed = !!previous && scope !== this.#scope;
     if (changed) this.clear();
+    this.#exclusionEpoch = meta.exclusion_epoch;
     this.#pid = meta.capture_pid;
     this.#bundle = bundle;
     this.#scope = scope;
@@ -98,6 +105,20 @@ export class ObservationStore {
     return this.#frames.includes(frame);
   }
 
+  hasCapture(
+    seq: number,
+    minimumGen: number,
+    exclusionEpoch?: number,
+  ): boolean {
+    return (
+      (exclusionEpoch === undefined ||
+        this.#exclusionEpoch === exclusionEpoch) &&
+      this.#frames.some(
+        (f) => f.companionSeq === seq && f.frameGen >= minimumGen,
+      )
+    );
+  }
+
   #anchor(
     data: AxElementsData | AxInvalidatedData | AxVerifiedData,
   ): LiveFrame | undefined {
@@ -109,8 +130,21 @@ export class ObservationStore {
     return this.#frames.find((f) => f.companionSeq === data.frame_seq);
   }
 
-  invalidate(data: AxInvalidatedData): boolean {
-    if (!this.#anchor(data) || data.ax_generation <= this.#generation)
+  invalidate(data: AxInvalidatedData, retained?: AxElementsData): boolean {
+    // An AX table (and its last verification) can outlive both image rings.
+    // The retained identity can revoke a table, never authorize a new one.
+    const table = this.#ax?.table ?? retained;
+    const pinned =
+      table &&
+      table.target_pid === data.target_pid &&
+      table.target_bundle_id === data.target_bundle_id &&
+      (table.frame_seq === data.frame_seq ||
+        this.#ax?.frame.companionSeq === data.frame_seq);
+    if (
+      (!pinned && !this.#anchor(data)) ||
+      data.ax_generation <=
+        Math.max(this.#generation, table?.scan?.generation ?? 0)
+    )
       return false;
     this.#generation = data.ax_generation;
     this.#ax = undefined;
@@ -189,17 +223,33 @@ export class ObservationStore {
 
   /** Only advance a normal, full-sized observation inside the current scope. */
   select(frame: LiveFrame): LiveFrame {
-    const latest = this.#frames.at(-1);
+    return this.contains(frame)
+      ? (this.#newerCompatible(frame) ?? frame)
+      : frame;
+  }
+
+  // Eviction only removes history. A reset (including A -> B -> A) revokes
+  // the selection even if the new scope happens to have the same fields.
+  scopeOf(frame: LiveFrame): number | undefined {
+    return this.contains(frame) ? this.#scopeRevision : undefined;
+  }
+
+  resolveJoin(selected: LiveFrame, revision: number): LiveFrame | undefined {
+    if (revision !== this.#scopeRevision) return;
+    if (this.contains(selected)) return this.select(selected);
+    if (this.#pid && this.#bundle) return this.#newerCompatible(selected);
+  }
+
+  #newerCompatible(frame: LiveFrame): LiveFrame | undefined {
+    const latest = this.latest();
     if (
-      !latest ||
-      !this.#frames.includes(frame) ||
-      latest === frame ||
-      this.monotonic() - this.#latestAt > MAX_AGE_MS ||
-      latest.width !== frame.width ||
-      latest.height !== frame.height
+      latest &&
+      latest.companionSeq > frame.companionSeq &&
+      this.monotonic() - this.#latestAt <= MAX_AGE_MS &&
+      latest.width === frame.width &&
+      latest.height === frame.height
     )
-      return frame;
-    return latest;
+      return latest;
   }
 
   /** The one-shot marker may already be followed by an unmarked motion frame.

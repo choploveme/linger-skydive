@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { DesktopActuatorLeaseManager } from "../protocol/contracts.js";
 import {
   BINARY_KIND_JPEG,
+  BINARY_KIND_ROI_JPEG,
   BINARY_KIND_TTS_PCM16,
   type AxElementsData,
   type ComputerCommandsData,
@@ -288,6 +289,273 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
     expect(leaseManager.currentSnapshot(monoNow)).toBeUndefined();
     expect(metrics.snapshot().leaseAcquisitions).toBe(2);
   });
+
+  function controlHarness(
+    targetOs: "macos" | "windows",
+    space: "pixels" | "norm1000",
+    meta: MediaFrameMetaData,
+  ) {
+    const sent: ComputerCommandsData[] = [];
+    const executor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "computer.commands") {
+            const batch = data as unknown as ComputerCommandsData;
+            sent.push(batch);
+            queueMicrotask(() =>
+              executor.onCommandResult({
+                cmd_id: batch.cmd_id,
+                ok: true,
+                status: "succeeded",
+                code: "ok",
+              }),
+            );
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      targetOs,
+      getCoordinateSpace: () => space,
+    });
+    const frame = makeLiveFrame(1, 1, meta.width, meta.height);
+    executor.onFrameMeta(meta);
+    const send = async (line: string, elements: AxElementsData["elements"]) => {
+      executor.onAxElements({
+        table_id: "controls",
+        frame_seq: 1,
+        target_pid: 4242,
+        target_bundle_id: "com.apple.calculator",
+        truncated: false,
+        elements,
+      });
+      const res = await executor.execute(
+        parseLiveCommand(line)!,
+        frame,
+        new AbortController().signal,
+      );
+      expect(res.ok).toBe(true);
+      return { cmd: sent.at(-1)!.cmds[0]!, landing: res.landing };
+    };
+    return { executor, send };
+  }
+
+  it.each([
+    // 156/1000 of 1920 is 299.52, across the shared edge after delivery.
+    { width: 1920, origin: 0, x: 155, sentX: 298, index: 1 },
+    { width: 1920, origin: 0, x: 156, sentX: 300, index: 2 },
+    { width: 1920, origin: 0, x: 157, sentX: 301, index: 2 },
+    // Rust rounds negative half pixels away from zero on a left-hand display.
+    { width: 1500, origin: -1500, x: 199, sentX: -1202, index: 1 },
+  ])(
+    "binds a Windows slider to the delivered pixel at $origin / $x",
+    async ({ width, origin, x, sentX, index }) => {
+      const { executor, send } = controlHarness(
+        "windows",
+        "norm1000",
+        makeFrameMeta(1, {
+          width,
+          height: 1080,
+          scale: 1,
+          active_display_rect: [origin, 0, width, 1080],
+        }),
+      );
+      const slider = { role: "AXSlider", name: "Value", actions: ["AXPress"] };
+      executor.beginTask();
+      try {
+        const { cmd, landing } = await send(`click ${String(x)} 278`, [
+          { ...slider, n: 1, bounds: [origin + 100, 275, 200, 50] },
+          { ...slider, n: 2, bounds: [origin + 300, 275, 200, 50] },
+        ]);
+        expect(cmd.element).toMatchObject({ index, preserve_point: true });
+        expect(cmd.target).toMatchObject({ x: sentX, y: 300 });
+        expect(landing).toEqual([sentX - origin, 300]);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it("matches the Windows helper's integer center for odd-sized buttons", async () => {
+    const { executor, send } = controlHarness(
+      "windows",
+      "pixels",
+      makeFrameMeta(1),
+    );
+    executor.beginTask();
+    try {
+      const { cmd, landing } = await send("click 200 300", [
+        {
+          n: 1,
+          role: "AXButton",
+          name: "Apply",
+          actions: ["AXPress"],
+          bounds: [100, 275, 201, 51],
+        },
+      ]);
+      expect(cmd.element).toEqual({ table_id: "controls", index: 1 });
+      expect(cmd.target).toMatchObject({ x: 200, y: 300 });
+      expect(landing).toEqual([200, 300]);
+    } finally {
+      await executor.endTask();
+      executor.dispose();
+    }
+  });
+
+  it("preserves intra-control positions and resolves shared boundaries independently of AX order", async () => {
+    const { executor, send } = controlHarness(
+      "macos",
+      "pixels",
+      makeFrameMeta(1),
+    );
+    executor.beginTask();
+    try {
+      const base = {
+        n: 1,
+        role: "AXButton",
+        bounds: [100, 275, 400, 50] as const,
+        actions: ["AXPress"],
+        name: "Control",
+      };
+      for (const role of [
+        "AXSlider",
+        "AXTextField",
+        "AXTextArea",
+        "AXRow",
+        "AXCell",
+        "AXIncrementor",
+        "AXComboBox",
+        "AXSearchField",
+      ]) {
+        for (const y of [284, 316]) {
+          const result = await send("click 200 " + String(y), [
+            { ...base, role },
+          ]);
+          expect(result.cmd.element).toEqual({
+            table_id: "controls",
+            index: 1,
+            preserve_point: true,
+          });
+          expect(result.cmd.target).toMatchObject({
+            x: 200,
+            y,
+            space: "points",
+          });
+          expect(result.landing).toEqual([200, y]);
+        }
+      }
+      const double = await send("double_click 200 300", [
+        { ...base, role: "AXTextArea" },
+      ]);
+      expect(double.cmd.click_count).toBe(2);
+      expect(double.cmd.target).toMatchObject({ x: 200, y: 300 });
+      const left = { ...base, bounds: [100, 275, 200, 50] as const };
+      const right = { ...base, n: 2, bounds: [300, 275, 200, 50] as const };
+      for (const order of [
+        [left, right],
+        [right, left],
+      ]) {
+        for (const x of [299, 300, 301]) {
+          const r = await send("click " + String(x) + " 300", order);
+          expect(r.cmd.element).toEqual({
+            table_id: "controls",
+            index: x < 300 ? 1 : 2,
+          });
+          expect(r.landing).toEqual([x < 300 ? 200 : 400, 300]);
+        }
+      }
+    } finally {
+      await executor.endTask();
+      executor.dispose();
+    }
+  });
+
+  it.each([false, true])(
+    "clips pointer endpoints and feeds back the sent position, multi-display=%s",
+    async (multi) => {
+      const sent: ComputerCommandsData[] = [];
+      const executor = new CompanionExecutor({
+        transport: {
+          isClientConnected: true,
+          sendJson(type, data) {
+            if (type === "computer.commands") {
+              const batch = data as unknown as ComputerCommandsData;
+              sent.push(batch);
+              queueMicrotask(() =>
+                executor.onCommandResult({
+                  cmd_id: batch.cmd_id,
+                  ok: true,
+                  status: "succeeded",
+                  code: "ok",
+                }),
+              );
+            }
+            return true;
+          },
+        },
+        getMode: () => "drive",
+        getCoordinateSpace: () => "norm1000",
+      });
+      const rect = [multi ? -1280 : 0, 0, 1280, 720] as const;
+      const display = { display_id: 1, rect, scale: 1, is_active: true };
+      executor.onFrameMeta(
+        makeFrameMeta(1, {
+          width: 1280,
+          height: 720,
+          scale: 1,
+          active_display_rect: rect,
+          displays: multi
+            ? [
+                display,
+                {
+                  ...display,
+                  display_id: 2,
+                  rect: [0, 0, 1280, 720],
+                  is_active: false,
+                },
+              ]
+            : [display],
+        }),
+      );
+      const f = makeLiveFrame(1, 1, 1280, 720);
+      executor.beginTask();
+      try {
+        for (const line of [
+          "click 1000 1000",
+          "move 1000 1000",
+          "drag 0 0 1000 1000",
+        ]) {
+          const res = await executor.execute(
+            parseLiveCommand(line)!,
+            f,
+            new AbortController().signal,
+          );
+          expect(res.ok).toBe(true);
+          const cmd = sent.at(-1)!.cmds[0]!;
+          expect(cmd.end_target ?? cmd.target).toMatchObject({
+            x: multi ? -1 : 1279,
+            y: 719,
+          });
+          expect(res.landing).toEqual([1279, 719]);
+          if (cmd.verb === "drag")
+            expect(cmd.target).toMatchObject({ x: rect[0], y: 0 });
+        }
+        if (!multi) {
+          await executor.execute(
+            parseLiveCommand("window rect 0 0 1000 1000")!,
+            f,
+            new AbortController().signal,
+          );
+          expect(sent.at(-1)!.cmds[0]!.args).toEqual(["rect", 0, 0, 1280, 720]);
+        }
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
 
   it("snaps click & double_click onto Calculator AX button center, enforces target-swap pre-down guard, blocks type on secure_input, and sends release all cleanup", async () => {
     const sent: Array<{ type: string; data: unknown }> = [];
@@ -1668,6 +1936,21 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
         expect(ttsSynthesizeCalls).toBe(1);
         expect(ttsBinaryFrames.length).toBeGreaterThan(framesBeforeLocal);
       });
+
+      // Text turn also speaks aloud when spokenRepliesEnabled === true and ttsAdapter is configured,
+      // even when STT is off (`voiceMode === "off"`).
+      await host.reconfigureVoice({
+        voiceMode: "off",
+        handsFree: false,
+        ttsAdapter: localTtsAdapter,
+      });
+      const framesBeforeText = ttsBinaryFrames.length;
+      scriptedReply = 'say "text turn spoken"\ndone "done"\n';
+      await host.runTurn("check screen via text");
+      await vi.waitFor(() => {
+        expect(ttsSynthesizeCalls).toBe(2);
+        expect(ttsBinaryFrames.length).toBeGreaterThan(framesBeforeText);
+      });
     } finally {
       await host.stop("shutdown");
       xaiSocket?.destroy();
@@ -1677,6 +1960,306 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
 });
 
 describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation inspect refresh", () => {
+  it("keeps a late crop from changing the input target or releasing a privacy hold", async () => {
+    const pair = createInMemoryCompanionTransportPair();
+    const host = new LiveSkydiveHost({ transport: pair.hostTransport });
+    await host.start();
+    const companion = pair.createCompanionClient();
+    try {
+      companion.connect();
+      companion.sendEnvelope("auth", {
+        token: host.authToken,
+        protocol_version: 1,
+        protocol_minor: 1,
+        app_version: "test",
+        pid: 9292,
+        capabilities: ["protocol.v1.1"],
+      });
+      const pixels = makeSolidJpeg(80, 45, 50, 70, 120);
+      const sendCrop = (seq: number, timestamp: number, pid: number) => {
+        companion.sendEnvelope("media.frame.meta", {
+          ...makeFrameMeta(seq, {
+            capture_monotonic_ms: timestamp,
+            capture_pid: pid,
+          }),
+          roi_rect: [20, 30, 80, 45],
+          roi_native_1x: true,
+          request_id: "crop-" + seq,
+        });
+        companion.sendBinary(BINARY_KIND_ROI_JPEG, Date.now(), seq, pixels);
+      };
+      companion.sendEnvelope(
+        "media.frame.meta",
+        makeFrameMeta(1, { capture_monotonic_ms: 200, capture_pid: 42 }),
+      );
+      companion.sendBinary(BINARY_KIND_JPEG, Date.now(), 1, pixels);
+      sendCrop(2, 190, 55);
+      expect(host.composition.capturePid).toBe(42);
+      expect(host.frameRing.latestCompleteRoi()).toBeUndefined();
+      companion.sendEnvelope("privacy.suppressed", { active: true });
+      sendCrop(3, 190, 55);
+      sendCrop(4, 210, 55);
+      expect(await host.captureSnapshot({ waitMs: 0 })).toEqual({
+        ok: false,
+        error: "privacy_suppressed",
+      });
+      expect(host.frameRing.latestCompleteRoi()).toBeUndefined();
+      expect(host.executor.latestFrameMeta?.seq).toBe(1);
+      expect(host.composition.capturePid).toBe(42);
+      companion.sendEnvelope("privacy.suppressed", { active: false });
+      sendCrop(5, 220, 42);
+      expect(host.frameRing.latestCompleteRoi()?.seq).toBe(5);
+    } finally {
+      await host.stop("shutdown");
+    }
+  });
+
+  it.each([12, 18])(
+    "revokes post-wake AX after %i newer frames evict its anchor",
+    async (count) => {
+      const pair = createInMemoryCompanionTransportPair();
+      const host = new LiveSkydiveHost({ transport: pair.hostTransport });
+      await host.start();
+      const client = pair.createCompanionClient();
+      const anchor = {
+        frame_seq: 10,
+        target_pid: 4242,
+        target_bundle_id: "com.apple.calculator",
+      };
+      const scan = {
+        id: 1,
+        revision: 1,
+        generation: 1,
+        started_ms: 1000,
+        finished_ms: 1010,
+      };
+      const sendAx = (id: number) =>
+        client.sendEnvelope("ax.elements", {
+          ...anchor,
+          table_id: "table" + id,
+          truncated: false,
+          elements: [],
+          scan: { ...scan, id, revision: id },
+        });
+      try {
+        client.connect();
+        client.sendEnvelope("auth", {
+          token: host.authToken,
+          protocol_version: 1,
+          protocol_minor: 1,
+          app_version: "test",
+          pid: 9292,
+          capabilities: [
+            "protocol.v1.1",
+            "capture.idle_hibernate",
+            "ax_revision_v1",
+          ],
+        });
+        client.sendEnvelope("capture.state", {
+          state: "active",
+          generation: 1,
+          frame_gen: 8,
+          reason: "wake_refresh",
+          drained_commands: 0,
+          drained_inspects: 0,
+        });
+        for (let seq = 10; seq <= 10 + count; seq++) {
+          client.sendEnvelope(
+            "media.frame.meta",
+            makeFrameMeta(seq, {
+              frame_gen: 8,
+              capture_monotonic_ms: seq * 100,
+            }),
+          );
+          client.sendBinary(
+            BINARY_KIND_JPEG,
+            Date.now(),
+            seq,
+            makeSolidJpeg(80, 45, 50, 70, 120, seq),
+          );
+          if (seq === 10) sendAx(1);
+        }
+        expect(host.frameRing.snapshot().some((f) => f.meta?.seq === 10)).toBe(
+          false,
+        );
+        expect(host.executor.latestAxElements?.table_id).toBe("table1");
+        if (count === 12) {
+          // The observation is still admitted even though its JPEG slot has gone.
+          sendAx(2);
+          expect(host.executor.latestAxElements?.table_id).toBe("table2");
+        }
+        client.sendEnvelope("ax.invalidated", {
+          ...anchor,
+          target_bundle_id: "other",
+          ax_generation: 2,
+        });
+        client.sendEnvelope("ax.invalidated", { ...anchor, ax_generation: 1 });
+        expect(host.frameRing.latestAx).toBeDefined();
+        client.sendEnvelope("ax.invalidated", { ...anchor, ax_generation: 2 });
+        expect(host.frameRing.latestAx).toBeUndefined();
+        expect(host.executor.latestAxElements).toBeUndefined();
+        sendAx(3);
+        expect(host.executor.latestAxElements).toBeUndefined();
+      } finally {
+        await host.stop("shutdown");
+      }
+    },
+  );
+
+  it.each([{ frame_gen: 1 }, { frame_gen: 2, exclusion_epoch: 9 }])(
+    "rejects legacy AX paired with a rejected frame %o",
+    async (rejected) => {
+      const pair = createInMemoryCompanionTransportPair();
+      const host = new LiveSkydiveHost({ transport: pair.hostTransport });
+      await host.start();
+      const client = pair.createCompanionClient();
+      try {
+        client.connect();
+        client.sendEnvelope("auth", {
+          token: host.authToken,
+          protocol_version: 1,
+          protocol_minor: 1,
+          app_version: "test",
+          pid: 9292,
+          capabilities: ["protocol.v1.1"],
+        });
+        client.sendEnvelope(
+          "media.frame.meta",
+          makeFrameMeta(10, { frame_gen: 2 }),
+        );
+        client.sendEnvelope("media.frame.meta", {
+          ...makeFrameMeta(11),
+          ...rejected,
+        });
+        client.sendEnvelope("ax.elements", {
+          frame_seq: 11,
+          target_pid: 4242,
+          target_bundle_id: "com.apple.calculator",
+          table_id: "stale",
+          truncated: false,
+          elements: [],
+        });
+        expect(host.executor.latestFrameMeta?.seq).toBe(10);
+        expect(host.executor.latestAxElements).toBeUndefined();
+        expect(host.frameRing.latestAx).toBeUndefined();
+      } finally {
+        await host.stop("shutdown");
+      }
+    },
+  );
+
+  it("keeps the native frame fence across consecutive refreshes and rejects regressing captures before promoting metadata", async () => {
+    const pair = createInMemoryCompanionTransportPair();
+    const host = new LiveSkydiveHost({ transport: pair.hostTransport });
+    await host.start();
+    const companion = pair.createCompanionClient();
+    const send = (
+      seq: number,
+      frame_gen: number,
+      capture_monotonic_ms: number,
+      secure_input = false,
+    ) => {
+      companion.sendEnvelope(
+        "media.frame.meta",
+        makeFrameMeta(seq, {
+          frame_gen,
+          capture_monotonic_ms,
+          secure_input,
+          capture_pid: 400 + seq,
+        }),
+      );
+      companion.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        seq,
+        makeSolidJpeg(80, 45, 50, 70, 120, seq),
+      );
+    };
+    const refresh = (frame_gen: number) =>
+      companion.sendEnvelope("capture.state", {
+        state: "active",
+        generation: 1,
+        frame_gen,
+        reason: "wake_refresh",
+        drained_commands: 0,
+        drained_inspects: 0,
+      });
+    try {
+      companion.connect();
+      companion.sendEnvelope("auth", {
+        token: host.authToken,
+        protocol_version: 1,
+        protocol_minor: 1,
+        app_version: "test",
+        pid: 9292,
+        capabilities: ["protocol.v1.1", "capture.idle_hibernate"],
+      });
+      send(1, 7, 100);
+      refresh(8);
+      refresh(10);
+      refresh(9); // A delayed control message must not lower the fence.
+      send(2, 8, 150);
+      send(3, 9, 170);
+      const ax = (frame_seq: number, target_pid: number) =>
+        companion.sendEnvelope("ax.elements", {
+          frame_seq,
+          target_pid,
+          table_id: "t" + frame_seq,
+          target_bundle_id: "com.apple.calculator",
+          truncated: false,
+          elements: [],
+        });
+      ax(3, 403);
+      expect(host.executor.latestAxElements).toBeUndefined();
+      expect(host.frameStore.latest()).toBeUndefined();
+      expect(host.executor.latestFrameMeta).toBeUndefined();
+      expect(host.frameRing.latestComplete()).toBeUndefined();
+      send(4, 10, 200);
+      expect(host.frameStore.latest()?.frameGen).toBe(10);
+      refresh(10);
+      ax(4, 404);
+      expect(host.executor.latestAxElements?.frame_seq).toBe(4);
+      send(5, 10, 190);
+      ax(5, 404);
+      expect(host.executor.latestAxElements).toBeUndefined();
+      expect(host.frameStore.latest()?.companionSeq).toBe(4);
+      expect(host.executor.latestFrameMeta?.seq).toBe(4);
+      expect(host.composition.capturePid).toBe(404);
+      expect(host.frameRing.latestComplete()?.seq).toBe(4);
+      send(6, 10, 180, true);
+      send(7, 10, 190);
+      expect(await host.captureSnapshot({ waitMs: 0 })).toEqual({
+        ok: false,
+        error: "privacy_suppressed",
+      });
+      send(8, 10, 200);
+      expect(host.frameStore.latest()?.companionSeq).toBe(8);
+      expect(host.executor.latestFrameMeta?.seq).toBe(8);
+      expect(host.composition.capturePid).toBe(408);
+
+      // A protected app clears the image store. Its arrival must still
+      // block the next cached frame from releasing the privacy hold.
+      companion.sendEnvelope(
+        "media.frame.meta",
+        makeFrameMeta(9, {
+          frame_gen: 10,
+          capture_monotonic_ms: 198,
+          capture_bundle_id: "com.apple.Passwords",
+        }),
+      );
+      send(10, 10, 199);
+      expect(await host.captureSnapshot({ waitMs: 0 })).toEqual({
+        ok: false,
+        error: "privacy_suppressed",
+      });
+      expect(host.executor.latestFrameMeta?.seq).toBe(8);
+      send(11, 10, 201);
+      expect(host.frameStore.latest()?.companionSeq).toBe(11);
+    } finally {
+      await host.stop("shutdown");
+    }
+  });
+
   it("discards pre-wake pixels and cancels an in-flight plan before accepting the same static screen again", async () => {
     const { hostTransport, createCompanionClient } =
       createInMemoryCompanionTransportPair();
@@ -3902,7 +4485,9 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
 
     // 5. P2-1 guard: `executeDirectActionLine` resets orphan working state back to `idle` on completion.
     const labelsBeforeDirect = labelStates.length;
-    const directRes = await host.executeDirectActionLine('open_app "Calculator"');
+    const directRes = await host.executeDirectActionLine(
+      'open_app "Calculator"',
+    );
     expect(directRes.ok).toBe(true);
     const directLabels = labelStates.slice(labelsBeforeDirect);
     expect(directLabels.at(-1)?.state).toBe("idle");

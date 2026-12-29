@@ -1858,12 +1858,14 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .waiting))
         XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .paused))
 
-        // The stop control uses the existing trailing space of the compact bar.
+        // Active working/listening pill compacts dramatically compared to idle/expanded composer.
         let idleW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .idle)
         let activeW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .working)
+        let listeningW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .listening)
         let expandedW = OverlayWindowController.capsuleWidth(isComposerOpen: true, state: .idle)
-        XCTAssertEqual(idleW, activeW)
-        XCTAssertLessThan(activeW, expandedW)
+        XCTAssertLessThan(listeningW, idleW)
+        XCTAssertLessThan(activeW, idleW)
+        XCTAssertLessThan(idleW, expandedW)
 
         // Send arrow icon hidden when composer closed or empty; visible only when non-empty
         XCTAssertFalse(OverlayWindowController.shouldShowSendButton(composerOpen: false, text: "hello"))

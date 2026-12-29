@@ -28,9 +28,11 @@ export interface LiveFrame {
   height: number;
   companionSeq: number;
   frameGen: number;
-  /** Original pre-downscale companion JPEG dimensions (`meta.width`, `meta.height`). */
+  /** Source dimensions, falling back to the encoded image for older companions. */
   sourceWidth?: number;
   sourceHeight?: number;
+  /** Encoded image dimensions cannot establish native crop resolution. */
+  sourceSizeEstimated?: boolean;
   /** Active display identifier (`meta.display_id`). */
   activeDisplayId?: number;
   /** Active display global bounds `[x, y, width, height]` (`meta.active_display_rect`). */
@@ -127,6 +129,8 @@ export interface LiveActionResult {
   ok: boolean;
   /** True when execution was skipped/preempted by burst cap, speech epoch, or visual change. */
   preempted?: boolean;
+  /** Local cancellation before dispatch. Never derived from a companion error. */
+  notDispatched?: true;
   error?: string;
   startedAt: number;
   finishedAt: number;
@@ -148,12 +152,15 @@ export interface LiveExecutor {
     signal: AbortSignal,
   ): Promise<void> | undefined;
   freezeActionBasis?(frame: LiveFrame): void;
+  discardLocalCommand?(command: LiveCommand): void;
   planExactControl?(
     goal: string,
     frame: LiveFrame,
+    permitted?: () => boolean,
   ):
     | {
         command: LiveCommand;
+        contextCurrent?(): boolean;
         waitForPostAx: (
           latest: () => LiveFrame | undefined,
           signal: AbortSignal,
@@ -165,6 +172,7 @@ export interface LiveExecutor {
   prepareScroll?(
     goal: string,
     frame: LiveFrame,
+    permitted?: () => boolean,
   ):
     | {
         command: LiveCommand;
@@ -172,6 +180,7 @@ export interface LiveExecutor {
           after: LiveFrame,
           signal: AbortSignal,
         ): Promise<void> | undefined;
+        contextCurrent?(): boolean;
         verified(after: LiveFrame): boolean;
       }
     | undefined;
