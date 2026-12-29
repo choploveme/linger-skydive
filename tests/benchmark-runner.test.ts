@@ -1,3 +1,4 @@
+import * as core from "../packages/core/dist/index.js";
 import { spawnSync } from "node:child_process";
 import {
   mkdirSync,
@@ -18,6 +19,9 @@ import {
   resolveExternalDatasets,
 } from "../benchmarks/run-all.mjs";
 import {
+  assertDesktopSystemPrompt,
+  desktopPromptProfile,
+  matchesPromptProfile,
   clampRoiRect,
   loadGroundingManifest,
   loadPlaywright,
@@ -58,6 +62,41 @@ afterEach(() => {
 });
 
 describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
+  it("rejects legacy profiles, custom instructions and different OS/coordinate policies", () => {
+    const profile = desktopPromptProfile(core, "macos", {
+      model: "test",
+      coordinateSpace: "pixels",
+    });
+    const host = {
+      loop: {
+        ledger: {
+          systemPrompt: core.buildLiveSystemPrompt({
+            os: "macos",
+            coordinateSpace: "pixels",
+          }),
+        },
+      },
+    };
+    assertDesktopSystemPrompt(host, profile);
+    host.loop.ledger.systemPrompt += "\nExtra benchmark direction";
+    expect(() => assertDesktopSystemPrompt(host, profile)).toThrow(
+      /system prompt/,
+    );
+    expect(matchesPromptProfile({ model: "test" }, profile)).toBe(false);
+    for (const delta of [
+      { targetOs: "windows" },
+      { promptPolicy: "diagnostic-oracle-v1" },
+      { coordinateSpace: "norm1000" },
+      { systemPromptSha256: "other" },
+    ]) {
+      expect(matchesPromptProfile({ ...profile, ...delta }, profile)).toBe(
+        false,
+      );
+    }
+    expect(matchesPromptProfile({ ...profile, model: "test" }, profile)).toBe(
+      true,
+    );
+  });
   it("resolves VLM endpoints (CLI > BYOK > env), rejects embedded URL credentials, and strips query/hash secrets", () => {
     const dir = makeTempDir("bench-byok-");
     const byokPath = path.join(dir, "byok.json");
@@ -67,6 +106,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
         base_url: "http://127.0.0.1:18000/",
         path: "/openai",
         model: "byok-fallback-model",
+        coordinate_space: "pixels",
         api_key: "sk-byok-secret",
       }),
     );
@@ -76,6 +116,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     expect(fromByok.safeEndpoint).toBe("http://127.0.0.1:18000/openai");
     expect(fromByok.model).toBe("byok-fallback-model");
     expect(fromByok.apiKey).toBe("sk-byok-secret");
+    expect(fromByok.coordinateSpace).toBe("pixels");
     expect(fromByok.source).toBe("byok");
     expect(fromByok.modelOverridden).toBe(false);
 
@@ -90,6 +131,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     expect(cliOverride.safeEndpoint).toBe("http://127.0.0.1:19000/v1");
     expect(cliOverride.model).toBe("cli-model");
     expect(cliOverride.apiKey).toBe("sk-byok-secret");
+    expect(cliOverride.coordinateSpace).toBe("auto");
     expect(cliOverride.source).toBe("cli");
     expect(cliOverride.modelOverridden).toBe(true);
 
@@ -299,6 +341,56 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     expect(officialGroundingScore([5, 5], null)).toBe(false);
   });
 
+  it("keeps the CLI task boundaries free of grounding directives and pivot wrappers", () => {
+    const grounding = readFileSync(
+      path.join(repoRoot, "benchmarks/grounding/run-live-uds.mjs"),
+      "utf8",
+    );
+    const cap = readFileSync(
+      path.join(repoRoot, "benchmarks/capbench/run.mjs"),
+      "utf8",
+    );
+    expect(grounding).toMatch(/host\.runTurn\(\s*item\.instruction,/);
+    expect(grounding).not.toContain('done "absent"');
+    expect(cap).toContain("let currentGoal = task.goal;");
+    expect(cap).toContain("currentGoal = cap.pivot_goal;");
+    expect(cap).toContain("host.pushLiveSpeech(currentGoal)");
+    expect(cap).toMatch(/host\.runTurn\(\s*currentGoal,/);
+    expect(cap).not.toContain("URGENT GOAL UPDATE:");
+  });
+
+  it("blocks old cached results before starting a suite, even for the same model", () => {
+    const out = makeTempDir("bench-policy-");
+    writeFileSync(
+      path.join(out, "capbench-v01-frozen.json"),
+      JSON.stringify({ model: "test-vlm" }),
+    );
+    const proc = spawnSync(
+      process.execPath,
+      [
+        path.join(repoRoot, "benchmarks/run-all.mjs"),
+        "--only",
+        "capbench",
+        "--tag",
+        "frozen",
+        "--out-dir",
+        out,
+        "--model",
+        "test-vlm",
+        "--base-url",
+        "http://127.0.0.1:1/v1",
+      ],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, HOME: out },
+        timeout: 10000,
+      },
+    );
+    expect(proc.status).toBe(1);
+    expect(proc.stderr).toMatch(/mismatched desktop prompt profile/);
+  });
+
   it("ships valid 17-task SkydiveCapBench v0.1 assets covering all 6 categories", () => {
     const tasksPath = path.join(
       repoRoot,
@@ -309,6 +401,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     const tasks = JSON.parse(readFileSync(tasksPath, "utf8")) as Array<{
       readonly id: string;
       readonly category: string;
+      readonly surface_mode?: string;
       readonly goal: string;
       readonly html: string;
     }>;
@@ -317,6 +410,9 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     for (const t of tasks) {
       expect(t.id.length).toBeGreaterThan(0);
       expect(t.goal.length).toBeGreaterThan(0);
+      expect(t.surface_mode ?? "drive").toBe(
+        t.category === "visual_guide" ? "guide" : "drive",
+      );
       expect(t.html).toContain("<html");
       counts.set(t.category, (counts.get(t.category) ?? 0) + 1);
     }
@@ -444,6 +540,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     );
     expect(procByok.status).toBe(0);
     expect(procByok.stdout).toContain("--byok-config");
+    expect(procByok.stdout).toContain("--audio-mode acoustic-live");
     expect(procByok.stdout).not.toContain("--base-url");
     expect(procByok.stdout).not.toContain("sk-super-secret-never-print");
     expect(procByok.stderr).not.toContain("sk-super-secret-never-print");

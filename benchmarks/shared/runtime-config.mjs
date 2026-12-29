@@ -4,6 +4,7 @@
  * authoritative `linger-skydive` benchmark suites.
  */
 
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdtempSync,
@@ -36,6 +37,54 @@ export const DEFAULT_BYOK_PATH = path.join(
 const MAX_UNIX_SOCKET_PATH_BYTES = 103;
 const VALID_TARGET_OS = new Set(["macos", "windows", "linux"]);
 const VALID_ARENA_LANGS = new Set(["zh", "en"]);
+
+// Fingerprint the default desktop system instruction for this exact core and
+// configuration. This is not a hash of dynamic frames, history or task text.
+export function desktopPromptProfile(core, targetOs, endpoint) {
+  if (core.LIVE_PARAMS?.executionStepLimit !== null) {
+    throw new Error(
+      "Core build lacks the external step cutoff. Rebuild this checkout before evaluating.",
+    );
+  }
+  const coordinateSpace = core.resolveEffectiveCoordinateSpace(
+    endpoint.coordinateSpace ?? "auto",
+    "openai-compatible",
+    endpoint.model,
+  );
+  const system = core.buildLiveSystemPrompt({ os: targetOs, coordinateSpace });
+  return {
+    promptPolicy: "desktop-raw-v1",
+    desktopMaxSteps: core.LIVE_PARAMS.maxStepsPerTask,
+    systemPromptSha256: createHash("sha256").update(system).digest("hex"),
+    targetOs,
+    coordinateSpace,
+  };
+}
+
+// A misconfigured harness invalidates the whole report, even in runners
+// that normally catch per-task failures and continue.
+export class DesktopPromptMismatchError extends Error {}
+
+export function assertDesktopSystemPrompt(host, profile) {
+  const actual = createHash("sha256")
+    .update(host.loop.ledger.systemPrompt)
+    .digest("hex");
+  if (actual !== profile.systemPromptSha256) {
+    throw new DesktopPromptMismatchError(
+      "Benchmark system prompt differs from the default desktop host",
+    );
+  }
+}
+
+export function matchesPromptProfile(report, expected) {
+  return (
+    report?.promptPolicy === expected.promptPolicy &&
+    report?.desktopMaxSteps === expected.desktopMaxSteps &&
+    report?.systemPromptSha256 === expected.systemPromptSha256 &&
+    report?.targetOs === expected.targetOs &&
+    report?.coordinateSpace === expected.coordinateSpace
+  );
+}
 
 export function clamp(value, lo, hi) {
   return Math.max(lo, Math.min(hi, value));
@@ -269,7 +318,20 @@ export function resolveVlmEndpoint(options = {}, env = process.env) {
     );
   }
 
+  // A coordinate override belongs to its configured endpoint/model only.
+  const coord =
+    typeof byokData?.coordinate_space === "string"
+      ? byokData.coordinate_space.trim().toLowerCase()
+      : "";
+  const coordinateSpace =
+    !explicitBaseUrl &&
+    model === byokModel &&
+    (coord === "norm1000" || coord === "pixels")
+      ? coord
+      : "auto";
+
   return {
+    coordinateSpace,
     baseUrl,
     safeEndpoint: sanitizeUrlForReport(baseUrl),
     model,

@@ -2750,7 +2750,13 @@ export class LiveLoop {
     effectiveGoal?: string;
   }> {
     const signal = handle.abortController.signal;
+    // An external cutoff ends observation without changing the session's
+    // step horizon in the native Fast and Slow messages.
     const maxSteps = this.#params.maxStepsPerTask;
+    const stepLimit = Math.min(
+      maxSteps,
+      this.#params.executionStepLimit ?? maxSteps,
+    );
     const maxBurst = this.#params.fastBurstMaxSteps;
     const explicitRepeat = isExplicitRepeatRequest(goal);
     const cycleWindow = new SignatureWindow(this.#params.cycleWindow);
@@ -2888,7 +2894,7 @@ export class LiveLoop {
             .join(" -> ")}`;
     };
 
-    while (step < maxSteps && !signal.aborted) {
+    while (step < stepLimit && !signal.aborted) {
       if (!this.#tokenBudgetGuard.checkBudget().allowed) {
         return {
           steps: reportedSteps(),
@@ -3380,7 +3386,7 @@ export class LiveLoop {
         this.#history.recordFrame(freshAfterSwap, "preflight_abort");
         preflightSwapWarning =
           "Preflight aborted your stale click because the target control changed appearance in-place after the frame you observed. Inspect this newer screenshot; if the requested target disappeared or expired, do NOT click the replacement and emit done.";
-        if (step < maxSteps) {
+        if (step < stepLimit) {
           flushFastStepTiming();
           nextTurnWarnings.push(preflightSwapWarning);
           pendingFrames =
@@ -4189,7 +4195,7 @@ export class LiveLoop {
         !stepHadError &&
         this.#executor.isMouseHeld === true &&
         hasActiveMotionAtLatest &&
-        step < maxSteps &&
+        step < stepLimit &&
         realtimePrematureDoneNudges < 2;
       if (suppressRealtimeHeldDone) {
         realtimePrematureDoneNudges += 1;
@@ -4240,7 +4246,7 @@ export class LiveLoop {
         nextTurnWarnings.push(msg);
       }
       const burstCapReached = burst >= maxBurst;
-      const maxStepsReached = step >= maxSteps;
+      const maxStepsReached = step >= stepLimit;
       const stopFast =
         uncertainType ||
         noCommands ||
@@ -4800,7 +4806,7 @@ export class LiveLoop {
           !taskHadAnyOverlayAction &&
           bareDoneWithoutAction &&
           !this.#softPaused &&
-          step < maxSteps &&
+          step < stepLimit &&
           !signal.aborted &&
           currentFrame !== undefined &&
           handle.kind === "task" &&
@@ -4986,7 +4992,7 @@ export class LiveLoop {
         return makeStuckOutcome(finalSignal);
       }
 
-      if (step >= maxSteps) {
+      if (step >= stepLimit) {
         return {
           steps: reportedSteps(),
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),

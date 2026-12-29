@@ -18,6 +18,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DEFAULT_CORE_DIST,
+  assertDesktopSystemPrompt,
+  desktopPromptProfile,
   clamp,
   clampRoiRect,
   defaultTargetOs,
@@ -464,7 +466,10 @@ async function runSingleTask(browser, task, ctx) {
     targetOs,
   } = ctx;
 
-  const mode = task.expect_annotate ? "guide" : "drive";
+  // The surface is a session input. Expected actions are scoring data only.
+  const mode = task.surface_mode ?? "drive";
+  if (mode !== "drive" && mode !== "guide")
+    throw new Error("Invalid CapBench surface_mode");
   const t0 = performance.now();
   const timeoutMs = Math.round((task.timeout_s || 35) * 1000);
   const maxSteps = task.max_steps || 10;
@@ -621,7 +626,7 @@ async function runSingleTask(browser, task, ctx) {
       currentGoal = cap.pivot_goal;
       actionLog.push(`PIVOT:${currentGoal.slice(0, 50)}`);
       if (host?.isRunning) {
-        host.pushLiveSpeech(`URGENT GOAL UPDATE: ${currentGoal}`);
+        host.pushLiveSpeech(currentGoal);
       }
     }
   };
@@ -645,6 +650,7 @@ async function runSingleTask(browser, task, ctx) {
         mode,
         provider: "openai-compatible",
         modelName: endpoint.model,
+        coordinateSpace: endpoint.coordinateSpace,
         baseUrl: endpoint.safeEndpoint,
         supportsVision: true,
         spokenRepliesEnabled: false,
@@ -657,7 +663,7 @@ async function runSingleTask(browser, task, ctx) {
         supportsVision: true,
       }),
       params: {
-        maxStepsPerTask: maxSteps,
+        executionStepLimit: maxSteps,
         fastMaxTokens: 512,
         postActionSettleMs: 50,
         postActionFreshTimeoutMs: 350,
@@ -665,6 +671,7 @@ async function runSingleTask(browser, task, ctx) {
     });
 
     await host.start();
+    assertDesktopSystemPrompt(host, ctx.profile);
 
     companion = new SkydiveControlClient({
       socketPath: host.socketPath,
@@ -1037,6 +1044,7 @@ async function main() {
   }
 
   const core = await import(pathToFileURL(path.resolve(opts.coreDist)).href);
+  const profile = desktopPromptProfile(core, opts.targetOs, endpoint);
   const { playwright } = await loadPlaywright(opts.playwrightModule);
   const executablePath = resolveChromiumExecutable(opts.chromiumExecutable);
 
@@ -1063,6 +1071,7 @@ async function main() {
       );
       const row = await runSingleTask(browser, task, {
         core,
+        profile,
         endpoint,
         targetOs: opts.targetOs,
       });
@@ -1117,6 +1126,7 @@ async function main() {
     ]),
   );
   const report = {
+    ...profile,
     suite: "skydive_capbench_v0.1",
     runner: "Linger Skydive (LiveSkydiveHost + IPC)",
     host_machine: hostDescriptor(),

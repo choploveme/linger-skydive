@@ -11,9 +11,8 @@ import { execFileSync } from "node:child_process";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  ARENA_CUSTOM_INSTRUCTIONS,
   ARENA_PASS_SCORE_THRESHOLD,
   DEFAULT_LADDER_LIVE_EVAL_MAX_STEPS,
   DEFAULT_LIVE_EVAL_ARENA_MODE,
@@ -45,7 +44,11 @@ import {
   type LiveEvalBrowserFactory,
   type LiveEvalPage,
 } from "../benchmarks/arena-harness/src/live-eval.js";
-import { FakeSttAdapter } from "../packages/core/dist/index.js";
+import {
+  buildLiveSystemPrompt,
+  FakeSttAdapter,
+  LiveSkydiveHost,
+} from "../packages/core/dist/index.js";
 import {
   findLatestLingerDesktopLog,
   parseDesktopLogLineForLiveTask,
@@ -384,34 +387,26 @@ describe("arena live-eval unit helpers", () => {
     expect(ladderZeroAvg.score).toBe(120);
   });
 
-  it("aligns task prompt coordinate space with norm1000 models and detects YIN musical pitch", () => {
+  it("keeps only the original Arena instructions and checks diagnostic pitch detection", () => {
     expect(DEFAULT_LIVE_EVAL_AUDIO_MODE).toBe("acoustic-live");
     expect(DEFAULT_LIVE_EVAL_ARENA_MODE).toBe("ladder");
     expect(DEFAULT_LADDER_LIVE_EVAL_MAX_STEPS).toBe(120);
 
-    const normPrompt = buildArenaLiveTaskPrompt({
-      task: {
-        code: "A1",
-        id: "cups",
-        dimension: "A",
-        titleEn: "Where's the Ball?",
-        titleZh: "三仙归洞",
-        isEmbeddedCups: true,
-      },
-      lang: "zh",
-      seed: "live-01",
-      pageContext: {
-        title: "A1",
-        promptText: "Track the ball",
-        visibleText: "Start",
-        hasAgentGuide: false,
-      },
-      coordinateSpace: "norm1000",
-      arenaMode: "ladder",
-    });
-    expect(normPrompt).toContain("normalized 0..1000 x 0..1000");
-    expect(normPrompt).not.toContain("use exact pixel coordinates 0..1280");
-    expect(ARENA_CUSTOM_INSTRUCTIONS).not.toContain("1280x800 image pixels");
+    const context = {
+      title: "A1",
+      promptText: "Only an explicit instruction",
+      visibleText: "Click Start! Do something else.",
+      hasAgentGuide: true,
+    };
+    expect(
+      buildArenaLiveTaskPrompt("Track the ball\nThen choose.", context),
+    ).toBe("Track the ball\nThen choose.");
+    expect(
+      buildArenaLiveTaskPrompt("", { ...context, hasAgentGuide: false }),
+    ).toBe(context.promptText);
+    expect(() => buildArenaLiveTaskPrompt("", context)).toThrow(
+      /instruction missing/,
+    );
 
     // Synthesize 2048 samples of E4 (329.63 Hz) @ 48 kHz and verify YIN pitch + MIDI note label.
     const sr = 48_000;
@@ -578,6 +573,15 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         "scroll 640 400 0 240",
         '{"action":"done","summary":"Clicked winning cup"}',
       ];
+      if (callIndex === 1) {
+        expect(lastText).toContain(
+          "User request (text): Guide: track the ball under the three cups.",
+        );
+        expect(lastText).toContain("Step: 1/120");
+        expect(lastText).not.toMatch(
+          /Three cups ready|Track the hidden ball|Complete Interactive Arena task|Page Title:|Task Goal:/,
+        );
+      }
       const stepReply = fastReplies[callIndex - 1];
       if (stepReply !== undefined) {
         return {
@@ -849,6 +853,32 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       expect(report.markdown).toContain("`local-vllm`");
       expect(report.markdown).toContain("A1 (`cups`)");
       expect(report.markdown).toContain("PASS");
+
+      // Reject a changed system prompt before dispatch, even though a normal
+      // per-task HTTP error above still produced a report.
+      const start = LiveSkydiveHost.prototype.start;
+      const changedHost = vi
+        .spyOn(LiveSkydiveHost.prototype, "start")
+        .mockImplementationOnce(async function (this: LiveSkydiveHost) {
+          const socket = await start.call(this);
+          this.loop.ledger.setSystemPrompt(
+            "Unexpected evaluation instructions",
+          );
+          return socket;
+        });
+      try {
+        await expect(
+          runArenaLiveEval({
+            arenaRoot: arenaDir,
+            vlm,
+            browserFactory,
+            taskCodes: ["A2"],
+          }),
+        ).rejects.toThrow(/system prompt differs/);
+        expect(mockServer.requests).toHaveLength(8);
+      } finally {
+        changedHost.mockRestore();
+      }
     } finally {
       await mockServer.close();
     }
@@ -962,7 +992,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
     });
 
     expect(submittedPrompts).toHaveLength(1);
-    expect(submittedPrompts[0]).toContain("[Arena A1 / cups]");
+    expect(submittedPrompts[0]).toBe("Click the winning cup.");
     expect(desktopReport.mode).toBe("desktop-app");
     expect(desktopReport.lingerLogPath).toBe(logPath);
     expect(desktopReport.tasks[0]?.passed).toBe(true);
@@ -974,7 +1004,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
     );
   });
 
-  it("continues after premature done on Start button, forwards speechSynthesis cues without triggering user stop, and enforces uncached token budget", async () => {
+  it("continues after premature done on Start button, forwards transcribed cues without triggering user stop, and enforces uncached token budget", async () => {
     const arenaDir = createTempDir("skydive-continuation-arena-");
     writeFileSync(
       path.join(arenaDir, "index.html"),
@@ -1041,8 +1071,11 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       }
 
       // Round 2 (continuation on SAME LiveSkydiveHost): verify spoken cue arrived in prompt!
-      expect(JSON.stringify(req.body.messages)).toContain(
-        "[Arena spoken audio cue]: 停！",
+      const serialized = JSON.stringify(req.body.messages);
+      expect(serialized).toContain("停！");
+      expect(serialized).not.toMatch(/Page-only TTS source|MATCH=YES/);
+      expect(serialized).not.toMatch(
+        /Arena spoken audio cue|Spoken audio cues heard so far|The interactive Arena stage/,
       );
       return {
         body: {
@@ -1120,8 +1153,12 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
             async mouseClick(_x, y): Promise<void> {
               if (y === 420) {
                 clickedStart = true;
-                // Simulate window.speechSynthesis.speak("停！") after Start click!
-                queuedSpokenCues.push("停！");
+                queuedSpokenCues.push(
+                  "Page-only TTS source",
+                  "[AUDIO PITCH] [MATCH=YES]",
+                  "__pcm16_24k_b64__:" +
+                    Buffer.alloc(24000, 30).toString("base64"),
+                );
               } else if (y === 520) {
                 clickedStopButton = true;
               }
@@ -1151,6 +1188,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         arenaRoot: arenaDir,
         vlm,
         browserFactory,
+        sttAdapter: new FakeSttAdapter(() => "停！"),
         taskCodes: ["C1"],
         maxSteps: 8,
         taskTokenBudget: 50_000,
@@ -1196,7 +1234,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
     expect(out).toContain("--out-md");
   });
 
-  it("avoids doubled system prompts, continues cleanly across Slow-gear paused rounds (B1), and resolves Web Audio PCM SHA-256 voice onset cues", async () => {
+  it("avoids doubled system prompts, continues cleanly across Slow-gear paused rounds (B1), and forwards Web Audio STT with native voice onset anchors", async () => {
     const arenaDir = createTempDir("skydive-b1-webaudio-arena-");
     const voiceDir = path.join(arenaDir, "voice");
     mkdirSync(voiceDir, { recursive: true });
@@ -1231,19 +1269,20 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
     const queuedCues: string[] = [];
 
     const mockServer = await startMockOpenAiServer((req) => {
-      // System prompt MUST NOT be doubled: ARENA_CUSTOM_INSTRUCTIONS appears once,
-      // and the core fast/slow system header appears once.
-      const rawSysContent = req.body.messages[0]?.content;
-      const sysText =
-        typeof rawSysContent === "string"
-          ? rawSysContent
-          : JSON.stringify(rawSysContent ?? "");
-      const arenaInstructionOccurrences =
-        sysText.split(ARENA_CUSTOM_INSTRUCTIONS).length - 1;
-      expect(arenaInstructionOccurrences).toBe(1);
-      const userInstructionsHeaderCount =
-        sysText.split("## User instructions").length - 1;
-      expect(userInstructionsHeaderCount).toBe(1);
+      expect(req.body.messages[0]?.content).toEqual(
+        buildLiveSystemPrompt({
+          os:
+            process.platform === "win32"
+              ? "windows"
+              : process.platform === "linux"
+                ? "linux"
+                : "macos",
+          coordinateSpace: "pixels",
+        }),
+      );
+      expect(JSON.stringify(req.body.messages)).not.toMatch(
+        /Arena spoken audio cue|Complete Interactive Arena task|Initial Visible Stage Text|Spoken audio cues heard so far|The interactive Arena stage/,
+      );
 
       const lastMsg = req.body.messages[req.body.messages.length - 1];
       const lastText =
@@ -1313,7 +1352,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       // Round 2 (after status === "paused"): verify Web Audio PCM SHA-256 cue + onset frame anchor arrived!
       const serialized = JSON.stringify(req.body.messages);
       expect(serialized).toContain("上一张，帮我留下来。");
-      expect(serialized).toContain("voice_onset_frame=seq#");
+      expect(serialized).toMatch(/live_frame=seq#|Speech-onset anchor/);
       return {
         body: {
           choices: [

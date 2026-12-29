@@ -706,6 +706,52 @@ describe("LiveLoop & SlowGear", () => {
     await loop.close();
   });
 
+  it.each([
+    [120, 3, 3],
+    [2, 3, 2],
+  ])(
+    "keeps the native %i-step prompt with an external cutoff at %i",
+    async (horizon, limit, expected) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      model.enqueueFast(
+        ["click 100 120\n"],
+        ["click 220 140\n"],
+        ['type "report"\n'],
+        ["press enter\n"],
+      );
+      model.enqueueSlow({
+        content: JSON.stringify({
+          task_completed: false,
+          should_continue: true,
+          next_action_plan: "Continue.",
+        }),
+        elapsedMs: 5,
+      });
+      const loop = new LiveLoop({
+        model,
+        executor: new FakeExecutor(clock),
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        params: { maxStepsPerTask: horizon, executionStepLimit: limit },
+      });
+      try {
+        const result = await loop.submitTask("Write a report");
+        expect(result.status).toBe("max_steps");
+        expect(model.fastRequests).toHaveLength(expected);
+        expect(model.slowRequests).toHaveLength(1);
+        for (const messages of [...model.fastRequests, ...model.slowRequests]) {
+          expect(extractMessageText(messages.at(-1))).toContain(
+            "/" + String(horizon),
+          );
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
   it("maintains byte-identical message prefixes across 5 fast steps + 1 slow call (spec §16.1 case 2)", async () => {
     const clock = new FakeClock();
     const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));

@@ -50,6 +50,13 @@ import {
   type SttAdapter,
 } from "../../../packages/core/dist/index.js";
 import {
+  DesktopPromptMismatchError,
+  assertDesktopSystemPrompt,
+  defaultTargetOs,
+  desktopPromptProfile,
+  type DesktopPromptProfile,
+} from "../../shared/runtime-config.mjs";
+import {
   ARENA_DIMENSIONS,
   ARENA_DIMENSION_ORDER,
   OFFICIAL_ARENA_SEED,
@@ -108,6 +115,7 @@ export interface ByokCredentialsV2 {
   readonly endpoint?: string;
   readonly api_key?: string;
   readonly model_id?: string;
+  readonly model?: string;
   readonly context_window?: number;
   readonly coordinate_space?: "auto" | "pixels" | "norm1000";
 }
@@ -295,7 +303,7 @@ export interface LiveEvalSummary {
   readonly generatedAt: string;
 }
 
-export interface LiveEvalReport {
+export interface LiveEvalReport extends Partial<DesktopPromptProfile> {
   readonly schemaVersion: "1.0.0";
   readonly mode: "live-eval";
   readonly summary: LiveEvalSummary;
@@ -526,6 +534,7 @@ export function resolveVlmEndpointConfig(
   const model =
     input.model?.trim() ||
     byok?.model_id?.trim() ||
+    byok?.model?.trim() ||
     env.SKYDIVE_MODEL?.trim() ||
     env.OPENAI_MODEL?.trim() ||
     "";
@@ -545,7 +554,8 @@ export function resolveVlmEndpointConfig(
   const inheritsByokCoordinateSpace =
     (!input.baseUrl?.trim() ||
       input.baseUrl.trim() === byok?.base_url?.trim()) &&
-    (!input.model?.trim() || input.model.trim() === byok?.model_id?.trim());
+    (!input.model?.trim() ||
+      input.model.trim() === (byok?.model_id ?? byok?.model)?.trim());
   const rawCoordSpace = (
     input.coordinateSpace ??
     (inheritsByokCoordinateSpace && typeof byok?.coordinate_space === "string"
@@ -1683,23 +1693,6 @@ export async function callVlmChatCompletion(params: {
   };
 }
 
-export const ARENA_CUSTOM_INSTRUCTIONS = [
-  "Skydive-Arena Browser Evaluation Mode: interact strictly inside the visible Arena stage.",
-  "If the stage displays a Start / Begin / 开始 button, click it first.",
-  'Perform actions directly inside the Arena canvas/stage and emit `done "summary"` immediately once completion, pass/fail, or final score is visible.',
-].join("\n");
-
-export function buildArenaSystemPrompt(
-  coordinateSpace: ResolvedCoordinateSpace = "pixels",
-): string {
-  const osTarget = process.platform === "win32" ? "windows" : "macos";
-  return buildLiveSystemPrompt({
-    os: osTarget,
-    coordinateSpace,
-    customInstructions: ARENA_CUSTOM_INSTRUCTIONS,
-  });
-}
-
 function loadArenaVoiceManifestMap(arenaRootDir: string): Map<string, string> {
   const map = new Map<string, string>();
   const manifestPath = path.join(arenaRootDir, "voice", "manifest.json");
@@ -1746,43 +1739,17 @@ function loadArenaVoiceManifestMap(arenaRootDir: string): Map<string, string> {
   return map;
 }
 
-export function buildArenaLiveTaskPrompt(params: {
-  readonly task: ArenaTaskSpec;
-  readonly lang: ArenaLocale;
-  readonly seed: string;
-  readonly pageContext: ArenaPageContext;
-  readonly coordinateSpace?: ResolvedCoordinateSpace;
-  readonly arenaMode?: ArenaEvalGameMode;
-}): string {
-  const coordSpace = params.coordinateSpace ?? "pixels";
-  const coordLine =
-    coordSpace === "norm1000"
-      ? `Coordinate space: normalized 0..1000 x 0..1000 across the ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} stage (e.g., \`click 500 525\`).`
-      : `Viewport resolution: ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} pixels (use exact pixel coordinates 0..${LIVE_EVAL_VIEWPORT.width} x 0..${LIVE_EVAL_VIEWPORT.height}).`;
-  const lines: string[] = [
-    `Complete Interactive Arena task ${params.task.code} (${params.task.id}, dimension ${params.task.dimension}, locale=${params.lang}, seed=${params.seed}).`,
-    coordLine,
-  ];
-  if (params.arenaMode === "ladder") {
-    lines.push(
-      "Evaluation Mode: L1–L5 Continuous Ladder (levels advance automatically after a 4s intermission; continue playing until the final settlement screen appears).",
-    );
-  }
-  if (params.pageContext.title) {
-    lines.push(`Page Title: ${params.pageContext.title}`);
-  }
-  if (params.pageContext.promptText) {
-    lines.push(`Task Goal: ${params.pageContext.promptText}`);
-  }
-  if (params.pageContext.visibleText) {
-    lines.push(
-      `Initial Visible Stage Text: ${params.pageContext.visibleText.slice(0, 500)}`,
-    );
-  }
-  lines.push(
-    'Click Start / Begin / 开始 if present, interact directly with the stage until completion, and emit `done "summary"` when finished.',
-  );
-  return lines.join("\n");
+/** Only text the player can copy from the task guide, never page chrome or a generated fallback. */
+export function buildArenaLiveTaskPrompt(
+  guidePrompt: string,
+  pageContext: ArenaPageContext,
+): string {
+  const task =
+    guidePrompt.trim() ||
+    (pageContext.hasAgentGuide ? "" : pageContext.promptText.trim());
+  if (!task)
+    throw new Error("Arena task instruction missing (empty agent guide)");
+  return task;
 }
 
 const NEGATED_PASS_PHRASES_RE =
@@ -3206,12 +3173,12 @@ export async function runArenaLiveEval(
     );
   }
 
-  const effectiveCoordinateSpace: ResolvedCoordinateSpace =
-    resolveEffectiveCoordinateSpace(
-      options.vlm.coordinateSpace ?? "auto",
-      "openai-compatible",
-      options.vlm.model,
-    );
+  const profile = desktopPromptProfile(
+    { resolveEffectiveCoordinateSpace, buildLiveSystemPrompt, LIVE_PARAMS },
+    defaultTargetOs(),
+    options.vlm,
+  );
+  const effectiveCoordinateSpace = profile.coordinateSpace;
 
   const tasks = resolveSelectedTasks(options.taskCodes);
   const resolvedRoot = path.resolve(options.arenaRoot);
@@ -3304,17 +3271,10 @@ export async function runArenaLiveEval(
         }
 
         const guidePrompt = await page.dismissAgentGuide();
-        let pageContext = await page.extractPageContext();
+        const pageContext = await page.extractPageContext();
         if (pageContext.title) {
           title = pageContext.title;
         }
-        if (guidePrompt && !pageContext.promptText) {
-          pageContext = {
-            ...pageContext,
-            promptText: guidePrompt,
-          };
-        }
-
         const preCompletion = await page.inspectCompletion();
         pageTextExcerpt = preCompletion.pageTextExcerpt;
         if (preCompletion.statusText) {
@@ -3327,6 +3287,10 @@ export async function runArenaLiveEval(
         if (preCompletion.finished) {
           passed = preCompletion.passed;
         } else {
+          const roundPrompt = buildArenaLiveTaskPrompt(
+            guidePrompt,
+            pageContext,
+          );
           const usageAcc: TaskTokenUsageAccumulator = {
             promptTokens: 0,
             completionTokens: 0,
@@ -3356,12 +3320,10 @@ export async function runArenaLiveEval(
             baseDir: socketDir,
             dbPath: ":memory:",
             ...(hostSupportsFrameDedup ? { frameDedup: true } : {}),
-            targetOs:
-              process.platform === "win32"
-                ? "windows"
-                : process.platform === "linux"
-                  ? "linux"
-                  : "macos",
+            targetOs: profile.targetOs,
+            enableHostDirectOpen: false,
+            enableLocalScreenCaptureFallback: false,
+            voiceIntent: false,
             settings: {
               mode: "drive",
               provider: "openai-compatible",
@@ -3370,7 +3332,6 @@ export async function runArenaLiveEval(
               coordinateSpace: effectiveCoordinateSpace,
               supportsVision: true,
               spokenRepliesEnabled: false,
-              systemPrompt: ARENA_CUSTOM_INSTRUCTIONS,
             },
             modelConfigResolver: () => ({
               provider: "openai-compatible",
@@ -3381,7 +3342,7 @@ export async function runArenaLiveEval(
               fetchFn: evalFetch,
             }),
             params: {
-              maxStepsPerTask: maxSteps,
+              executionStepLimit: maxSteps,
               fastMaxTokens: maxTokensPerStep,
               postActionSettleMs: 120,
               postActionFreshTimeoutMs: 400,
@@ -3389,6 +3350,7 @@ export async function runArenaLiveEval(
           });
 
           await host.start();
+          assertDesktopSystemPrompt(host, profile);
 
           companion = new SkydiveControlClient({
             socketPath: host.socketPath,
@@ -3527,7 +3489,19 @@ export async function runArenaLiveEval(
             return decision;
           };
 
-          const recentSpokenCues: string[] = [];
+          // The live loop resets its note queue on task start. Keep inter-round
+          // events here until it is running, then deliver them exactly once.
+          const pendingCues: Parameters<LiveSkydiveHost["pushLiveSpeech"]>[] =
+            [];
+          const flushPendingCues = (): void => {
+            if (host?.loop.state !== "running") return;
+            for (const args of pendingCues.splice(0))
+              host.pushLiveSpeech(...args);
+          };
+          host.loop.on((event) => {
+            if (event.type === "task.started" && event.kind === "task")
+              flushPendingCues();
+          });
           const runCueDrainOnce = async (): Promise<void> => {
             if (!page.drainSpokenCues || !host) return;
             const cues = await page.drainSpokenCues();
@@ -3536,7 +3510,6 @@ export async function runArenaLiveEval(
               const trimmedRaw = rawCue.trim();
               if (!trimmedRaw) continue;
               let resolvedCue = "";
-              let onsetAnchorTag = "";
               let isPitchCue = false;
               let cueOnsetMs: number | undefined;
               let cueAnchorSeq: number | undefined;
@@ -3553,6 +3526,8 @@ export async function runArenaLiveEval(
                 trimmedRaw,
               );
 
+              // No direct page text, pitch classification or lookup in live mode.
+              if (audioMode === "acoustic-live" && !pcmLiveMatch?.[1]) continue;
               if (pcmLiveMatch?.[1]) {
                 if (audioMode === "acoustic-live" && sttSidecar) {
                   const pcmBytes = new Uint8Array(
@@ -3571,7 +3546,6 @@ export async function runArenaLiveEval(
                 const anchorSeq = resolveAnchorFrameSeq(onsetMs);
                 if (anchorSeq !== undefined) {
                   cueAnchorSeq = anchorSeq;
-                  onsetAnchorTag = ` (voice_onset_frame=seq#${String(anchorSeq)})`;
                 }
               } else if (pcmOracleMatch?.[1]) {
                 if (audioMode !== "manifest-oracle") {
@@ -3589,7 +3563,6 @@ export async function runArenaLiveEval(
                 const anchorSeq = resolveAnchorFrameSeq(onsetMs);
                 if (anchorSeq !== undefined) {
                   cueAnchorSeq = anchorSeq;
-                  onsetAnchorTag = ` (voice_onset_frame=seq#${String(anchorSeq)})`;
                 }
               } else if (pitchAgeMatch?.[1]) {
                 isPitchCue = true;
@@ -3615,28 +3588,21 @@ export async function runArenaLiveEval(
                     continue;
                   }
                 }
-                const formatted = isPitchCue
-                  ? resolvedCue
-                  : `[Arena spoken audio cue${onsetAnchorTag}]: ${resolvedCue}`;
-                recentSpokenCues.push(formatted);
-                if (recentSpokenCues.length > 12) {
-                  recentSpokenCues.splice(0, recentSpokenCues.length - 12);
-                }
-                if (host.isRunning) {
-                  // Spoken task updates preempt stale queued Fast actions in real time,
-                  // whereas continuous musical pitch observations wake `wait` non-destructively.
-                  host.pushLiveSpeech(formatted, {
+                pendingCues.push([
+                  resolvedCue,
+                  {
                     preempt: !isPitchCue,
-                    ...(!isPitchCue && cueOnsetMs !== undefined
+                    ...(cueOnsetMs !== undefined
                       ? { onsetMs: cueOnsetMs }
                       : {}),
-                    ...(!isPitchCue && cueAnchorSeq !== undefined
+                    ...(cueAnchorSeq !== undefined
                       ? { anchorCompanionSeq: cueAnchorSeq }
                       : {}),
-                  });
-                }
+                  },
+                ]);
               }
             }
+            flushPendingCues();
           };
           const drainAndForwardSpokenCues = (opts?: {
             readonly forceFollowUp?: boolean;
@@ -3839,7 +3805,7 @@ export async function runArenaLiveEval(
           motionPollTimer.unref?.();
 
           // Fast decoupled audio-cue watcher (zero screenshots) so voice onset
-          // and musical pitch cues wake `wait` within ~50 ms instead of ~180 ms.
+          // and diagnostic pitch cues wake `wait` within ~50 ms instead of ~180 ms.
           cuePollTimer = setInterval(() => {
             if (
               busyExecutingBatch ||
@@ -3864,14 +3830,6 @@ export async function runArenaLiveEval(
           }, taskTimeoutMs);
           taskTimeoutTimer.unref?.();
 
-          let baseRoundPrompt = buildArenaLiveTaskPrompt({
-            task,
-            lang,
-            seed,
-            pageContext,
-            coordinateSpace: effectiveCoordinateSpace,
-            arenaMode,
-          });
           let lastDoneSummary: string | undefined;
           let fallbackInputTokens = 0;
           let fallbackOutputTokens = 0;
@@ -3886,10 +3844,6 @@ export async function runArenaLiveEval(
               now() < taskDeadlineMs
             ) {
               await drainAndForwardSpokenCues();
-              const roundPrompt =
-                recentSpokenCues.length > 0
-                  ? `${baseRoundPrompt}\nSpoken audio cues heard so far:\n${recentSpokenCues.join("\n")}`
-                  : baseRoundPrompt;
               const roundResult = await host.runTurn(roundPrompt, {
                 mode: "drive",
               });
@@ -3975,9 +3929,6 @@ export async function runArenaLiveEval(
                 passed = settleCheck.passed;
                 break;
               }
-
-              baseRoundPrompt =
-                "The interactive Arena stage is still running and has not reached final settlement yet. Observe the current screen (and any spoken cues) and continue acting until the stage finishes.";
             }
           } finally {
             clearTimeout(taskTimeoutTimer);
@@ -4043,6 +3994,7 @@ export async function runArenaLiveEval(
           }
         }
       } catch (err) {
+        if (err instanceof DesktopPromptMismatchError) throw err;
         const raw = err instanceof Error ? err.message : String(err);
         errorMsg = scrubSecrets(raw, secrets);
       } finally {
@@ -4304,6 +4256,10 @@ export async function runArenaLiveEval(
   const baseReport: Omit<LiveEvalReport, "markdown"> = scrubObjectSecrets(
     {
       schemaVersion: "1.0.0" as const,
+      ...profile,
+      ...(audioMode === "manifest-oracle"
+        ? { promptPolicy: "diagnostic-oracle-v1" }
+        : {}),
       mode: "live-eval" as const,
       summary,
       dimensions,
@@ -4346,6 +4302,7 @@ interface PlaywrightLocatorLike {
   click(): Promise<void>;
   fill(value: string): Promise<void>;
   selectOption(value: string): Promise<void>;
+  inputValue(options?: { timeout?: number }): Promise<string>;
   textContent(options?: { timeout?: number }): Promise<string | null>;
 }
 
@@ -4567,7 +4524,13 @@ export async function createPlaywrightLiveEvalBrowser(
           };
 
           const synth = g.speechSynthesis;
-          if (synth && typeof synth.speak === "function") {
+          // The desktop agent cannot read browser TTS source text or computed
+          // reference/match labels. Keep both behind the diagnostic mode.
+          if (
+            audioMode === "manifest-oracle" &&
+            synth &&
+            typeof synth.speak === "function"
+          ) {
             const origSpeak = synth.speak.bind(synth);
             synth.speak = (utterance: { readonly text?: unknown }) => {
               const txt = String(utterance?.text ?? "").trim();
@@ -4723,7 +4686,7 @@ export async function createPlaywrightLiveEvalBrowser(
 
           const nodeProto = g.AudioNode?.prototype;
           if (
-            audioMode === "acoustic-live" &&
+            audioMode === "manifest-oracle" &&
             nodeProto &&
             typeof nodeProto.connect === "function"
           ) {
@@ -5367,29 +5330,22 @@ export async function createPlaywrightLiveEvalBrowser(
           let extracted = "";
           const guide = await resolveLocator("#agentGuide");
           if ((await guide.count()) > 0 && (await guide.isVisible())) {
-            const promptLoc = await resolveLocator(
-              "#agentGuide #prompt, #prompt",
-            );
-            if ((await promptLoc.count()) > 0) {
-              extracted = (
-                (await promptLoc
-                  .textContent({ timeout: 1_000 })
-                  .catch(() => null)) ?? ""
-              ).trim();
-            }
+            const readInstruction = async (): Promise<string> => {
+              const loc = await resolveLocator("#agentGuide #prompt, #prompt");
+              if (!(await loc.count())) return "";
+              // The official copy button reads textarea.value, not its initial text node.
+              const text = await loc
+                .inputValue({ timeout: 1_000 })
+                .catch(() =>
+                  loc.textContent({ timeout: 1_000 }).catch(() => null),
+                );
+              return text?.trim() ?? "";
+            };
+            extracted = await readInstruction();
             if (!extracted) {
-              await guide.click().catch(() => {});
+              await guide.click();
               await page.waitForTimeout(120);
-              const promptAfter = await resolveLocator(
-                "#agentGuide #prompt, #prompt",
-              );
-              if ((await promptAfter.count()) > 0) {
-                extracted = (
-                  (await promptAfter
-                    .textContent({ timeout: 1_000 })
-                    .catch(() => null)) ?? ""
-                ).trim();
-              }
+              extracted = await readInstruction();
             }
             const closeBtn = await resolveLocator(
               "#agentGuide #close, #agentGuide #guideClose, #close, #guideClose, #agentGuide button[data-close], #agentGuide .close",
@@ -5431,15 +5387,7 @@ export async function createPlaywrightLiveEvalBrowser(
                 }
                 return "";
               };
-              const promptText = pick([
-                "#goal",
-                "#prompt",
-                "#instruction",
-                ".instruction",
-                ".prompt",
-                "h1",
-                "header",
-              ]);
+              const promptText = pick(["#prompt", "#instruction", "#goal"]);
               const visibleText = (d.body?.innerText ?? "")
                 .replace(/\s+/g, " ")
                 .trim()

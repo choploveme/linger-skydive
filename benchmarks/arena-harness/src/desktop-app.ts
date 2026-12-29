@@ -33,11 +33,11 @@ import {
   DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS,
   LIVE_EVAL_VIEWPORT,
   buildArenaTaskUrl,
+  buildArenaLiveTaskPrompt,
   createPlaywrightLiveEvalBrowser,
   expandHomePath,
   formatLiveEvalReportMarkdown,
   startArenaStaticServer,
-  type ArenaPageContext,
   type LiveEvalBrowserFactory,
   type LiveEvalDimensionSummary,
   type LiveEvalReport,
@@ -373,23 +373,6 @@ export function readLingerLogTailForLiveTask(
   };
 }
 
-export function buildDesktopAppTaskPrompt(params: {
-  readonly task: ArenaTaskSpec;
-  readonly lang: ArenaLocale;
-  readonly seed: string;
-  readonly pageContext: ArenaPageContext;
-}): string {
-  const goal =
-    params.pageContext.promptText ||
-    params.pageContext.title ||
-    `${params.task.code} (${params.task.id})`;
-  return [
-    `[Arena ${params.task.code} / ${params.task.id}] Complete the interactive benchmark stage open in the visible Chromium window.`,
-    `Task instruction: ${goal}`,
-    "If a Start / Begin / 开始 button is visible in the stage, click it first, perform the required interactions directly inside the Arena stage, and stop immediately once PASS / FAIL or the final score banner appears.",
-  ].join(" ");
-}
-
 /**
  * Opens `/Applications/Linger.app`'s Skydive capsule via `Option+Space`
  * (or `Cmd+Shift+Space`), pastes `prompt` via the macOS clipboard (`pbcopy`,
@@ -573,14 +556,10 @@ export async function runArenaDesktopAppEval(
         await page.enterTaskStageIfLobby(task, lang, seed);
 
         const guidePrompt = await page.dismissAgentGuide();
-        let pageContext = await page.extractPageContext();
+        const pageContext = await page.extractPageContext();
         if (pageContext.title) {
           title = pageContext.title;
         }
-        if (guidePrompt && !pageContext.promptText) {
-          pageContext = { ...pageContext, promptText: guidePrompt };
-        }
-
         let logOffset =
           activeLogPath && existsSync(activeLogPath)
             ? statSync(activeLogPath).size
@@ -605,12 +584,7 @@ export async function runArenaDesktopAppEval(
           }
         };
 
-        const prompt = buildDesktopAppTaskPrompt({
-          task,
-          lang,
-          seed,
-          pageContext,
-        });
+        const prompt = buildArenaLiveTaskPrompt(guidePrompt, pageContext);
         await submitPrompt(prompt);
 
         let timedOut = false;
