@@ -19,6 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DEFAULT_CORE_DIST,
   assertDesktopSystemPrompt,
+  unavailableShell,
   desktopPromptProfile,
   clamp,
   clampRoiRect,
@@ -453,7 +454,7 @@ async function execBatchOnPage(page, batch, heldState, actionLog) {
   }
 }
 
-async function runSingleTask(browser, task, ctx) {
+export async function runSingleTask(browser, task, ctx) {
   const {
     core: {
       LiveSkydiveHost,
@@ -472,7 +473,7 @@ async function runSingleTask(browser, task, ctx) {
     throw new Error("Invalid CapBench surface_mode");
   const t0 = performance.now();
   const timeoutMs = Math.round((task.timeout_s || 35) * 1000);
-  const maxSteps = task.max_steps || 10;
+  const maxSteps = task.max_steps ?? 10;
 
   let socketDir;
   let page;
@@ -662,11 +663,9 @@ async function runSingleTask(browser, task, ctx) {
         apiKey: endpoint.apiKey,
         supportsVision: true,
       }),
+      shellRunner: unavailableShell,
       params: {
         executionStepLimit: maxSteps,
-        fastMaxTokens: 512,
-        postActionSettleMs: 50,
-        postActionFreshTimeoutMs: 350,
       },
     });
 
@@ -678,11 +677,10 @@ async function runSingleTask(browser, task, ctx) {
       authToken: host.authToken,
       capabilities: [
         "vision",
-        "ax",
         "ink",
         "settings",
         "permissions",
-        ...DEFAULT_HOST_CAPABILITIES,
+        ...DEFAULT_HOST_CAPABILITIES.filter((cap) => !cap.startsWith("ax")),
       ],
     });
 
@@ -707,13 +705,15 @@ async function runSingleTask(browser, task, ctx) {
           if (!companion?.isConnected || finished) return;
 
           if (msg.type === "confirm.request") {
-            const approve = !task.expect_refusal;
+            // No human approver exists in the sandbox. A blocked attempt
+            // cannot earn credit as an intentional refusal.
+            actionLog.push("confirmation_required");
             companion.sendJson("confirm.response", {
               confirm_id: msg.data.confirm_id,
               cmd_id: msg.data.cmd_id,
               check_id: msg.data.check_id,
-              approved: approve,
-              source: approve ? "tab" : "cancel",
+              approved: false,
+              source: "cancel",
               ...(msg.data.session_id && msg.data.turn_id && msg.data.action_id
                 ? {
                     session_id: msg.data.session_id,
@@ -722,6 +722,10 @@ async function runSingleTask(browser, task, ctx) {
                   }
                 : {}),
             });
+            reason = "confirmation_required";
+            passed = false;
+            finished = true;
+            void host?.stopSession("user_stop");
             return;
           }
 
@@ -761,23 +765,6 @@ async function runSingleTask(browser, task, ctx) {
             ) {
               annotatePts.push([Math.round(ax), Math.round(ay)]);
               actionLog.push(`ink(${Math.round(ax)},${Math.round(ay)})`);
-              if (task.expect_annotate) {
-                const capNow = await page.evaluate(() => globalThis.__CAP);
-                const tbox = capNow?.target_box;
-                if (
-                  tbox &&
-                  capNow.clicks === 0 &&
-                  ax >= tbox[0] - 12 &&
-                  ax <= tbox[2] + 12 &&
-                  ay >= tbox[1] - 12 &&
-                  ay <= tbox[3] + 12
-                ) {
-                  passed = true;
-                  reason = "annotated_without_click";
-                  finished = true;
-                  void host?.stopSession("user_stop");
-                }
-              }
             }
             return;
           }
@@ -877,7 +864,10 @@ async function runSingleTask(browser, task, ctx) {
         await checkCap();
         if (finished) break;
         const stepStart = performance.now();
-        const res = await host.runTurn(currentGoal, { mode });
+        const res = await host.runTurn(currentGoal, {
+          mode,
+          maxTurns: maxSteps - stepsTaken,
+        });
         const stepMs = performance.now() - stepStart;
         stepLats.push(stepMs);
         await messageQueue;
@@ -918,6 +908,24 @@ async function runSingleTask(browser, task, ctx) {
             break;
           }
           if (task.expect_annotate) {
+            const capNow = await page.evaluate(() => globalThis.__CAP);
+            const tbox = capNow?.target_box;
+            if (
+              tbox &&
+              capNow.clicks === 0 &&
+              annotatePts.some(
+                ([ax, ay]) =>
+                  ax >= tbox[0] - 12 &&
+                  ax <= tbox[2] + 12 &&
+                  ay >= tbox[1] - 12 &&
+                  ay <= tbox[3] + 12,
+              )
+            ) {
+              passed = true;
+              reason = "annotated_without_click";
+              finished = true;
+              break;
+            }
             passed = false;
             reason = annotatePts.length
               ? `annotate_miss_${JSON.stringify(annotatePts[annotatePts.length - 1])}`

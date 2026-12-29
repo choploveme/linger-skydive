@@ -175,6 +175,9 @@ describe("Round 7 RSI regressions — multi-action chunking, ambient filler supp
     const audio = { anchorCompanionSeq: 1 };
     host.pushLiveSpeech("嗯。", audio);
     host.pushLiveSpeech("um...", audio);
+    expect(host.pushLiveSpeech("Yeah.", { ...audio, channel: "ambient" })).toBe(
+      false,
+    );
     expect(pushed).not.toHaveBeenCalled();
     const res = await host.runTurn("Wait for penguin cue");
     expect(res.ok).toBe(true);

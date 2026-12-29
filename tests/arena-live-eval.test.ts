@@ -48,6 +48,7 @@ import {
   buildLiveSystemPrompt,
   FakeSttAdapter,
   LiveSkydiveHost,
+  LIVE_PARAMS,
 } from "../packages/core/dist/index.js";
 import {
   findLatestLingerDesktopLog,
@@ -775,7 +776,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       expect(req1.body.model).toBe("mock-vlm-vision-35b");
       expect(req1.body.stream).toBe(true);
       expect(req1.body.temperature).toBe(0);
-      expect(req1.body.max_tokens).toBe(512);
+      expect(req1.body.max_tokens).toBe(LIVE_PARAMS.fastMaxTokens);
       expect(req1.body.messages[0]?.role).toBe("system");
       const req1UserContent = req1.body.messages[1]?.content;
       expect(Array.isArray(req1UserContent)).toBe(true);
@@ -1496,10 +1497,45 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       expect(report.summary.avgScore).toBe(820);
       expect(report.summary.audioMode).toBe("acoustic-live");
       expect(sttCalls).toBe(2);
+      expect(b1.audioCapture).toMatchObject({
+        chunks: 2,
+        delivered: 1,
+        requiresAudio: true,
+      });
       expect(slowCalls).toBe(2);
       expect(fastCalls).toBe(3);
     } finally {
       await mockServer.close();
+    }
+  });
+
+  it("uses the same model fallback and coordinate policy as the other runners", async () => {
+    const { resolveVlmEndpoint } =
+      await import("../benchmarks/shared/runtime-config.mjs");
+    const byokPath = path.join(createTempDir("coord-space-"), "byok.json");
+    writeFileSync(
+      byokPath,
+      JSON.stringify({
+        base_url: "https://example.test/",
+        model_id: " ",
+        model: "fallback-model",
+        coordinate_space: "pixels",
+      }),
+    );
+    for (const flags of [
+      {},
+      { model: "fallback-model" },
+      { baseUrl: "https://example.test/" },
+      { model: "new-model" },
+    ]) {
+      const arena = resolveVlmEndpointConfig({
+        byokConfigPath: byokPath,
+        ...flags,
+      });
+      const other = resolveVlmEndpoint({ byokPath, ...flags }, {});
+      expect(arena.model).toBe(other.model);
+      expect(arena.coordinateSpace ?? "auto").toBe(other.coordinateSpace);
+      expect(arena.endpointUrl).toBe(other.baseUrl + "/chat/completions");
     }
   });
 

@@ -471,6 +471,7 @@ export async function createPlaywrightDesktopAppBrowser(
 ): Promise<LiveEvalBrowserFactory> {
   return createPlaywrightLiveEvalBrowser(playwright, {
     headless: false,
+    captureAudio: false,
     windowPosition:
       options.windowPosition ?? DEFAULT_DESKTOP_APP_WINDOW_POSITION,
     windowSize: options.windowSize ?? DEFAULT_DESKTOP_APP_WINDOW_SIZE,

@@ -38,6 +38,20 @@ const MAX_UNIX_SOCKET_PATH_BYTES = 103;
 const VALID_TARGET_OS = new Set(["macos", "windows", "linux"]);
 const VALID_ARENA_LANGS = new Set(["zh", "en"]);
 
+// The simulated desktop has no shell or access to the operator's files.
+export async function unavailableShell() {
+  return {
+    ok: false,
+    summary: "Shell unavailable on this desktop.",
+    reason: "unavailable",
+  };
+}
+
+export function configuredModel(config) {
+  const id = typeof config?.model_id === "string" ? config.model_id.trim() : "";
+  return id || (typeof config?.model === "string" ? config.model.trim() : "");
+}
+
 // Fingerprint the default desktop system instruction for this exact core and
 // configuration. This is not a hash of dynamic frames, history or task text.
 export function desktopPromptProfile(core, targetOs, endpoint) {
@@ -53,7 +67,10 @@ export function desktopPromptProfile(core, targetOs, endpoint) {
   );
   const system = core.buildLiveSystemPrompt({ os: targetOs, coordinateSpace });
   return {
-    promptPolicy: "desktop-raw-v1",
+    promptPolicy: "desktop-raw-v2",
+    fastMaxTokens: core.LIVE_PARAMS.fastMaxTokens,
+    postActionSettleMs: core.LIVE_PARAMS.postActionSettleMs,
+    postActionFreshTimeoutMs: core.LIVE_PARAMS.postActionFreshTimeoutMs,
     desktopMaxSteps: core.LIVE_PARAMS.maxStepsPerTask,
     systemPromptSha256: createHash("sha256").update(system).digest("hex"),
     targetOs,
@@ -80,6 +97,9 @@ export function matchesPromptProfile(report, expected) {
   return (
     report?.promptPolicy === expected.promptPolicy &&
     report?.desktopMaxSteps === expected.desktopMaxSteps &&
+    report?.fastMaxTokens === expected.fastMaxTokens &&
+    report?.postActionSettleMs === expected.postActionSettleMs &&
+    report?.postActionFreshTimeoutMs === expected.postActionFreshTimeoutMs &&
     report?.systemPromptSha256 === expected.systemPromptSha256 &&
     report?.targetOs === expected.targetOs &&
     report?.coordinateSpace === expected.coordinateSpace
@@ -290,13 +310,7 @@ export function resolveVlmEndpoint(options = {}, env = process.env) {
   const byokBaseUrl = byokData?.base_url
     ? normalizeBaseUrl(byokData.base_url, byokData.path || "/v1")
     : "";
-  const rawByokModel =
-    typeof byokData?.model_id === "string"
-      ? byokData.model_id
-      : typeof byokData?.model === "string"
-        ? byokData.model
-        : "";
-  const byokModel = rawByokModel.trim();
+  const byokModel = configuredModel(byokData);
   const byokApiKey =
     typeof byokData?.api_key === "string" ? byokData.api_key.trim() : "";
 
@@ -490,7 +504,10 @@ export function loadGroundingManifest(manifestPath) {
           jpeg_path: row.jpeg_path ?? row.image_path ?? row.image,
           origW: Number(row.origW ?? row.width ?? row.shotW),
           origH: Number(row.origH ?? row.height ?? row.shotH),
-          instruction: String(row.instruction ?? row.prompt ?? ""),
+          instruction:
+            typeof (row.instruction ?? row.prompt) === "string"
+              ? (row.instruction ?? row.prompt)
+              : "",
           box_type: String(row.box_type ?? (isRefusal ? "refusal" : "bbox")),
           box_coordinates: coords,
           buckets: Array.isArray(row.buckets) ? row.buckets : [],
@@ -512,7 +529,11 @@ export function loadGroundingManifest(manifestPath) {
     manifestPath: resolved,
     suite: String(parsed.suite || path.basename(path.dirname(resolved))),
     seed: parsed.seed ?? null,
-    items: parsed.items,
+    items: parsed.items.map((item) => ({
+      ...item,
+      instruction:
+        typeof item?.instruction === "string" ? item.instruction : "",
+    })),
   };
 }
 

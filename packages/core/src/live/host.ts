@@ -211,7 +211,12 @@ import {
 } from "./model-client.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type { LiveTargetOs } from "./prompts.js";
-import { LiveTriggerRouter, stripVoiceFillers } from "./triggers.js";
+import {
+  LiveTriggerRouter,
+  stripVoiceFillers,
+  isAmbientAudioCueFiller,
+  isBackgroundMusicHallucinationPartial,
+} from "./triggers.js";
 import type {
   ChatMessage,
   LiveActionResult,
@@ -3975,24 +3980,35 @@ export class LiveSkydiveHost extends EventEmitter {
   pushLiveSpeech(
     text: string,
     options?: {
+      readonly channel?: "user" | "ambient";
+      readonly onConsumed?: () => void;
       readonly preempt?: boolean;
       readonly onsetMs?: number;
       readonly anchorCompanionSeq?: number;
     },
-  ): void {
+  ): boolean {
     const trimmed = text.trim();
-    if (!stripVoiceFillers(trimmed)) return;
+    const cleaned = stripVoiceFillers(trimmed);
+    if (
+      !cleaned ||
+      (options?.channel === "ambient" &&
+        (isAmbientAudioCueFiller(cleaned) ||
+          isBackgroundMusicHallucinationPartial(cleaned)))
+    )
+      return false;
     if (options?.preempt !== false) {
       this.#liveSpeechEpoch += 1;
     }
     this.#loop.pushLive({
       speech: trimmed,
+      ...(options?.onConsumed ? { onSpeechConsumed: options.onConsumed } : {}),
       ...(options?.preempt !== undefined ? { preempt: options.preempt } : {}),
       ...(options?.onsetMs !== undefined ? { onsetMs: options.onsetMs } : {}),
       ...(options?.anchorCompanionSeq !== undefined
         ? { anchorCompanionSeq: options.anchorCompanionSeq }
         : {}),
     });
+    return true;
   }
 
   #flushFastStepIdleWaiters(): void {
@@ -5598,6 +5614,7 @@ export class LiveSkydiveHost extends EventEmitter {
     text: string,
     source: LiveTaskSource,
     options: {
+      readonly maxTurns?: number;
       readonly mode?: SkydiveMode;
       readonly fromEditor?: boolean;
       readonly fromSpeech?: boolean;
@@ -5930,10 +5947,14 @@ export class LiveSkydiveHost extends EventEmitter {
       try {
         const maybeCompleted =
           source === "voice"
-            ? await this.#triggerRouter.onFinalTranscript(text)
-            : await this.#triggerRouter.onTypedText(text);
+            ? await this.#triggerRouter.onFinalTranscript(
+                text,
+                options.maxTurns,
+              )
+            : await this.#triggerRouter.onTypedText(text, options.maxTurns);
         completedEvent =
-          maybeCompleted ?? (await this.#loop.submitTask(text, source));
+          maybeCompleted ??
+          (await this.#loop.submitTask(text, source, options.maxTurns));
       } finally {
         if (this.#pendingCollector === collector) {
           this.#pendingCollector = undefined;
@@ -7798,6 +7819,8 @@ export class LiveSkydiveHost extends EventEmitter {
     ) {
       const admission = this.#observations.record(ingested.frame, meta);
       if (admission === "stale" || admission === "blocked") return;
+      // Inter-turn speech can refer to a frame before any task is active.
+      this.#loop.recordFrameForOnsetAnchor(ingested.frame);
       this.#metrics.recordObservation("framesObserved");
       if (admission === "changed") {
         this.#loop.clearVisionFrames();

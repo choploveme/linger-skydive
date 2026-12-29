@@ -138,7 +138,19 @@ export function officialGroundingScore(
 ): boolean;
 export function validateSafeTag(tag: string): string;
 
+export function configuredModel(config?: {
+  readonly model_id?: string;
+  readonly model?: string;
+}): string;
+export function unavailableShell(): Promise<{
+  ok: false;
+  summary: string;
+  reason: string;
+}>;
 export interface DesktopPromptProfile {
+  readonly fastMaxTokens: number;
+  readonly postActionSettleMs: number;
+  readonly postActionFreshTimeoutMs: number;
   readonly promptPolicy: string;
   readonly desktopMaxSteps: number;
   readonly systemPromptSha256: string;

@@ -27,6 +27,7 @@ export interface LiveTriggerTarget {
   submitTask(
     text: string,
     source?: LiveTaskSource,
+    maxTurns?: number,
   ): Promise<LiveTaskCompletedEvent>;
   submitPartial(text: string): Promise<LiveTaskCompletedEvent>;
   submitScreenWatch(
@@ -770,6 +771,7 @@ export class LiveTriggerRouter {
 
   async onFinalTranscript(
     text: string,
+    maxTurns?: number,
   ): Promise<LiveTaskCompletedEvent | undefined> {
     this.#userSpeaking = false;
     this.#asrInFlight = false;
@@ -780,10 +782,13 @@ export class LiveTriggerRouter {
     this.onUtteranceStart();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
-    return this.#loop.submitTask(trimmed, "voice");
+    return this.#loop.submitTask(trimmed, "voice", maxTurns);
   }
 
-  async onTypedText(text: string): Promise<LiveTaskCompletedEvent | undefined> {
+  async onTypedText(
+    text: string,
+    maxTurns?: number,
+  ): Promise<LiveTaskCompletedEvent | undefined> {
     this.#lastSpeculativePartialNormalized = undefined;
     if (this.#inFlightInstantPromise) {
       await this.#inFlightInstantPromise.catch(() => undefined);
@@ -791,7 +796,7 @@ export class LiveTriggerRouter {
     this.onUtteranceStart();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
-    return this.#loop.submitTask(trimmed, "text");
+    return this.#loop.submitTask(trimmed, "text", maxTurns);
   }
 
   #launchSpeculative(

@@ -9,6 +9,7 @@
  * reports including `FullDuplexRuntimeSnapshot` telemetry.
  */
 
+import { installRenderedAudioCapture } from "./rendered-audio.mjs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -34,12 +35,9 @@ import {
   VoiceSessionController,
   buildLiveSystemPrompt,
   computeVisualDiffRatio,
-  isAmbientAudioCueFiller,
-  isBackgroundMusicHallucinationPartial,
   isLocalOrPrivateLanBaseUrl,
   parseLiveCommand,
   resolveEffectiveCoordinateSpace,
-  stripVoiceFillers,
   type ComputerCommandItem,
   type ComputerCommandsData,
   type FullDuplexRuntimeSnapshot,
@@ -52,6 +50,8 @@ import {
 import {
   DesktopPromptMismatchError,
   assertDesktopSystemPrompt,
+  unavailableShell,
+  configuredModel,
   defaultTargetOs,
   desktopPromptProfile,
   type DesktopPromptProfile,
@@ -210,6 +210,7 @@ export interface LiveEvalPage {
   keyboardDown?(key: string): Promise<void>;
   keyboardUp?(key: string): Promise<void>;
   drainSpokenCues?(): Promise<readonly string[]>;
+  audioCaptureStats?(): Promise<{ failures: number; dropped: number }>;
   waitForTimeout(ms: number): Promise<void>;
   getExternalNetworkViolations(): readonly string[];
   close(): Promise<void>;
@@ -240,6 +241,14 @@ export interface LiveEvalTaskResult {
   readonly error: string | null;
   readonly pageTextExcerpt: string;
   readonly offlineViolations: readonly string[];
+  readonly audioCapture?: {
+    readonly source: "rendered-web-audio";
+    readonly requiresAudio: boolean;
+    readonly chunks: number;
+    readonly delivered: number;
+    readonly failures: number;
+    readonly dropped: number;
+  };
   readonly runtimeSnapshot?: FullDuplexRuntimeSnapshot;
 }
 
@@ -457,7 +466,10 @@ export function buildChatCompletionsUrl(
     if (!cleanBase.endsWith(cleanedPath)) {
       segments.push(cleanedPath);
     }
-  } else if (!/\/v\d+(?:alpha\d*|beta\d*)?$/i.test(cleanBase)) {
+  } else if (
+    !normalizedPath &&
+    !/\/v\d+(?:alpha\d*|beta\d*)?$/i.test(cleanBase)
+  ) {
     segments.push("/v1");
   }
 
@@ -520,10 +532,12 @@ export function resolveVlmEndpointConfig(
 
   const pathPrefix =
     input.pathPrefix?.trim() ||
-    (input.baseUrl ? undefined : byok?.path?.trim());
+    (input.baseUrl?.trim() || !byok?.base_url?.trim()
+      ? "/"
+      : byok.path?.trim() || "/v1");
   const endpointPath =
     input.endpointPath?.trim() ||
-    (input.baseUrl ? undefined : byok?.endpoint?.trim());
+    (input.baseUrl?.trim() ? undefined : byok?.endpoint?.trim());
 
   const endpointUrl = buildChatCompletionsUrl(
     baseUrl,
@@ -533,8 +547,7 @@ export function resolveVlmEndpointConfig(
 
   const model =
     input.model?.trim() ||
-    byok?.model_id?.trim() ||
-    byok?.model?.trim() ||
+    configuredModel(byok) ||
     env.SKYDIVE_MODEL?.trim() ||
     env.OPENAI_MODEL?.trim() ||
     "";
@@ -552,10 +565,10 @@ export function resolveVlmEndpointConfig(
     "";
 
   const inheritsByokCoordinateSpace =
-    (!input.baseUrl?.trim() ||
-      input.baseUrl.trim() === byok?.base_url?.trim()) &&
-    (!input.model?.trim() ||
-      input.model.trim() === (byok?.model_id ?? byok?.model)?.trim());
+    !input.baseUrl?.trim() &&
+    !input.pathPrefix?.trim() &&
+    !input.endpointPath?.trim() &&
+    model === configuredModel(byok);
   const rawCoordSpace = (
     input.coordinateSpace ??
     (inheritsByokCoordinateSpace && typeof byok?.coordinate_space === "string"
@@ -2061,6 +2074,36 @@ export function formatLiveEvalReportMarkdown(
     );
   }
 
+  if (tasks.some((task) => task.audioCapture)) {
+    lines.push(
+      "",
+      "## Live audio coverage",
+      "",
+      "Only rendered Web Audio reaches speech recognition. Browser speech synthesis and standalone media playback are outside this capture path. Non-speech sounds may yield no transcript. Scores include tasks with no usable audio.",
+      "",
+      "| Task | Audio required | PCM chunks | Transcripts delivered | Capture errors | Queue drops |",
+      "| --- | --- | ---: | ---: | ---: | ---: |",
+    );
+    for (const task of tasks) {
+      const stats = task.audioCapture;
+      if (stats)
+        lines.push(
+          [
+            "",
+            task.taskId,
+            stats.requiresAudio ? "yes" : "no",
+            stats.chunks,
+            stats.delivered,
+            stats.failures,
+            stats.dropped,
+            "",
+          ]
+            .join(" | ")
+            .trim(),
+        );
+    }
+  }
+
   if (offlineViolations.length > 0) {
     lines.push("", "## Offline Isolation Violations", "");
     for (const v of offlineViolations) {
@@ -3156,7 +3199,8 @@ export async function runArenaLiveEval(
   const taskTimeoutMs =
     options.taskTimeoutMs ?? DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS;
   const jpegQuality = options.jpegQuality ?? 80;
-  const maxTokensPerStep = options.maxTokensPerStep ?? 512;
+  const maxTokensPerStep =
+    options.maxTokensPerStep ?? LIVE_PARAMS.fastMaxTokens;
   const taskTokenBudget =
     options.taskTokenBudget ?? DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET;
   const dailyTokenBudget =
@@ -3173,11 +3217,14 @@ export async function runArenaLiveEval(
     );
   }
 
-  const profile = desktopPromptProfile(
-    { resolveEffectiveCoordinateSpace, buildLiveSystemPrompt, LIVE_PARAMS },
-    defaultTargetOs(),
-    options.vlm,
-  );
+  const profile = {
+    ...desktopPromptProfile(
+      { resolveEffectiveCoordinateSpace, buildLiveSystemPrompt, LIVE_PARAMS },
+      defaultTargetOs(),
+      options.vlm,
+    ),
+    fastMaxTokens: maxTokensPerStep,
+  };
   const effectiveCoordinateSpace = profile.coordinateSpace;
 
   const tasks = resolveSelectedTasks(options.taskCodes);
@@ -3220,6 +3267,9 @@ export async function runArenaLiveEval(
       const dedup = new PerceptualFrameDedup();
       const taskStartMs = now();
       let stepsTaken = 0;
+      let audioChunks = 0;
+      let deliveredCues = 0;
+      let captureStats = { failures: 0, dropped: 0 };
       let actionsExecuted = 0;
       let parseErrors = 0;
       let promptTokens = 0;
@@ -3341,11 +3391,10 @@ export async function runArenaLiveEval(
               supportsVision: true,
               fetchFn: evalFetch,
             }),
+            shellRunner: unavailableShell,
             params: {
               executionStepLimit: maxSteps,
               fastMaxTokens: maxTokensPerStep,
-              postActionSettleMs: 120,
-              postActionFreshTimeoutMs: 400,
             },
           });
 
@@ -3357,11 +3406,12 @@ export async function runArenaLiveEval(
             authToken: host.authToken,
             capabilities: [
               "vision",
-              "ax",
               "ink",
               "settings",
               "permissions",
-              ...DEFAULT_HOST_CAPABILITIES,
+              ...DEFAULT_HOST_CAPABILITIES.filter(
+                (cap) => !cap.startsWith("ax"),
+              ),
             ],
           });
 
@@ -3489,18 +3539,33 @@ export async function runArenaLiveEval(
             return decision;
           };
 
-          // The live loop resets its note queue on task start. Keep inter-round
-          // events here until it is running, then deliver them exactly once.
-          const pendingCues: Parameters<LiveSkydiveHost["pushLiveSpeech"]>[] =
-            [];
+          // A cue can arrive while Slow is finishing or while input is
+          // being released. Retire it only when Fast takes it into a message.
+          type Cue = {
+            args: Parameters<LiveSkydiveHost["pushLiveSpeech"]>;
+            sent: boolean;
+          };
+          const pendingCues = new Set<Cue>();
           const flushPendingCues = (): void => {
-            if (host?.loop.state !== "running") return;
-            for (const args of pendingCues.splice(0))
-              host.pushLiveSpeech(...args);
+            if (!host?.loop.acceptsLiveSpeech) return;
+            for (const cue of pendingCues) {
+              if (cue.sent) continue;
+              cue.sent = true;
+              const [text, options] = cue.args;
+              const accepted = host.pushLiveSpeech(text, {
+                ...options,
+                onConsumed: () => {
+                  if (pendingCues.delete(cue)) deliveredCues++;
+                },
+              });
+              if (!accepted) pendingCues.delete(cue);
+            }
           };
           host.loop.on((event) => {
-            if (event.type === "task.started" && event.kind === "task")
+            if (event.type === "task.started" && event.kind === "task") {
+              for (const cue of pendingCues) cue.sent = false;
               flushPendingCues();
+            }
           });
           const runCueDrainOnce = async (): Promise<void> => {
             if (!page.drainSpokenCues || !host) return;
@@ -3529,6 +3594,7 @@ export async function runArenaLiveEval(
               // No direct page text, pitch classification or lookup in live mode.
               if (audioMode === "acoustic-live" && !pcmLiveMatch?.[1]) continue;
               if (pcmLiveMatch?.[1]) {
+                audioChunks++;
                 if (audioMode === "acoustic-live" && sttSidecar) {
                   const pcmBytes = new Uint8Array(
                     Buffer.from(pcmLiveMatch[1], "base64"),
@@ -3578,30 +3644,22 @@ export async function runArenaLiveEval(
               }
 
               if (resolvedCue.length > 0) {
-                if (!isPitchCue) {
-                  // Filter ambient ASR at capture time. A user's words never
-                  // tell the desktop host which channel produced them.
-                  const cleanedCue = stripVoiceFillers(resolvedCue);
-                  if (
-                    !cleanedCue ||
-                    isBackgroundMusicHallucinationPartial(cleanedCue) ||
-                    isAmbientAudioCueFiller(cleanedCue)
-                  ) {
-                    continue;
-                  }
-                }
-                pendingCues.push([
-                  resolvedCue,
-                  {
-                    preempt: !isPitchCue,
-                    ...(cueOnsetMs !== undefined
-                      ? { onsetMs: cueOnsetMs }
-                      : {}),
-                    ...(cueAnchorSeq !== undefined
-                      ? { anchorCompanionSeq: cueAnchorSeq }
-                      : {}),
-                  },
-                ]);
+                pendingCues.add({
+                  sent: false,
+                  args: [
+                    resolvedCue,
+                    {
+                      channel: "ambient",
+                      preempt: !isPitchCue,
+                      ...(cueOnsetMs !== undefined
+                        ? { onsetMs: cueOnsetMs }
+                        : {}),
+                      ...(cueAnchorSeq !== undefined
+                        ? { anchorCompanionSeq: cueAnchorSeq }
+                        : {}),
+                    },
+                  ],
+                });
               }
             }
             flushPendingCues();
@@ -3848,10 +3906,11 @@ export async function runArenaLiveEval(
               await drainAndForwardSpokenCues();
               const roundResult = await host.runTurn(roundPrompt, {
                 mode: "drive",
+                maxTurns: maxSteps - stepsTaken,
               });
               await messageQueue;
 
-              stepsTaken += roundResult.telemetry?.turnsUsed ?? 1;
+              stepsTaken += Math.max(1, roundResult.telemetry?.turnsUsed ?? 1);
               parseErrors += roundResult.parseErrors.length;
               fallbackInputTokens += roundResult.telemetry?.inputTokens ?? 0;
               fallbackOutputTokens += roundResult.telemetry?.outputTokens ?? 0;
@@ -4027,6 +4086,11 @@ export async function runArenaLiveEval(
         for (const v of pageViolations) {
           allOfflineViolations.push(v);
         }
+        if (audioMode === "acoustic-live" && page.audioCaptureStats) {
+          captureStats = await page
+            .audioCaptureStats()
+            .catch(() => ({ failures: 1, dropped: 0 }));
+        }
         await page.close();
       }
 
@@ -4052,6 +4116,17 @@ export async function runArenaLiveEval(
           error: errorMsg,
           pageTextExcerpt,
           offlineViolations: pageViolations,
+          ...(audioMode === "acoustic-live"
+            ? {
+                audioCapture: {
+                  source: "rendered-web-audio" as const,
+                  requiresAudio: task.requiresAudio,
+                  chunks: audioChunks,
+                  delivered: deliveredCues,
+                  ...captureStats,
+                },
+              }
+            : {}),
           ...(runtimeSnapshot ? { runtimeSnapshot } : {}),
         },
         secrets,
@@ -4301,7 +4376,7 @@ interface PlaywrightLocatorLike {
   first(): PlaywrightLocatorLike;
   count(): Promise<number>;
   isVisible(): Promise<boolean>;
-  click(): Promise<void>;
+  click(options?: { timeout?: number }): Promise<void>;
   fill(value: string): Promise<void>;
   selectOption(value: string): Promise<void>;
   inputValue(options?: { timeout?: number }): Promise<string>;
@@ -4387,6 +4462,7 @@ export async function createPlaywrightLiveEvalBrowser(
   options: {
     readonly headless: boolean;
     readonly audioMode?: ArenaEvalAudioMode;
+    readonly captureAudio?: boolean;
     readonly windowPosition?: { readonly x: number; readonly y: number };
     readonly windowSize?: { readonly width: number; readonly height: number };
   },
@@ -4424,7 +4500,10 @@ export async function createPlaywrightLiveEvalBrowser(
           height: LIVE_EVAL_VIEWPORT.height,
         },
       });
-      if (typeof context.addInitScript === "function") {
+      const captureAudio = options.captureAudio !== false;
+      if (captureAudio && effectiveAudioMode === "acoustic-live") {
+        await context.addInitScript?.(installRenderedAudioCapture);
+      } else if (captureAudio && typeof context.addInitScript === "function") {
         await context.addInitScript((audioMode: ArenaEvalAudioMode) => {
           interface SpokenCueRecord {
             readonly seq: number;
@@ -4511,18 +4590,6 @@ export async function createPlaywrightLiveEvalBrowser(
               text,
               ...(onsetPerfMs !== undefined ? { onsetPerfMs } : {}),
             });
-          };
-
-          const encodeBase64 = (bytes: Uint8Array): string => {
-            let binary = "";
-            const chunk = 0x8000;
-            for (let i = 0; i < bytes.length; i += chunk) {
-              const sub = bytes.subarray(i, Math.min(bytes.length, i + chunk));
-              for (let j = 0; j < sub.length; j += 1) {
-                binary += String.fromCharCode(sub[j] ?? 0);
-              }
-            }
-            return typeof g.btoa === "function" ? g.btoa(binary) : "";
           };
 
           const synth = g.speechSynthesis;
@@ -5032,7 +5099,7 @@ export async function createPlaywrightLiveEvalBrowser(
             };
           }
 
-          // Capture Web Audio 24 kHz mono PCM16 voice clips at actual causal playback onset.
+          // Diagnostic mode only. The manifest uses complete source fingerprints.
           const proto = g.AudioBufferSourceNode?.prototype;
           if (
             proto &&
@@ -5156,11 +5223,6 @@ export async function createPlaywrightLiveEvalBrowser(
                             pushCue(`__pcm_sha256__:${hex}`, onsetPerfMs);
                           })
                           .catch(() => {});
-                      } else if (audioMode === "acoustic-live") {
-                        const b64 = encodeBase64(pcmBytes);
-                        if (b64.length > 0) {
-                          pushCue(`__pcm16_24k_b64__:${b64}`, onsetPerfMs);
-                        }
                       }
                     };
                     if (delayMs <= 0) {
@@ -5345,7 +5407,7 @@ export async function createPlaywrightLiveEvalBrowser(
             };
             extracted = await readInstruction();
             if (!extracted) {
-              await guide.click();
+              await guide.click({ timeout: 1_000 }).catch(() => {});
               await page.waitForTimeout(120);
               extracted = await readInstruction();
             }
@@ -5353,7 +5415,7 @@ export async function createPlaywrightLiveEvalBrowser(
               "#agentGuide #close, #agentGuide #guideClose, #close, #guideClose, #agentGuide button[data-close], #agentGuide .close",
             );
             if ((await closeBtn.count()) > 0 && (await closeBtn.isVisible())) {
-              await closeBtn.click().catch(() => {});
+              await closeBtn.click({ timeout: 1_000 }).catch(() => {});
               await page.waitForTimeout(100);
             } else {
               await page.keyboard.press("Escape").catch(() => {});
@@ -5706,9 +5768,31 @@ export async function createPlaywrightLiveEvalBrowser(
             await page.keyboard.up(key);
           }
         },
+        async audioCaptureStats() {
+          return page.evaluate(() => {
+            type Stats = { failures: number; dropped: number; blocks: number };
+            type Source = { __skydiveAudioStats?: Stats };
+            const root = globalThis as unknown as Source & {
+              document: {
+                querySelector(
+                  selector: string,
+                ): { contentWindow?: Source } | null;
+              };
+            };
+            const top = root.__skydiveAudioStats;
+            const frame =
+              root.document.querySelector("#cupGame")?.contentWindow
+                ?.__skydiveAudioStats;
+            return {
+              failures: (top?.failures ?? 1) + (frame?.failures ?? 0),
+              dropped: (top?.dropped ?? 0) + (frame?.dropped ?? 0),
+            };
+          });
+        },
         async drainSpokenCues(): Promise<readonly string[]> {
           return page.evaluate(() => {
             interface CueWindowLike {
+              performance?: { now(): number };
               __skydiveSpokenCues?: Array<{
                 readonly seq: number;
                 readonly text: string;
@@ -5740,7 +5824,11 @@ export async function createPlaywrightLiveEvalBrowser(
                       raw.startsWith("[AUDIO PITCH]")) &&
                     typeof item.onsetPerfMs === "number"
                   ) {
-                    const ageMs = Math.max(0, nowPerfMs - item.onsetPerfMs);
+                    const ageMs = Math.max(
+                      0,
+                      Math.round(w.performance?.now() ?? nowPerfMs) -
+                        item.onsetPerfMs,
+                    );
                     collected.push(`${raw}@${String(ageMs)}ms`);
                   } else {
                     collected.push(raw);

@@ -4,6 +4,7 @@ import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveFrameStore } from "./frames.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
+import { resolveLiveParams } from "./params.js";
 import { ContextOverflowError } from "./model-client.js";
 import { buildLiveSystemPrompt, STALE_FRAME_WARNING } from "./prompts.js";
 import {
@@ -1145,6 +1146,103 @@ describe("LiveLoop & SlowGear", () => {
     expect(firstCommandDispatchedAt).toBeLessThan(lastDeltaYieldedAt);
 
     await loop.close();
+  });
+
+  it("binds a queued note to the idle frame and stops accepting notes before teardown", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const idle = { ...makeFrame(20, clock.now), companionSeq: 88 };
+    const frames = new FakeFrameSource(clock, idle);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    const accepted: boolean[] = [];
+    const consumed: string[] = [];
+    executor.releaseAll = async () => {
+      accepted.push(loop.acceptsLiveSpeech);
+    };
+    const inject = (speech: string, seq: number) =>
+      loop.pushLive({
+        speech,
+        anchorCompanionSeq: seq,
+        onsetMs: clock.now,
+        onSpeechConsumed: () => consumed.push(speech),
+      });
+    loop.on((event) => {
+      if (event.type !== "task.started") return;
+      accepted.push(loop.acceptsLiveSpeech);
+      inject("at onset", 88);
+      inject("unmapped", 99);
+    });
+    loop.recordFrameForOnsetAnchor({
+      ...makeFrame(10, clock.now - 15),
+      companionSeq: 77,
+    });
+    loop.recordFrameForOnsetAnchor(idle);
+    model.enqueueFast(async function* () {
+      loop.pushLive({
+        speech: "during exit",
+        preempt: false,
+        onSpeechConsumed: () => consumed.push("late"),
+      });
+      yield 'done "finished"\n';
+    });
+    try {
+      await loop.submitTask("Listen");
+      expect(accepted).toEqual([true, false]);
+      expect(consumed).toEqual(["at onset", "unmapped"]);
+      const first = extractMessageText(model.fastRequests[0]?.at(-1));
+      expect(first).toContain("at onset [live_frame=seq#20]");
+      expect(first).not.toContain("unmapped [live_frame=");
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each([0, -1, 1.5, NaN, Infinity])(
+    "rejects invalid step limit %s",
+    (limit) => {
+      expect(() => resolveLiveParams({ executionStepLimit: limit })).toThrow(
+        /positive integer/,
+      );
+    },
+  );
+
+  it("reports a wait-only cutoff and shares a remaining budget across rounds", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    model.enqueueFast(["wait 100\n"], ["wait 100\n"], ["wait 100\n"]);
+    const loop = new LiveLoop({
+      model,
+      executor: new FakeExecutor(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      params: { maxStepsPerTask: 120, executionStepLimit: 3 },
+    });
+    try {
+      await expect(
+        loop.submitTask("Wait for a cue", "text", 0),
+      ).rejects.toThrow(/positive integer/);
+      for (const remaining of [2, 1]) {
+        const result = await loop.submitTask(
+          "Wait for a cue",
+          "text",
+          remaining,
+        );
+        expect(result.status).toBe("max_steps");
+        expect(result.steps).toBe(remaining);
+      }
+      expect(model.fastRequests).toHaveLength(3);
+      expect(model.slowRequests).toHaveLength(0);
+    } finally {
+      await loop.close();
+    }
   });
 
   it.each([

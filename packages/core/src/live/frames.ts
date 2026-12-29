@@ -617,7 +617,7 @@ const MULTI_STEP_WORKFLOW_RE =
   /\b(?:then|after\s+that|finally)\b|\bnext\s*[,:]|\bnext\s+(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|search|send|select|open|close|save|submit|delete|go)\b|\band\s+(?:then\s+)?(?:click|double[\s-]?click|right[\s-]?click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|delete|run|calculate|compute|check|verify|disable|enable)\b|,\s*(?:then\s+)?(?:click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit)\b|;\s*\S+|\b1[.)]\s+.+\b2[.)]|(?:然后|接着|之后再?|并且|先.+再|第一步|1[.)、]\s*.+2[.)、]|后(?:点击|输入|搜索|发送|关闭|开启|打开|再|按|选)|并(?:输入|点击|发送|保存|删除|关闭|打开|按)|(?:点击|双击|右键|选中).+(?:输入|填写|发送|搜索|提交)|(?:打开|进入|切换到?|前往).+(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
 
 const SINGLE_CLICK_INTENT_RE =
-  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate\s+(?=\w)|point\s+to|turn\s+(?:on|off)|enable|disable|check\s+(?:the\s+|this\s+|that\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|check\s*box|box|option|toggle))\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|开启|启用|停用|关闭|最小化|最大化|选中|聚焦|定位)/iu;
+  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate(?=\s+[\p{L}\p{N}])|point\s+to|turn\s+(?:on|off)|enable|disable|check\s+(?:the\s+|this\s+|that\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|check\s*box|box|option|toggle))\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|开启|启用|停用|关闭|最小化|最大化|选中|聚焦|定位)/iu;
 
 const SINGLE_DRAG_INTENT_RE = /\bdrag\b|(?:拖动|拖拽)/iu;
 
@@ -956,7 +956,13 @@ export function isSingleTargetSlowGroundingPlan(
   activePlan: string | undefined,
   targetGoal: string | undefined,
 ): boolean {
-  if (!isSingleTargetClickGoal(targetGoal, { allowDrag: true, hasPointProposal: true })) return false;
+  if (
+    !isSingleTargetClickGoal(targetGoal, {
+      allowDrag: true,
+      hasPointProposal: true,
+    })
+  )
+    return false;
   const trimmed = activePlan?.trim() ?? "";
   if (!trimmed) return true;
   if (trimmed.length > 2_000) return false;
@@ -1031,22 +1037,54 @@ export function isSingleTargetSlowGroundingPlan(
   return true;
 }
 
+// Only a point already proposed by Fast may use an affirmative request with
+// a trailing exclusion. The full restriction remains in the crop prompt.
+function guardedClickProposal(goal: string): boolean {
+  if (goal.includes(" | Live user updates:") || /[\r\n?？]/u.test(goal))
+    return false;
+  const match =
+    /(?:^|[:：]\s*)(?:please\s+)?(?:click|tap)\s+([^.,;—]+?)\s*[.,;—]\s*(?:if\s+[^,]+,\s*)?(?:do\s+not|don't|never)\s+(?:click|tap)\s+([^.,;—]+)[.]?$/iu.exec(
+      goal,
+    );
+  if (!match || !match[1] || !match[2]) return false;
+  const requested = match[1].trim().toLowerCase();
+  const excluded = match[2].trim().toLowerCase();
+  return (
+    requested !== excluded &&
+    (!/^(?:it|anything|anywhere|any button)$/iu.test(excluded) ||
+      /\bif\b/iu.test(match[0]))
+  );
+}
+
 /**
  * Global-goal refinement needs a single click request. A heading cannot
  * establish intent or discard instructions elsewhere in the user's text.
  */
 export function isSingleTargetClickGoal(
   rawGoal: string | undefined,
-  options?: { readonly allowDrag?: boolean; readonly hasPointProposal?: boolean },
+  options?: {
+    readonly allowDrag?: boolean;
+    readonly hasPointProposal?: boolean;
+  },
 ): boolean {
   if (!rawGoal?.trim()) return false;
   const goal = rawGoal.trim().replaceAll("’", "'");
   if (
-    goal.split(/[\r\n:：]/u).some((part) => READ_ONLY_QUERY_INTENT_RE.test(part)) ||
-    MULTI_STEP_WORKFLOW_RE.test(goal.replace(/\s+/gu, " ")) ||
-    NEGATIVE_CLICK_INTENT_RE.test(goal) ||
-    /[?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch|twice|hover)\b|(?:等待|等到|如果|出现时|以后|悬停)/iu.test(goal)
-  ) return false;
+    goal
+      .split(/[\r\n:：]/u)
+      .some((part) => READ_ONLY_QUERY_INTENT_RE.test(part)) ||
+    MULTI_STEP_WORKFLOW_RE.test(goal.replace(/\s+/gu, " "))
+  )
+    return false;
+  if (NEGATIVE_CLICK_INTENT_RE.test(goal)) {
+    return options?.hasPointProposal === true && guardedClickProposal(goal);
+  }
+  if (
+    /[?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch|twice|hover)\b|(?:等待|等到|如果|出现时|以后|悬停)/iu.test(
+      goal,
+    )
+  )
+    return false;
   const [initial] = goal.split(" | Live user updates:", 1);
   if (!initial?.trim()) return false;
   if (SINGLE_DRAG_INTENT_RE.test(initial)) return options?.allowDrag === true;
@@ -1054,9 +1092,15 @@ export function isSingleTargetClickGoal(
 
   // A noun phrase or a goal that may require navigation can describe an
   // existing point proposal. It cannot by itself justify a recovery click.
-  return options?.hasPointProposal === true &&
-    !/[\r\n]|\b(?:type|scroll|write|enter|input|send|delete|run|search|explain|describe|tell|inspect|show|check|read|report)\b|(?:输入|滚动|发送|删除|搜索|解释|告诉|检查|查看)/iu.test(initial) &&
-    /(?:\b(?:button|icon|tab|menu item|checkbox|slider|switch|toolbar|link|control|option|field|dropdown|save file|zoom (?:in|out))\b|(?:按钮|图标|选项卡|复选框|开关|输入框|菜单项)|(?:^|[:：]\s*)(?:(?:please\s+)?(?:open|change)\s+\S|(?:请)?(?:帮我)?打开\S))/iu.test(initial);
+  return (
+    options?.hasPointProposal === true &&
+    !/[\r\n]|\b(?:type|scroll|write|enter|input|send|delete|run|search|explain|describe|tell|inspect|show|check|read|report)\b|(?:输入|滚动|发送|删除|搜索|解释|告诉|检查|查看)/iu.test(
+      initial,
+    ) &&
+    /(?:\b(?:button|icon|tab|menu item|checkbox|slider|switch|toolbar|link|control|option|field|dropdown|save file|zoom (?:in|out))\b|(?:按钮|图标|选项卡|复选框|开关|输入框|菜单项)|(?:^|[:：]\s*)(?:(?:please\s+)?(?:open|change)\s+\S|(?:请)?(?:帮我)?打开\S))/iu.test(
+      initial,
+    )
+  );
 }
 
 const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)$/i;
@@ -1140,8 +1184,11 @@ export function isSingleTargetReviewGoal(goal: string): boolean {
     !isSingleTargetClickGoal(body) ||
     body.includes(" | Live user updates:") ||
     /[\r\n]/u.test(body)
-  ) return false;
-  return /^(?:please\s+)?(?:(?:left|right|double)[ -]?)?(?:click|tap|select|choose|toggle|tick|untick|turn\s+(?:on|off)|enable|disable)\b|^(?:请)?(?:帮我)?(?:点击|单击|双击|右键|点一下|点选|勾选|选中|开启|启用|停用)/iu.test(body);
+  )
+    return false;
+  return /(?:^|[:：]\s*)(?:please\s+)?(?:(?:left|right|double)[ -]?)?(?:click|tap|select|choose|toggle|tick|untick|turn\s+(?:on|off)|enable|disable)\b|(?:^|[:：]\s*)(?:请)?(?:帮我)?(?:点击|单击|双击|右键|点一下|点选|勾选|选中|开启|启用|停用)/iu.test(
+    body,
+  );
 }
 
 /** Recheck a missing target on a heavily downscaled display in drive mode. */
@@ -1224,7 +1271,10 @@ export function shouldTriggerConditional4KRoiZoom(
   const isDrag = input.command.verb === "drag";
   if (
     input.targetGoal !== undefined &&
-    !isSingleTargetClickGoal(input.targetGoal, { allowDrag: isDrag, hasPointProposal: !isDrag })
+    !isSingleTargetClickGoal(input.targetGoal, {
+      allowDrag: isDrag,
+      hasPointProposal: !isDrag,
+    })
   ) {
     return false;
   }

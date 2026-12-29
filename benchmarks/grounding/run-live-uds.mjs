@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DEFAULT_CORE_DIST,
   assertDesktopSystemPrompt,
+  unavailableShell,
   desktopPromptProfile,
   REPO_ROOT,
   clamp,
@@ -201,7 +202,7 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-async function runItemLiveUds(item, manifestPath, ctx) {
+export async function runItemLiveUds(item, manifestPath, ctx) {
   const {
     core: {
       LiveSkydiveHost,
@@ -269,11 +270,9 @@ async function runItemLiveUds(item, manifestPath, ctx) {
         apiKey: endpoint.apiKey,
         supportsVision: true,
       }),
+      shellRunner: unavailableShell,
       params: {
         executionStepLimit: 3,
-        fastMaxTokens: 256,
-        postActionSettleMs: 20,
-        postActionFreshTimeoutMs: 250,
         ...(frameMaxEdge > 0 ? { frameMaxEdge } : {}),
       },
     });
@@ -285,11 +284,10 @@ async function runItemLiveUds(item, manifestPath, ctx) {
       authToken: host.authToken,
       capabilities: [
         "vision",
-        "ax",
         "ink",
         "settings",
         "permissions",
-        ...DEFAULT_HOST_CAPABILITIES,
+        ...DEFAULT_HOST_CAPABILITIES.filter((cap) => !cap.startsWith("ax")),
       ],
     });
 

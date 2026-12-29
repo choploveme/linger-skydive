@@ -215,9 +215,15 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   receiptTimeoutMs: T.receiptTimeoutMs,
 });
 
-/** Test-only helper: merge overrides onto the frozen constants. */
+export function validateExecutionLimit(limit: number | null | undefined): void {
+  if (limit != null && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw new RangeError("executionStepLimit must be a positive integer");
+  }
+}
+
 export function resolveLiveParams(overrides?: Partial<LiveParams>): LiveParams {
   if (!overrides) return LIVE_PARAMS;
+  validateExecutionLimit(overrides.executionStepLimit);
   const defined = Object.entries(overrides).filter(([, v]) => v !== undefined);
   return Object.freeze({
     ...LIVE_PARAMS,
