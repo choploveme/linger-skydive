@@ -49,7 +49,12 @@ function makeFrame(seq = 1, ts = 1_000): LiveFrame {
 }
 
 describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spec §21.1)", () => {
-  it.each(["click 420 310", "hold_key space 100"])(
+  it.each([
+    "click 420 310",
+    "hold_key space 100",
+    "key_down space",
+    "mouse_down 420 310",
+  ])(
     "does not send %s when its lease expires during the input barrier",
     async (raw) => {
       let now = 1000;
@@ -88,9 +93,11 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
         expect(result).toMatchObject({ ok: false, error: "lease_preempted" });
         expect(sent).not.toContain("computer.commands");
         expect(executor.hasUnsettledInput("lease-test")).toBe(false);
+        expect(executor.hasActiveHeldInput).toBe(false);
       } finally {
         await executor.endTask();
       }
+      expect(sent).not.toContain("computer.commands");
     },
   );
 

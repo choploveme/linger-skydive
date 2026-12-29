@@ -424,6 +424,43 @@ describe("LiveLoop & SlowGear", () => {
       }
     },
   );
+  it("does not time a cancelled Slow reply as the first action", async () => {
+    const clock = new FakeClock();
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    const replies: LiveActionResult[] = [];
+    loop.on((event) => {
+      if (event.type === "command.dispatched" && event.command.verb === "say") {
+        void loop.stop("user_stop");
+      }
+      if (event.type === "command.result") replies.push(event.result);
+    });
+    model.enqueueFast(['escalate "check the screen"\n']);
+    model.enqueueSlow({
+      content: JSON.stringify({
+        task_completed: true,
+        should_continue: false,
+        next_action_plan: 'say "stale reply"',
+      }),
+      elapsedMs: 1,
+    });
+    try {
+      const result = await loop.submitTask("describe the screen");
+      expect(replies).toMatchObject([{ notDispatched: true, preempted: true }]);
+      expect(executor.calls).toHaveLength(0);
+      expect(result.firstActionMs).toBeUndefined();
+    } finally {
+      await loop.close();
+    }
+  });
+
   it("pairs an interrupted Slow reply with a preempted result without speaking", async () => {
     const clock = new FakeClock();
     const executor = new FakeExecutor(clock);

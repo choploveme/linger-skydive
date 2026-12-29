@@ -209,6 +209,78 @@ struct CaptureRecoveryTests {
         }
     }
 
+    @Test func retirementArmsRecoveryBeforeNotifyingTheHost() throws {
+        for change in ["foreground", "lock", "otherDisplay"] {
+            let (manager, _, stream) = fixture()
+            let probes = OSAllocatedUnfairLock(initialState: [ScreenCaptureManager.WakeProbe]())
+            let owner = OSAllocatedUnfairLock(initialState: true)
+            manager.captureSessionGuard = { { owner.withLock { $0 } } }
+            manager.onDisplayInvalidated = { [weak manager] in
+                if change == "foreground" {
+                    manager?.foregroundChanged(at: SkydiveProtocolConstants.monotonicNowMs())
+                } else {
+                    manager?.setDisplayLock(locked: true, displayID: change == "lock" ? 2 : 1)
+                }
+            }
+            manager.onWakeRefresh = { probe in
+                probes.withLock { $0.append(probe) }
+                owner.withLock { $0 = false }
+            }
+            manager.stream(stream, didStopWithError: NSError(domain: SCStreamErrorDomain,
+                                                             code: SCStreamError.Code.internalError.rawValue))
+            let probe = try #require(probes.withLock { $0.first })
+            #expect(probes.withLock { $0.count } == 1)
+            let claimed = manager.claimWakeRestart(probe, permitted: true)
+            if change == "otherDisplay" {
+                #expect(claimed == nil)
+            } else {
+                #expect(claimed?.displayID == 2)
+                #expect(claimed?.requestedAt == probe.requestedAt)
+            }
+            #expect(manager.claimWakeRestart(probe, permitted: true) == nil)
+        }
+    }
+
+    @Test func attachedWakeSurvivesSameDisplayLeaseCleanup() throws {
+        let (manager, _, stream) = fixture()
+        manager.setDisplayLock(locked: true, displayID: 2)
+        let probe = try #require(manager.beginWakeRefresh())
+        #expect(probe.source == ObjectIdentifier(stream))
+        manager.setDisplayLock(locked: false)
+        #expect(manager.claimWakeRestart(probe, permitted: true) == probe)
+        #expect(manager.claimWakeRestart(probe, permitted: true) == nil)
+    }
+
+    @Test func suppressedFailureDefersOneRecoveryUntilTheSameSessionIsAllowed() throws {
+        for change in ["allowed", "lostOwner", "switchDisplay", "generation"] {
+            let (manager, fence, stream) = fixture()
+            let probes = OSAllocatedUnfairLock(initialState: [ScreenCaptureManager.WakeProbe]())
+            let owner = OSAllocatedUnfairLock(initialState: true)
+            manager.captureSessionGuard = { { owner.withLock { $0 } } }
+            manager.onWakeRefresh = { probe in
+                probes.withLock { $0.append(probe) }
+                owner.withLock { $0 = false }
+            }
+            _ = manager.applyPrivacyDecision(.suppressed(.secureInput), bundleID: nil)
+            manager.stream(stream, didStopWithError: NSError(domain: SCStreamErrorDomain,
+                                                             code: SCStreamError.Code.internalError.rawValue))
+            #expect(probes.withLock { $0.isEmpty })
+            if change == "lostOwner" { owner.withLock { $0 = false } }
+            if change == "switchDisplay" { manager.setDisplayLock(locked: true, displayID: 1) }
+            if change == "generation" { _ = fence.bumpGeneration() }
+            _ = manager.applyPrivacyDecision(.allowed, bundleID: nil)
+            _ = manager.applyPrivacyDecision(.allowed, bundleID: nil)
+            if change == "allowed" {
+                let probe = try #require(probes.withLock { $0.first })
+                #expect(probes.withLock { $0.count } == 1)
+                #expect(manager.claimWakeRestart(probe, permitted: true) == probe)
+                #expect(manager.claimWakeRestart(probe, permitted: true) == nil)
+            } else {
+                #expect(probes.withLock { $0.isEmpty })
+            }
+        }
+    }
+
     @Test func automaticRecoveryRequiresAnOwnedActiveForegroundStream() {
         for change in ["session", "background", "switch", "drain", "privacy", "stop", "decline"] {
             let (manager, _, stream) = fixture()

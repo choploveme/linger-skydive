@@ -52,6 +52,10 @@ interface Scene {
   mode?: "drive" | "guide";
   noPermissions?: boolean;
   beforeInput?:
+    | "amend"
+    | "live"
+    | "amend-revoked"
+    | "denied"
     | "frame"
     | "table"
     | "privacy"
@@ -70,6 +74,8 @@ async function runScene(scene: Scene = {}) {
   const { hostTransport, createCompanionClient } =
     createInMemoryCompanionTransportPair();
   const sent: ComputerCommandsData[] = [];
+  const requests: string[] = [];
+  const events: string[] = [];
   let fast = 0,
     slow = 0;
   let start = 0,
@@ -86,7 +92,8 @@ async function runScene(scene: Scene = {}) {
     enableLocalScreenCaptureFallback: false,
     params: { postActionSettleMs: 1, postActionFreshTimeoutMs: 20 },
     liveModel: {
-      async *streamFast() {
+      async *streamFast(messages) {
+        requests.push(JSON.stringify(messages));
         fast++;
         yield scene.modelClick && fast === 1
           ? "click 500 80\n"
@@ -309,6 +316,18 @@ async function runScene(scene: Scene = {}) {
       host.setBeforePhysicalInputHook(async () => {
         await Promise.resolve();
         switch (scene.beforeInput) {
+          case "amend":
+            host.loop.amendActiveTask("改成另外一个");
+            break;
+          case "live":
+            host.loop.pushLive({ speech: "改成另外一个" });
+            break;
+          case "amend-revoked":
+            host.loop.amendActiveTask("改成另外一个");
+            permissions(false);
+            break;
+          case "denied":
+            return { allowed: false, reason: "foreground_lease_denied" };
           case "frame":
             push(2, true);
             break;
@@ -359,6 +378,10 @@ async function runScene(scene: Scene = {}) {
     await new Promise((resolve) => setImmediate(resolve));
     let interrupted = false;
     host.loop.on((ev) => {
+      if (ev.type === "command.dispatched") events.push(ev.command.verb);
+      if (ev.type === "command.result")
+        events.push(ev.result.notDispatched ? "unsent" : "result");
+      if (ev.type === "fast_step") events.push("fast_step");
       if (ev.type !== "command.dispatched" || interrupted) return;
       interrupted = true;
       if (scene.interrupt === "amend")
@@ -381,6 +404,9 @@ async function runScene(scene: Scene = {}) {
       "voice",
     );
     return {
+      events,
+      requests,
+      turns: host.loop.ledger.turns.length,
       fast,
       slow,
       turn,
@@ -607,11 +633,39 @@ describe("exact AX tab activation", () => {
       if (post === "stale-nack") expect(r.turn.status).toBe("failed");
     },
   );
-  it("invalidates an old click when a live goal amendment arrives", async () => {
-    const r = await runScene({ interrupt: "amend" });
-    expect(r.sent).toHaveLength(0);
-    expect(r.fast + r.slow).toBeGreaterThan(0);
-  });
+  it.each([
+    { interrupt: "amend" },
+    { beforeInput: "amend" },
+    { beforeInput: "live" },
+  ] as const)(
+    "serves the new input on the first Fast step after an unsent click %o",
+    async (scene) => {
+      const r = await runScene(scene);
+      expect(r.sent).toHaveLength(0);
+      expect(r.events.slice(0, 2)).toEqual(["click", "unsent"]);
+      expect(r.requests[0]).toContain("改成另外一个");
+      expect(r.requests[0]).not.toContain('"role":"assistant"');
+      expect(r.turn.steps).toBe(1);
+      expect(r.turn.firstActionMs).toBeUndefined();
+    },
+  );
+  it.each([
+    { interrupt: "pause" },
+    { interrupt: "stop" },
+    { beforeInput: "denied" },
+    { beforeInput: "amend-revoked" },
+  ] as const)(
+    "pairs a cancelled shortcut without adding a turn %o",
+    async (scene) => {
+      const r = await runScene(scene);
+      expect(r.sent).toHaveLength(0);
+      expect(r.events).toEqual(["click", "unsent"]);
+      expect(r.turns).toBe(0);
+      expect(r.turn.steps).toBe(0);
+      expect(r.turn.firstActionMs).toBeUndefined();
+      expect(r.fast + r.slow).toBe(0);
+    },
+  );
   it.each(["stop", "changed", "permission"] as const)(
     "rechecks %s before crediting already-selected",
     async (interrupt) => {

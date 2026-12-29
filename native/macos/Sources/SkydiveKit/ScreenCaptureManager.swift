@@ -1399,7 +1399,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var targetUnavailable = false
     private var targetMonitor: DispatchSourceTimer?
     private var suppressionRecoveryTimer: DispatchSourceTimer?
-    private var wakeAfterPrivacyClearance: (@Sendable () -> Bool)?
+    private struct DeferredWake {
+        let ownsSession: @Sendable () -> Bool
+        let failure: WakeProbe?
+    }
+    private var wakeAfterPrivacyClearance: DeferredWake?
     private var activeCaptureRect: CGRect?
     private var activeTargetAppPID: pid_t?
     private var activeTargetAppBundleID: String?
@@ -2715,13 +2719,21 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
     // Fence the old observation immediately. An explicit standard request bypasses
     // idle pixel deduplication and can be satisfied by either the live stream or a still.
-    func beginWakeRefresh() -> WakeProbe? {
+    func beginWakeRefresh(afterFailure failure: WakeProbe? = nil) -> WakeProbe? {
         roiPublishGate.withLock {
             let probe = stateLock.withLock { () -> WakeProbe? in
                 // Display reconfiguration often overlaps unlock. Fence the host's
                 // old plan now, but let the switch supply its own first frame.
                 guard canInvalidateAfterWakeLocked, streamSwitch?.isRecovery != true,
                       lastSuppressedReason == nil else { return nil }
+                // Privacy can span an app change, but never allow a deferred
+                // restart to follow a new display, session, power cycle or stream.
+                if let failure {
+                    guard canRefreshLocked, !isSwitchingStream, captureMode != .background,
+                          backgroundTarget == nil, stream == nil, failure.power == powerGeneration,
+                          failure.displayID == activeDisplayID,
+                          failure.generation == frameFence.currentSnapshot().frameGen else { return nil }
+                }
                 if let pendingWakeProbe, pendingWakeProbe == wakeProbeLocked(at: pendingWakeProbe.requestedAt) {
                     return nil
                 }
@@ -2744,12 +2756,16 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private func stillStalledLocked(_ probe: WakeProbe) -> Bool {
         guard canRefreshLocked, lastSuppressedReason == nil,
               !postActionFrames.hasStandardFrame(since: probe.requestedAt) else { return false }
-        // wake_refresh retires the task lease. Releasing its display lock
-        // leaves a detached foreground stream pinned to the same physical display.
+        // The interrupted task may unlock either kind of foreground stream.
+        // A new same-display lock may also arrive while reporting a stream loss.
         var expected = probe
-        if probe.source == nil, probe.lockedDisplayID == probe.displayID, !displayLocked,
-           captureMode != .background, backgroundTarget == nil {
-            expected.lockedDisplayID = nil
+        if captureMode != .background, backgroundTarget == nil {
+            if probe.lockedDisplayID == probe.displayID, !displayLocked {
+                expected.lockedDisplayID = nil
+            } else if probe.source == nil, probe.lockedDisplayID == nil,
+                      displayLocked, lockedDisplayID == probe.displayID {
+                expected.lockedDisplayID = probe.displayID
+            }
         }
         return wakeProbeLocked(at: probe.requestedAt) == expected
     }
@@ -2768,18 +2784,18 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let permitted: @Sendable () -> Bool
     }
 
-    func checkCaptureAfterWake(ownsSession: @escaping @Sendable () -> Bool) {
+    func checkCaptureAfterWake(afterFailure failure: WakeProbe? = nil, ownsSession: @escaping @Sendable () -> Bool) {
         guard ownsSession() else { return }
         // Unlock may arrive before the session dictionary reports a safe desktop.
         // Let the existing privacy gate resume this request once, even on an idle screen.
         let deferred = stateLock.withLock {
             guard canInvalidateAfterWakeLocked, lastSuppressedReason != nil else { return false }
-            wakeAfterPrivacyClearance = ownsSession
+            wakeAfterPrivacyClearance = DeferredWake(ownsSession: ownsSession, failure: failure)
             startSuppressionRecoveryLocked()
             return true
         }
         guard !deferred else { return }
-        guard let probe = beginWakeRefresh() else { return }
+        guard let probe = beginWakeRefresh(afterFailure: failure) else { return }
         scheduleWakeRecovery(probe, ownsSession: ownsSession)
     }
 
@@ -4251,8 +4267,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             (failure.code == SCStreamError.Code.userStopped.rawValue ||
              failure.code == SCStreamError.Code.userDeclined.rawValue)
         let ownsSession = userStop ? nil : captureSessionGuard?()
+        let owned = ownsSession?() == true
         let retired = roiPublishGate.withLock {
-            stateLock.withLock { () -> (background: Bool, notify: Bool, refresh: WakeProbe?)? in
+            let retired = stateLock.withLock { () -> (background: Bool, notify: Bool, refresh: WakeProbe?)? in
                 guard self.stream === stream else { return nil }
                 let probing = pendingWakeProbe.flatMap { stillStalledLocked($0) ? $0 : nil }
                 self.stream = nil
@@ -4275,34 +4292,33 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     // In particular, a replacement dying on startup must not loop.
                     let alreadyWaiting = postActionFrames.awaitingWakeFrame
                     let now = SkydiveProtocolConstants.monotonicNowMs()
-                    if postActionFrames.requestAfterWake(at: now), !alreadyWaiting,
-                       backgroundTarget == nil, captureMode != .background, !isSwitchingStream,
-                       canRefreshLocked, lastSuppressedReason == nil {
-                        refresh = wakeProbeLocked(at: now)
+                    if postActionFrames.requestAfterWake(at: now), !alreadyWaiting, owned, let ownsSession,
+                       backgroundTarget == nil, captureMode != .background, !isSwitchingStream, canRefreshLocked {
+                        let probe = wakeProbeLocked(at: now)
+                        if lastSuppressedReason != nil {
+                            wakeAfterPrivacyClearance = DeferredWake(ownsSession: ownsSession, failure: probe)
+                            startSuppressionRecoveryLocked()
+                        } else {
+                            // Arm before any invalidation callback can advance the epoch.
+                            pendingWakeProbe = probe
+                            refresh = probe
+                        }
                     }
                 }
                 let notify = backgroundTarget != nil && !targetUnavailable
                 if notify { targetUnavailable = true }
                 return (backgroundTarget != nil, notify, refresh)
             }
+            if let retired, !retired.background {
+                onDisplayInvalidated?()
+                if let probe = retired.refresh, ownsSession?() == true { onWakeRefresh?(probe) }
+            }
+            return retired
         }
         guard let retired else { return }
-        if !retired.background { onDisplayInvalidated?() }
         if retired.notify { onBackgroundTargetUnavailable?() }
-        if let probe = retired.refresh, let ownsSession, ownsSession() {
-            let armed = roiPublishGate.withLock {
-                let current = stateLock.withLock {
-                    guard pendingWakeProbe == nil, !isSwitchingStream, captureMode != .background,
-                          backgroundTarget == nil, stillStalledLocked(probe) else { return false }
-                    pendingWakeProbe = probe
-                    return true
-                }
-                // Invalidate the host even if permission has since been revoked.
-                // The restart itself rechecks session, privacy and TCC.
-                if current { onWakeRefresh?(probe) }
-                return current
-            }
-            if armed { scheduleWakeRecovery(probe, ownsSession: ownsSession) }
+        if let probe = retired.refresh, let ownsSession {
+            scheduleWakeRecovery(probe, ownsSession: ownsSession)
         }
         onError?(error.localizedDescription)
     }
@@ -4376,7 +4392,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             }
             return false
         case .allowed:
-            var deferredWake: (@Sendable () -> Bool)?
+            var deferredWake: DeferredWake?
             let recoveredRequest: StillFrameRequest? = stateLock.withLock { () -> StillFrameRequest? in
                 let wasSuppressed = lastSuppressedReason != nil
                 deferredWake = wakeAfterPrivacyClearance
@@ -4391,7 +4407,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 return postActionFrames.pending
             }
             if let deferredWake {
-                checkCaptureAfterWake(ownsSession: deferredWake)
+                checkCaptureAfterWake(afterFailure: deferredWake.failure, ownsSession: deferredWake.ownsSession)
             } else if let recoveredRequest {
                 captureQueue.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak self] in
                     self?.captureStill(recoveredRequest)

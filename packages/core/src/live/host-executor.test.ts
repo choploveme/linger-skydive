@@ -1732,6 +1732,140 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     }
   });
 
+  it.each([12, 18])(
+    "revokes post-wake AX after %i newer frames evict its anchor",
+    async (count) => {
+      const pair = createInMemoryCompanionTransportPair();
+      const host = new LiveSkydiveHost({ transport: pair.hostTransport });
+      await host.start();
+      const client = pair.createCompanionClient();
+      const anchor = {
+        frame_seq: 10,
+        target_pid: 4242,
+        target_bundle_id: "com.apple.calculator",
+      };
+      const scan = {
+        id: 1,
+        revision: 1,
+        generation: 1,
+        started_ms: 1000,
+        finished_ms: 1010,
+      };
+      const sendAx = (id: number) =>
+        client.sendEnvelope("ax.elements", {
+          ...anchor,
+          table_id: "table" + id,
+          truncated: false,
+          elements: [],
+          scan: { ...scan, id, revision: id },
+        });
+      try {
+        client.connect();
+        client.sendEnvelope("auth", {
+          token: host.authToken,
+          protocol_version: 1,
+          protocol_minor: 1,
+          app_version: "test",
+          pid: 9292,
+          capabilities: [
+            "protocol.v1.1",
+            "capture.idle_hibernate",
+            "ax_revision_v1",
+          ],
+        });
+        client.sendEnvelope("capture.state", {
+          state: "active",
+          generation: 1,
+          frame_gen: 8,
+          reason: "wake_refresh",
+          drained_commands: 0,
+          drained_inspects: 0,
+        });
+        for (let seq = 10; seq <= 10 + count; seq++) {
+          client.sendEnvelope(
+            "media.frame.meta",
+            makeFrameMeta(seq, {
+              frame_gen: 8,
+              capture_monotonic_ms: seq * 100,
+            }),
+          );
+          client.sendBinary(
+            BINARY_KIND_JPEG,
+            Date.now(),
+            seq,
+            makeSolidJpeg(80, 45, 50, 70, 120, seq),
+          );
+          if (seq === 10) sendAx(1);
+        }
+        expect(host.frameRing.snapshot().some((f) => f.meta?.seq === 10)).toBe(
+          false,
+        );
+        expect(host.executor.latestAxElements?.table_id).toBe("table1");
+        if (count === 12) {
+          // The observation is still admitted even though its JPEG slot has gone.
+          sendAx(2);
+          expect(host.executor.latestAxElements?.table_id).toBe("table2");
+        }
+        client.sendEnvelope("ax.invalidated", {
+          ...anchor,
+          target_bundle_id: "other",
+          ax_generation: 2,
+        });
+        client.sendEnvelope("ax.invalidated", { ...anchor, ax_generation: 1 });
+        expect(host.frameRing.latestAx).toBeDefined();
+        client.sendEnvelope("ax.invalidated", { ...anchor, ax_generation: 2 });
+        expect(host.frameRing.latestAx).toBeUndefined();
+        expect(host.executor.latestAxElements).toBeUndefined();
+        sendAx(3);
+        expect(host.executor.latestAxElements).toBeUndefined();
+      } finally {
+        await host.stop("shutdown");
+      }
+    },
+  );
+
+  it.each([{ frame_gen: 1 }, { frame_gen: 2, exclusion_epoch: 9 }])(
+    "rejects legacy AX paired with a rejected frame %o",
+    async (rejected) => {
+      const pair = createInMemoryCompanionTransportPair();
+      const host = new LiveSkydiveHost({ transport: pair.hostTransport });
+      await host.start();
+      const client = pair.createCompanionClient();
+      try {
+        client.connect();
+        client.sendEnvelope("auth", {
+          token: host.authToken,
+          protocol_version: 1,
+          protocol_minor: 1,
+          app_version: "test",
+          pid: 9292,
+          capabilities: ["protocol.v1.1"],
+        });
+        client.sendEnvelope(
+          "media.frame.meta",
+          makeFrameMeta(10, { frame_gen: 2 }),
+        );
+        client.sendEnvelope("media.frame.meta", {
+          ...makeFrameMeta(11),
+          ...rejected,
+        });
+        client.sendEnvelope("ax.elements", {
+          frame_seq: 11,
+          target_pid: 4242,
+          target_bundle_id: "com.apple.calculator",
+          table_id: "stale",
+          truncated: false,
+          elements: [],
+        });
+        expect(host.executor.latestFrameMeta?.seq).toBe(10);
+        expect(host.executor.latestAxElements).toBeUndefined();
+        expect(host.frameRing.latestAx).toBeUndefined();
+      } finally {
+        await host.stop("shutdown");
+      }
+    },
+  );
+
   it("keeps the native frame fence across consecutive refreshes and rejects regressing captures before promoting metadata", async () => {
     const pair = createInMemoryCompanionTransportPair();
     const host = new LiveSkydiveHost({ transport: pair.hostTransport });
