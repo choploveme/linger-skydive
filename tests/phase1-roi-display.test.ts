@@ -18,6 +18,7 @@ import {
   extractRoiTargetObjective,
   LiveFrameStore,
   parseRoiRefinementFallback,
+  projectRoiRect,
   resolveRoiConsistencyRefinement,
   selectRoiZoomProfile,
   shouldTriggerConditional4KRoiZoom,
@@ -321,6 +322,94 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
 
     expect(await runFastCount(frame1080, false)).toBe(1);
     expect(await runFastCount(frame4k, true)).toBe(1);
+  });
+
+  it("validates a single crop reply against the requested verb and button before normalizing", () => {
+    const right = parseLiveCommand("click 500 500 right")!;
+    const read = (line: string) =>
+      parseRoiRefinementFallback(line, 1000, 1000, right);
+    for (const valid of [
+      "click 540 500 right",
+      "click [540, 500]",
+      "540 500",
+      "X 540 Y 500",
+    ]) {
+      expect(read(valid)).toEqual({ kind: "point", x: 540, y: 500 });
+    }
+    for (const invalid of [
+      "click 540 500 left",
+      "click 0.54 500",
+      "click 1001 500",
+      "click [540,500)",
+      "noop\nclick 540 500",
+    ]) {
+      expect(read(invalid)).toBeUndefined();
+    }
+  });
+
+  it("distinguishes pixel subpositions from normalized fractions independent of crop size", () => {
+    const parse = (pair: string) =>
+      parseRoiRefinementFallback(pair, 1000, 1000, undefined, "pixels");
+    expect(parse("0.5 1")).toBeUndefined();
+    expect(parse("0 0")).toEqual({ kind: "point", x: 0, y: 0 });
+    expect(parse("0.5 250.25")).toEqual({ kind: "point", x: 0.5, y: 250.25 });
+    expect(
+      parseRoiRefinementFallback(
+        "0.5 250.25",
+        1000,
+        1000,
+        undefined,
+        "norm1000",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("retains measured sub-grid coordinates for native and Retina crops on offset displays", () => {
+    const frame = { width: 1280, height: 720 };
+    const base = {
+      coarseX: 500,
+      coarseY: 500,
+      roiRectCoord: [366.667, 262.963, 266.667, 474.074] as const,
+      roiImageWidth: 512,
+      roiImageHeight: 512,
+      stage2X: 502,
+      stage2Y: 500,
+      coordinateSpace: "norm1000" as const,
+    };
+    const actualRect = projectRoiRect(
+      [704, 284, 512, 512],
+      [0, 0, 1920, 1080],
+      "norm1000",
+      frame,
+    );
+    const fine = resolveRoiConsistencyRefinement({ ...base, actualRect });
+    expect(fine.accepted).toBe(true);
+    expect(fine.x * 1.92).toBeCloseTo(961.024, 7);
+    expect(Math.round(fine.x * 1.92)).toBe(961);
+    expect(resolveRoiConsistencyRefinement(base).x).toBe(501);
+    const retina = projectRoiRect(
+      [-1920, 20, 256, 256],
+      [-1920, 20, 1920, 1080],
+      "norm1000",
+      frame,
+    );
+    const offset = resolveRoiConsistencyRefinement({
+      ...base,
+      coarseX: 67,
+      coarseY: 67,
+      roiRectCoord: [0.26, 0, 133.333, 237.037],
+      actualRect: retina,
+      stage2X: 500,
+      stage2Y: 283,
+    });
+    expect(offset.x * 3.84).toBeCloseTo(256, 7);
+    const pixels = projectRoiRect(
+      [704, 284, 512, 512],
+      [0, 0, 1920, 1080],
+      "pixels",
+      frame,
+    );
+    expect(pixels[0]).toBeCloseTo(704 / 1.5, 8);
   });
 
   it("runs a hint-free multi-hop Zoom Consistency Router (768->512 on 4K, 512->512 on downscaled 1080p) and falls back safely on divergence or refusal", async () => {

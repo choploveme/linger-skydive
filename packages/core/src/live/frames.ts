@@ -413,6 +413,34 @@ function encodeRgbaToJpeg(
   );
 }
 
+export type RoiRect = readonly [number, number, number, number];
+
+/** Map the measured crop, including its origin, into the command's coordinate
+ * space. A display viewport is in global points, a local JPEG is in pixels. */
+export function projectRoiRect(
+  [x, y, w, h]: RoiRect,
+  [vx, vy, vw, vh]: RoiRect,
+  space: ResolvedCoordinateSpace,
+  frame: Pick<LiveFrame, "width" | "height">,
+): RoiRect {
+  const sx = (space === "norm1000" ? 1000 : frame.width) / vw;
+  const sy = (space === "norm1000" ? 1000 : frame.height) / vh;
+  return [(x - vx) * sx, (y - vy) * sy, w * sx, h * sy];
+}
+
+export function localRoiRect(
+  crop: CroppedJpegRegionResult,
+  space: ResolvedCoordinateSpace,
+  frame: LiveFrame,
+): RoiRect {
+  return projectRoiRect(
+    crop.pixelRect,
+    [0, 0, crop.sourceWidth, crop.sourceHeight],
+    space,
+    frame,
+  );
+}
+
 export interface CroppedJpegRegionResult {
   readonly jpeg: Uint8Array;
   readonly width: number;
@@ -653,66 +681,96 @@ export function extractRoiTargetObjective(rawGoal: string): string {
   return `${core}${updateSuffix}`.trim();
 }
 
-const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)\b/i;
+const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)$/i;
 const ROI_POINT_FALLBACK_RE =
-  /^(?:(?:click|double_click|right_click)\s+)?[[(]?\s*(?:x\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[,;\s]+\s*(?:y\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[\])]?$/i;
+  /^(?:x\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[,;\s]+\s*(?:y\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)$/i;
 
 /**
- * Strictly anchored fallback parser for Stage-2 ROI crop replies when a VLM
- * emits bracketed/comma/bare coordinate pairs (e.g. `click [494, 341]`,
- * `464 466`, `X 566 Y 497`) or `noop`. Rejects arbitrary prose and ambiguous
- * `[0, 1]` fractional pairs in `norm1000` space.
+ * Validate the complete crop reply before the general GUI grammar can round
+ * decimals or reinterpret a 0..1 pair. A bare pair inherits the requested
+ * action. An explicit verb or button may only repeat it.
  */
 export function parseRoiRefinementFallback(
   raw: string,
   maxX: number,
   maxY: number,
+  expected?: LiveCommand,
+  coordinateSpace: ResolvedCoordinateSpace = "norm1000",
 ):
   | { readonly kind: "point"; readonly x: number; readonly y: number }
   | { readonly kind: "noop" }
   | undefined {
-  const trimmed = raw
+  const line = raw
     .trim()
     .replace(/^`+|`+$/g, "")
     .trim();
-  if (!trimmed) return undefined;
-  if (ROI_NOOP_RE.test(trimmed)) {
-    return { kind: "noop" };
-  }
-  const m = ROI_POINT_FALLBACK_RE.exec(trimmed);
-  if (!m) return undefined;
-  const rawX = m[1]!;
-  const rawY = m[2]!;
-  const x = Number(rawX);
-  const y = Number(rawY);
-  if (
-    !Number.isFinite(x) ||
-    !Number.isFinite(y) ||
-    x < 0 ||
-    y < 0 ||
-    x > maxX ||
-    y > maxY
-  ) {
+  if (!line || /[\r\n]/.test(line)) return undefined;
+  if (ROI_NOOP_RE.test(line)) return { kind: "noop" };
+
+  const head = /^(click|double_click|right_click)\s+/i.exec(line);
+  if (head && expected && head[1]!.toLowerCase() !== expected.verb)
     return undefined;
+  const button = /\s+(left|right|middle)$/i.exec(line);
+  if (button) {
+    const wanted =
+      expected?.verb === "right_click"
+        ? "right"
+        : String(expected?.args.button ?? "left");
+    if (!head || button[1]!.toLowerCase() !== wanted.toLowerCase())
+      return undefined;
   }
+  let pair = line.slice(head?.[0].length ?? 0, button?.index).trim();
   if (
-    maxX === 1000 &&
-    maxY === 1000 &&
-    (rawX.includes(".") || rawY.includes(".")) &&
-    x <= 1 &&
-    y <= 1 &&
-    !(x === 0 && y === 0)
+    (pair.startsWith("[") && pair.endsWith("]")) ||
+    (pair.startsWith("(") && pair.endsWith(")"))
   ) {
-    return undefined;
+    pair = pair.slice(1, -1).trim();
   }
+  const match = ROI_POINT_FALLBACK_RE.exec(pair);
+  if (!match) return undefined;
+  const x = Number(match[1]);
+  const y = Number(match[2]);
+  // 0..1 fractions are ambiguous even in a pixel crop. Pixel dimensions
+  // alone cannot distinguish a 1000px square from normalized coordinates.
+  if (
+    pair.includes(".") &&
+    (coordinateSpace === "norm1000" || (x <= 1 && y <= 1))
+  )
+    return undefined;
+  if (x > maxX || y > maxY) return undefined;
   return { kind: "point", x, y };
 }
 
 const ABSENT_CLAIM_RE =
   /\b(?:absent|not\s+found|not\s+visible|not\s+present|missing|does\s+not\s+exist|doesn't\s+exist|cannot\s+find|can't\s+find|couldn't\s+find|no\s+such|unavailable|unable\s+to\s+locate|not\s+on\s+(?:this|the)\s+screen)\b/i;
 const NEGATIVE_CLICK_INTENT_RE = /\b(?:do\s+not|don't|never)\s+click\b/i;
+// A focused review is narrower than ROI eligibility. A named target must
+// not override a workflow, a timing condition or a read-only instruction.
+export function isSingleTargetReviewGoal(goal: string): boolean {
+  const body = goal.trim().replace(GROUNDING_WRAPPER_PREAMBLE_RE, "").trim();
+  if (
+    !body ||
+    body.includes(" | Live user updates:") ||
+    MULTI_STEP_WORKFLOW_RE.test(body) ||
+    NEGATIVE_CLICK_INTENT_RE.test(body) ||
+    /[\r\n?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch)\b|(?:不要|别点|禁止|等待|等到|如果|出现时|以后)/iu.test(
+      body,
+    )
+  )
+    return false;
+  const objective = extractRoiTargetObjective(body);
+  return (
+    hasExplicitRoiTargetLabel(body) ||
+    /^(?:please\s+)?(?:(?:left|right|double)[ -]?)?(?:click|tap|select|choose|toggle|tick|untick)\b|^(?:请)?(?:帮我)?(?:点击|单击|双击|右键|点一下|点选|勾选|选中)/iu.test(
+      objective,
+    )
+  );
+}
+
+// Only the fixed grounding instructions may contain a conditional refusal
+// that is boilerplate. Preserve any user-written restrictions in this line.
 const GROUNDING_WRAPPER_PREAMBLE_RE =
-  /^\s*Single-screen\s+desktop\s+grounding\s+check:[^\n]*\r?\n(?=\s*Target\s+request\s*:)/i;
+  /^\s*Single-screen desktop grounding check: click (?:once\.(?: If absent, do NOT click anything\.)?|the exact UI target requested below once, then stop with done\. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent"\.)\r?\n(?=Target request:)/i;
 
 /**
  * Returns `true` ONLY when a drive-mode click task ended with an "absent /
@@ -775,6 +833,10 @@ export interface Conditional4KRoiGateInput {
 
 const ROI_POINT_CLICK_VERBS = new Set(["click", "double_click", "right_click"]);
 
+export function isRoiPointClick(command: LiveCommand): boolean {
+  return command.kind === "gui" && ROI_POINT_CLICK_VERBS.has(command.verb);
+}
+
 /**
  * Strictly gated ROI zoom trigger: returns `true` ONLY when ALL conditions hold:
  * (1) frame lost native resolution via downscaling (`downscaleRatio > 1.15`, e.g.
@@ -804,12 +866,7 @@ export function shouldTriggerConditional4KRoiZoom(
 
   const frame = input.frame;
   if (!frame || frame.secureInput === true) return false;
-  if (
-    input.command.kind !== "gui" ||
-    !ROI_POINT_CLICK_VERBS.has(input.command.verb)
-  ) {
-    return false;
-  }
+  if (!isRoiPointClick(input.command)) return false;
   const rawX = input.command.args.x;
   const rawY = input.command.args.y;
   if (
@@ -924,7 +981,12 @@ export function computeRoi512Plan(input: {
 
 export interface RoiConsistencyResult {
   readonly accepted: boolean;
-  readonly reason: "accepted" | "stage2_refused" | "out_of_bounds" | "diverged";
+  readonly reason:
+    | "accepted"
+    | "stage2_refused"
+    | "unexpected_action"
+    | "out_of_bounds"
+    | "diverged";
   readonly x: number;
   readonly y: number;
   /** Normalized Euclidean distance `||p2 - m||_2` in `[0, 1]` crop units. */
@@ -941,7 +1003,9 @@ export interface RoiConsistencyResult {
 export function resolveRoiConsistencyRefinement(input: {
   readonly coarseX: number;
   readonly coarseY: number;
-  readonly roiRectCoord: readonly [number, number, number, number];
+  readonly roiRectCoord: RoiRect;
+  /** Available only for crops with verified geometry. */
+  readonly actualRect?: RoiRect;
   readonly roiImageWidth: number;
   readonly roiImageHeight: number;
   readonly stage2X: number | undefined;
@@ -998,7 +1062,7 @@ export function resolveRoiConsistencyRefinement(input: {
     };
   }
 
-  const [rx, ry, rw, rh] = roiRectCoord;
+  const [rx, ry, rw, rh] = input.actualRect ?? roiRectCoord;
   const uCoarse = Math.max(0, Math.min(1, (coarseX - rx) / Math.max(1e-6, rw)));
   const vCoarse = Math.max(0, Math.min(1, (coarseY - ry) / Math.max(1e-6, rh)));
 
@@ -1030,8 +1094,12 @@ export function resolveRoiConsistencyRefinement(input: {
       ? 1000
       : Math.max(1, input.frameHeight ?? roiImageHeight);
 
-  const refinedX = Math.max(0, Math.min(maxX, Math.round(rx + u2 * rw)));
-  const refinedY = Math.max(0, Math.min(maxY, Math.round(ry + v2 * rh)));
+  // Keep sub-grid precision up to the actuator. Legacy inspectors may only
+  // report the requested box, so preserve their existing quantization.
+  const project = (p: number, limit: number) =>
+    Math.max(0, Math.min(limit, input.actualRect ? p : Math.round(p)));
+  const refinedX = project(rx + u2 * rw, maxX);
+  const refinedY = project(ry + v2 * rh, maxY);
 
   return {
     accepted: true,
@@ -2635,6 +2703,7 @@ export async function captureMacLocalScreenFrame(
       frameGen: 0,
       sourceWidth: scaled.width,
       sourceHeight: scaled.height,
+      sourceSizeEstimated: true,
       secureInput: false,
     };
   } catch {
@@ -2642,6 +2711,20 @@ export async function captureMacLocalScreenFrame(
   } finally {
     await unlink(tmpPath).catch(() => undefined);
   }
+}
+
+function sourceDimensions(meta: MediaFrameMetaData) {
+  const { source_width: width = 0, source_height: height = 0 } = meta;
+  const known =
+    Number.isSafeInteger(width) &&
+    width > 0 &&
+    Number.isSafeInteger(height) &&
+    height > 0;
+  return {
+    sourceWidth: known ? width : meta.width,
+    sourceHeight: known ? height : meta.height,
+    sourceSizeEstimated: !known,
+  };
 }
 
 export class LiveFrameStore implements LiveFrameSource {
@@ -3177,8 +3260,7 @@ export class LiveFrameStore implements LiveFrameSource {
       height: scaledHeight,
       companionSeq: meta.seq,
       frameGen: meta.frame_gen,
-      sourceWidth: meta.source_width ?? meta.width,
-      sourceHeight: meta.source_height ?? meta.height,
+      ...sourceDimensions(meta),
       activeDisplayId: meta.display_id,
       activeDisplayRect: meta.active_display_rect,
       ...(meta.displays.length > 0 ? { displays: meta.displays } : {}),
@@ -3512,8 +3594,7 @@ export class LiveFrameStore implements LiveFrameSource {
       ts,
       companionSeq: meta.seq,
       frameGen: meta.frame_gen,
-      sourceWidth: meta.source_width ?? meta.width,
-      sourceHeight: meta.source_height ?? meta.height,
+      ...sourceDimensions(meta),
       activeDisplayId: meta.display_id,
       activeDisplayRect: meta.active_display_rect,
       displays: meta.displays.length > 0 ? meta.displays : undefined,

@@ -15,7 +15,7 @@ final class ComposerMotionTests: XCTestCase {
         XCTAssertEqual(SubmitMotion(elapsed: 0.3625).scale, 1, accuracy: 0.00001)
     }
 
-    @MainActor func testSubmitRendersOnlyTheVisibleViewportAndReleasesItsImage() throws {
+    @MainActor func testSubmitRendersOnlyTheVisibleViewportAndReleasesItsImage() async throws {
         _ = NSApplication.shared
         let editor = ComposerEditor(frame: CGRect(x: 0, y: 0, width: 300, height: 20))
         let viewport = editor.makeViewport()
@@ -37,7 +37,12 @@ final class ComposerMotionTests: XCTestCase {
         XCTAssertNotNil(layer.animation(forKey: "fade"))
         XCTAssertNotNil(layer.animation(forKey: "blur"))
         XCTAssertEqual(capsule.sublayers?.count, 1)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        // Cleanup runs on the main queue. Yield until the mask detaches, even
+        // when a busy runner delivers the scheduled callback late.
+        let deadline = ContinuousClock.now + .seconds(2)
+        while capsule.sublayers?.isEmpty == false, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertTrue(capsule.sublayers?.isEmpty ?? true)
     }
 

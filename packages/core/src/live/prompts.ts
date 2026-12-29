@@ -614,6 +614,7 @@ const ARBITER_JSON_CONTRACT =
 
 export function slowReflectTurn(
   input: PointerFeedback & {
+    readonly singleTarget?: boolean;
     readonly ts: number;
     readonly goal: string;
     readonly step: number;
@@ -669,6 +670,15 @@ export function slowReflectTurn(
     lines.push(
       `Stall budget: ${String(input.stalledBursts)}/${String(input.maxStalledBursts)} consecutive stalled bursts without verified progress. Pivot to a genuinely different approach if viable; if foreground GUI cannot reliably complete this step, set "stuck": true and "keep_running": false.`,
     );
+  }
+  if (input.singleTarget) {
+    lines.push(
+      "Recheck the single visual target independently using labels, icon shapes and layout. Decide directly from the screen when possible.",
+      `If uniquely identified, set goal_met=false, keep_running=true and give only the requested next action in next_plan using full-screen ${isNorm ? "normalized 0..1000" : "pixel"} coordinates. Respect the user's action and restrictions.`,
+      "Use roi_zoom only for missing detail. Never guess or substitute a neighbor. Honor an explicitly requested no-action outcome if verified. If uncertain, stop with goal_met=false, keep_running=false and explain briefly in user_reply.",
+      ARBITER_JSON_CONTRACT,
+    );
+    return lines.join("\n");
   }
   if (input.historyRange) {
     lines.push(

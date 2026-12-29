@@ -415,6 +415,19 @@ const CONTAINER_AX_ROLES = new Set([
   "AXToolbar",
 ]);
 
+// An element hit identifies the control, but only some controls have
+// interchangeable click positions. Keep the AX binding for pre-down checks.
+const POSITIONAL_AX_ROLES = new Set([
+  "AXSlider",
+  "AXIncrementor",
+  "AXTextField",
+  "AXSearchField",
+  "AXTextArea",
+  "AXComboBox",
+  "AXCell",
+  "AXRow",
+]);
+
 const CLICKABLE_AX_ROLES = new Set([
   "AXButton",
   "AXLink",
@@ -607,6 +620,23 @@ interface BuiltGuiCommands {
   readonly holdsInput: boolean;
   readonly releasesMouse: boolean;
   readonly preDownTarget?: { readonly gx: number; readonly gy: number };
+}
+
+function frameIndex(
+  point: number,
+  origin: number,
+  extent: number,
+  pixels: number,
+): number {
+  return Math.max(
+    0,
+    Math.min(pixels - 1, Math.round(((point - origin) / extent) * pixels)),
+  );
+}
+
+// Match Rust f64::round in the Windows helper, including negative origins.
+function windowsPixel(n: number): number {
+  return n < 0 ? -Math.round(-n) : Math.round(n);
 }
 
 function round2(n: number): number {
@@ -833,7 +863,7 @@ function hitTestAxControlsDirect(
     if (!isClickableAxControl(el) || (owner && isControlText(el, owner)))
       continue;
     const [bx, by, bw, bh] = el.bounds;
-    if (gx >= bx && gx <= bx + bw && gy >= by && gy <= by + bh) {
+    if (gx >= bx && gx < bx + bw && gy >= by && gy < by + bh) {
       const area = bw * bh;
       if (!best || area < best.area) {
         best = { el, area };
@@ -867,7 +897,7 @@ function hitTestAxSnapshot(
   for (const el of pool) {
     if (!isClickableAxControl(el)) continue;
     const [bx, by, bw, bh] = el.bounds;
-    if (gx >= bx && gx <= bx + bw && gy >= by && gy <= by + bh) {
+    if (gx >= bx && gx < bx + bw && gy >= by && gy < by + bh) {
       const area = bw * bh;
       if (!best || area < best.area) {
         best = { el, area };
@@ -1833,7 +1863,7 @@ export class CompanionExecutor implements LiveExecutor {
     ) {
       return undefined;
     }
-    const pt = this.#projectPoint(
+    const pt = this.#projectPointerPoint(
       Number(cmd.args.x ?? 0),
       Number(cmd.args.y ?? 0),
       frame,
@@ -1878,7 +1908,7 @@ export class CompanionExecutor implements LiveExecutor {
     ) {
       return undefined;
     }
-    const pt = this.#projectPoint(
+    const pt = this.#projectPointerPoint(
       Number(cmd.args.x ?? 0),
       Number(cmd.args.y ?? 0),
       frame,
@@ -2516,7 +2546,7 @@ export class CompanionExecutor implements LiveExecutor {
         (cmd.args.button === undefined ||
           String(cmd.args.button).toLowerCase() === "left")
       ) {
-        const pt = this.#projectPoint(
+        const pt = this.#projectPointerPoint(
           Number(cmd.args.x ?? 0),
           Number(cmd.args.y ?? 0),
           frame,
@@ -4274,7 +4304,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "move": {
-        const pt = this.#projectPoint(
+        const pt = this.#projectPointerPoint(
           Number(cmd.args.x ?? 0),
           Number(cmd.args.y ?? 0),
           frame,
@@ -4299,7 +4329,7 @@ export class CompanionExecutor implements LiveExecutor {
       case "double_click": {
         const rawX = Number(cmd.args.x ?? 0);
         const rawY = Number(cmd.args.y ?? 0);
-        const pt = this.#projectPoint(rawX, rawY, frame);
+        const pt = this.#projectPointerPoint(rawX, rawY, frame);
         const isDouble = cmd.verb === "double_click";
         const button =
           cmd.verb === "right_click"
@@ -4314,8 +4344,14 @@ export class CompanionExecutor implements LiveExecutor {
             : this.#resolveAxHit(pt.gx, pt.gy, cmd.exactControl);
         if (axMatch) {
           const [bx, by, bw, bh] = axMatch.element.bounds;
-          const cx = round2(bx + bw / 2);
-          const cy = round2(by + bh / 2);
+          const preservePoint =
+            !cmd.exactControl &&
+            this.#getMode() === "drive" &&
+            POSITIONAL_AX_ROLES.has(axMatch.element.role);
+          // Windows center() uses integer division for element bounds.
+          const center = this.#targetOs === "windows" ? Math.floor : round2;
+          const cx = preservePoint ? pt.gx : center(bx + bw / 2);
+          const cy = preservePoint ? pt.gy : center(by + bh / 2);
           const snappedLanding = this.#unprojectGlobalPoint(cx, cy, frame);
           const wireVerb = isDouble ? "double" : "click";
           const wireArgs = isDouble
@@ -4333,6 +4369,7 @@ export class CompanionExecutor implements LiveExecutor {
                 element: {
                   table_id: axMatch.tableId,
                   index: axMatch.element.n,
+                  ...(preservePoint ? { preserve_point: true } : {}),
                 },
                 target: makeTarget(cx, cy, pt.displayId),
                 click_count: isDouble ? 2 : 1,
@@ -4387,12 +4424,12 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "drag": {
-        const start = this.#projectPoint(
+        const start = this.#projectPointerPoint(
           Number(cmd.args.x1 ?? 0),
           Number(cmd.args.y1 ?? 0),
           frame,
         );
-        const end = this.#projectPoint(
+        const end = this.#projectPointerPoint(
           Number(cmd.args.x2 ?? 0),
           Number(cmd.args.y2 ?? 0),
           frame,
@@ -4415,7 +4452,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "mouse_down": {
-        const pt = this.#projectPoint(
+        const pt = this.#projectPointerPoint(
           Number(cmd.args.x ?? 0),
           Number(cmd.args.y ?? 0),
           frame,
@@ -4444,7 +4481,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "mouse_up": {
-        const pt = this.#projectPoint(
+        const pt = this.#projectPointerPoint(
           Number(cmd.args.x ?? 0),
           Number(cmd.args.y ?? 0),
           frame,
@@ -4472,7 +4509,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "scroll": {
-        const pt = this.#projectPoint(
+        const pt = this.#projectPointerPoint(
           Number(cmd.args.x ?? 0),
           Number(cmd.args.y ?? 0),
           frame,
@@ -4656,7 +4693,7 @@ export class CompanionExecutor implements LiveExecutor {
   ): BuiltGuiCommands | undefined {
     if (framePairs.length < 2) return undefined;
     const projected = framePairs.map(([fx, fy]) =>
-      this.#projectPoint(fx, fy, frame),
+      this.#projectPointerPoint(fx, fy, frame),
     );
     const first = projected[0]!;
     const last = projected[projected.length - 1]!;
@@ -4771,10 +4808,19 @@ export class CompanionExecutor implements LiveExecutor {
     return await this.#switchCaptureToDisplay(targetDisplay, frame, signal);
   }
 
+  #projectPointerPoint(
+    fx: number,
+    fy: number,
+    frame: LiveFrame | undefined,
+  ): ProjectedPoint {
+    return this.#projectPoint(fx, fy, frame, true);
+  }
+
   #projectPoint(
     fx: number,
     fy: number,
     frame: LiveFrame | undefined,
+    pointer = false,
   ): ProjectedPoint {
     const {
       frameW,
@@ -4805,13 +4851,25 @@ export class CompanionExecutor implements LiveExecutor {
       gx = Math.min(gx, rx + rw - 1);
       gy = Math.min(gy, ry + rh - 1);
     }
-    const primaryFrameX = Math.round((rawX / rawW) * frameW);
-    const primaryFrameY = Math.round((rawY / rawH) * frameH);
+    // Hit testing, delivery and feedback must all use the same pixel.
+    // Keep rectangle extents separate: they may end at the display edge.
+    const quantize =
+      pointer && this.#targetOs === "windows" ? windowsPixel : round2;
+    gx = quantize(gx);
+    gy = quantize(gy);
+    if (pointer) {
+      if (gx >= rx + rw) gx = rx + rw - 1;
+      if (gy >= ry + rh) gy = ry + rh - 1;
+    }
     return {
-      gx: round2(gx),
-      gy: round2(gy),
-      frameX: primaryFrameX,
-      frameY: primaryFrameY,
+      gx,
+      gy,
+      frameX: pointer
+        ? frameIndex(gx, rx, rw, frameW)
+        : Math.round(nx * frameW),
+      frameY: pointer
+        ? frameIndex(gy, ry, rh, frameH)
+        : Math.round(ny * frameH),
       ...(activeDisplayId !== undefined ? { displayId: activeDisplayId } : {}),
     };
   }
@@ -4824,9 +4882,7 @@ export class CompanionExecutor implements LiveExecutor {
     const { frameW, frameH, activeRect } =
       this.#resolveFrameMosaicGeometry(frame);
     const [rx, ry, rw, rh] = activeRect;
-    const nx = Math.max(0, Math.min(1, (gx - rx) / Math.max(1, rw)));
-    const ny = Math.max(0, Math.min(1, (gy - ry) / Math.max(1, rh)));
-    return [Math.round(nx * frameW), Math.round(ny * frameH)];
+    return [frameIndex(gx, rx, rw, frameW), frameIndex(gy, ry, rh, frameH)];
   }
 
   #projectPointPairs(
@@ -4896,7 +4952,7 @@ export class CompanionExecutor implements LiveExecutor {
     ) {
       return false;
     }
-    const pt = this.#projectPoint(rawX, rawY, frame);
+    const pt = this.#projectPointerPoint(rawX, rawY, frame);
     const hit = this.#resolveAxHit(pt.gx, pt.gy, undefined, {
       allowVerifiedHintFreshness: true,
     });
@@ -5879,9 +5935,9 @@ export class CompanionExecutor implements LiveExecutor {
         bw > 0 &&
         bh > 0 &&
         gx >= bx &&
-        gx <= bx + bw &&
+        gx < bx + bw &&
         gy >= by &&
-        gy <= by + bh
+        gy < by + bh
       ) {
         const area = bw * bh;
         if (!best || area < best.area) {

@@ -4,6 +4,25 @@ import XCTest
 @testable import SkydiveKit
 
 final class InputDeliveryTests: XCTestCase {
+    func testBoundClickRetainsPositionOnlyOnTheReferencedDisplay() throws {
+        let fence = DisplayFrameFence()
+        _ = fence.recordFrame(displayID: 1, displayRect: CGRect(x: -400, y: 0, width: 400, height: 300),
+                              frameWidth: 800, frameHeight: 600, scale: 2)
+        let snapshot = fence.currentSnapshot()
+        func point(_ x: Double, display: UInt32 = 1, preserve: Bool? = true, cue: Int? = nil) throws -> CGPoint? {
+            let cmd = ComputerCommand(line: "click #1 left", verb: "click",
+                element: ElementRef(tableId: "controls", index: 1, cueIndex: cue, preservePoint: preserve),
+                target: CommandTargetPoint(x: x, y: 90, display: display, space: "points"))
+            let copy = try JSONDecoder().decode(ComputerCommand.self, from: JSONEncoder().encode(cmd))
+            return CommandExecutor.boundClickPoint(copy, in: snapshot)
+        }
+        XCTAssertEqual(try point(-300.5), CGPoint(x: -300.5, y: 90))
+        XCTAssertNil(try point(0))
+        XCTAssertNil(try point(-300, display: 2))
+        XCTAssertNil(try point(-300, preserve: nil))
+        XCTAssertNil(try point(-300, cue: 3))
+    }
+
     private func executor(tracker: ModifierTracker = ModifierTracker(), tap: UserInputTap = UserInputTap()) -> CommandExecutor {
         let policy = PrivacyPolicy()
         let fence = DisplayFrameFence()

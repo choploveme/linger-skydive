@@ -53,6 +53,10 @@ import {
   downscaleJpegWithDimensions,
   extractRoiTargetObjective,
   formatMotionKinematicsNote,
+  isRoiPointClick,
+  isSingleTargetReviewGoal,
+  localRoiRect,
+  type RoiRect,
   parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
   selectRoiZoomProfile,
@@ -4383,7 +4387,7 @@ export class LiveLoop {
       }
       if (bareDoneWithoutAction) {
         slowWarnings.push(
-          "Fast gear emitted done without executing any GUI, overlay, or say action — critically verify from the screenshot whether the requested target is genuinely absent/already complete or if an action is still required.",
+          "Fast gear emitted done without executing any GUI, overlay, or say action — verify from the screenshot whether the request is satisfied or an action is still required.",
         );
       }
       if (prematureProgressDone) {
@@ -4520,8 +4524,39 @@ export class LiveLoop {
           "slow",
           this.#lastActionFinishedAt,
         );
+        // A clean first-turn stop can mean uncertainty, regardless of the
+        // wording (or language) of the Fast summary. Never shortcut execution.
+        const reviewGoal = resolveEffectiveGoal();
+        const singleTarget =
+          turnIndex === 1 &&
+          handle.kind === "task" &&
+          (bareDoneWithoutAction || gaveUpWithNoop) &&
+          !prematureProgressDone &&
+          !explicitRepeat &&
+          !stepHadPreempted &&
+          !stepHadError &&
+          !stepRes.parseErrorCount &&
+          !burstExecutedAccumulator.length &&
+          !stepRes.waitCount &&
+          !drainedNotes.length &&
+          !realtimeStreamActive &&
+          !executorIsMouseHeld &&
+          !windowHasSecureInput &&
+          slowPostFrame !== undefined &&
+          slowPostFrame === executionFrame &&
+          isSingleTargetReviewGoal(reviewGoal);
         slowRes = await this.#slowGear.reflect({
-          goal: resolveEffectiveGoal(),
+          goal: reviewGoal,
+          ...(singleTarget
+            ? {
+                isTargetFrameCurrent: () =>
+                  permitted() &&
+                  this.#getMode() === "drive" &&
+                  !this.#liveNotes.length &&
+                  this.#frames.latest() === slowPostFrame &&
+                  this.#getCoordinateSpace() === coordSpace,
+              }
+            : {}),
           step: reportedSteps(),
           maxSteps,
           executed: burstExecutedAccumulator,
@@ -4784,6 +4819,16 @@ export class LiveLoop {
       };
 
       if (reflectSignal.aborted) continue;
+      // Exhausting repeated probes is not a negative visual verdict. Do not
+      // launch quadrant rescue solely on the original unverified Fast summary.
+      if (slowRes.repeatedRoi) {
+        return {
+          steps: reportedSteps(),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+          status: "paused",
+          reason: "repeated_roi",
+        };
+      }
       if (slowRes.decision.taskCompleted || !slowRes.decision.shouldContinue) {
         if (
           !slowRes.decision.taskCompleted &&
@@ -6415,6 +6460,7 @@ export class LiveLoop {
     readonly maxImageEdge?: number;
     readonly systemPromptFactory?: (coordSpec: string) => string;
     readonly precropped?: {
+      readonly actualRect: RoiRect;
       readonly jpeg: Uint8Array;
       readonly width: number;
       readonly height: number;
@@ -6480,10 +6526,12 @@ export class LiveLoop {
     let roiJpeg: Uint8Array | undefined;
     let roiW = 0;
     let roiH = 0;
+    let actualRect: RoiRect | undefined;
     if (input.precropped) {
       roiJpeg = input.precropped.jpeg;
       roiW = input.precropped.width;
       roiH = input.precropped.height;
+      actualRect = input.precropped.actualRect;
     } else if (this.#inspectRoi) {
       try {
         const res = await this.#inspectRoi({
@@ -6496,6 +6544,7 @@ export class LiveLoop {
           roiJpeg = res.jpeg;
           roiW = res.width;
           roiH = res.height;
+          actualRect = res.actualRect;
         }
       } catch {
         roiJpeg = undefined;
@@ -6517,6 +6566,7 @@ export class LiveLoop {
         roiJpeg = cropped.jpeg;
         roiW = cropped.width;
         roiH = cropped.height;
+        actualRect = localRoiRect(cropped, coordSpace, frame);
       }
     }
     if (!roiJpeg || roiW <= 0 || roiH <= 0 || signal.aborted) {
@@ -6578,6 +6628,7 @@ export class LiveLoop {
     const prevModelUsage = this.#model.lastUsage;
     let stage2Cmd: LiveCommand | undefined;
     let stage2Raw = "";
+    let streamComplete = false;
     let stage2BudgetExceeded = false;
     let stage2CallMetrics: LiveModelCallMetrics | undefined;
     let stage2StreamHandle: LiveModelStreamHandle | undefined;
@@ -6609,11 +6660,16 @@ export class LiveLoop {
       try {
         while (!stage2Ac.signal.aborted) {
           const next = await nextChunkOrAbort(iterator, stage2Ac.signal);
-          if (next === "aborted" || next.done) break;
+          if (next === "aborted") break;
+          if (next.done) {
+            streamComplete = !stage2Ac.signal.aborted;
+            break;
+          }
           if (next.value) {
             if (stage2Cmd !== undefined) {
               // Extra non-whitespace tokens arrived after line 1 -> abort immediately.
               if (next.value.trim().length > 0) {
+                stage2Raw += next.value;
                 stage2Ac.abort(new Error("roi_stage2_parsed"));
                 void iterator.return?.().catch(() => {});
                 break;
@@ -6666,9 +6722,8 @@ export class LiveLoop {
         }
       }
     } catch {
-      if (!signal.aborted && stage2Cmd === undefined) {
-        stage2Cmd = undefined;
-      }
+      // A transport or parser failure can leave a valid-looking prefix.
+      streamComplete = false;
     } finally {
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       signal.removeEventListener("abort", onAbort);
@@ -6695,35 +6750,36 @@ export class LiveLoop {
       }
     }
 
-    let stage2X: number | undefined;
-    let stage2Y: number | undefined;
-    let stage2Noop = false;
-    if (
-      stage2Cmd &&
-      stage2Cmd.kind === "gui" &&
-      typeof stage2Cmd.args.x === "number" &&
-      typeof stage2Cmd.args.y === "number"
-    ) {
-      stage2X = Number(stage2Cmd.args.x);
-      stage2Y = Number(stage2Cmd.args.y);
-    } else if (stage2Cmd) {
-      stage2Noop = true;
-    } else {
-      const maxX = coordSpace === "norm1000" ? 1000 : roiW;
-      const maxY = coordSpace === "norm1000" ? 1000 : roiH;
-      const fallback = parseRoiRefinementFallback(stage2Raw, maxX, maxY);
-      if (fallback?.kind === "point") {
-        stage2X = fallback.x;
-        stage2Y = fallback.y;
-      } else {
-        stage2Noop = fallback?.kind === "noop" || stage2Raw.trim().length > 0;
-      }
+    // A parsed line is not proof of completion. Keep the coarse point on
+    // timeout, truncation or interruption without retrying the same crop.
+    const finishReason =
+      stage2CallMetrics?.finishReason ??
+      stage2StreamHandle?.metrics.finishReason;
+    if (!streamComplete || finishReason === "length") {
+      return noopResult("unexpected_action", true, stage2BudgetExceeded, true);
     }
+    const reply = parseRoiRefinementFallback(
+      stage2Raw,
+      coordSpace === "norm1000" ? 1000 : roiW,
+      coordSpace === "norm1000" ? 1000 : roiH,
+      cmd,
+      coordSpace,
+    );
+    if (
+      (!reply && stage2Raw.trim()) ||
+      (stage2Cmd?.kind === "gui" && !isRoiPointClick(stage2Cmd))
+    ) {
+      return noopResult("unexpected_action", true, stage2BudgetExceeded, true);
+    }
+    const stage2Noop = reply?.kind === "noop";
+    const stage2X = reply?.kind === "point" ? reply.x : undefined;
+    const stage2Y = reply?.kind === "point" ? reply.y : undefined;
 
     const consistency = resolveRoiConsistencyRefinement({
       coarseX: centerX,
       coarseY: centerY,
       roiRectCoord: roiRect,
+      actualRect,
       roiImageWidth: roiW,
       roiImageHeight: roiH,
       stage2X,
@@ -6841,6 +6897,7 @@ export class LiveLoop {
           return cropped
             ? {
                 jpeg: cropped.jpeg,
+                actualRect: localRoiRect(cropped, coordSpace, frame),
                 width: cropped.width,
                 height: cropped.height,
               }
@@ -7061,6 +7118,9 @@ export class LiveLoop {
 
     if (!hop1.cropFound || signal.aborted) {
       reason = "crop_unavailable";
+    } else if (hop1.consistency.reason === "unexpected_action") {
+      // A different action gives no reason to widen the field of view.
+      reason = hop1.consistency.reason;
     } else if (!hop1.consistency.accepted) {
       // Hop 1 returned noop/invalid: zoom out once (up to 1024px) to re-acquire target.
       if (!totalBudgetExceeded && hops < profile.maxHops) {
