@@ -21,7 +21,8 @@ import { createSafeBashRunner } from "./safe-bash.js";
 import {
   clampRoiRectToBounds,
   cropJpegRegion,
-  type CroppedJpegRegionResult,
+  localRoiRect,
+  type RoiRect,
 } from "./frames.js";
 import { parseLiveLine } from "./grammar.js";
 import {
@@ -91,9 +92,46 @@ export interface LiveRoiZoomResult {
   readonly width: number;
   readonly height: number;
   readonly source: "companion_inspect" | "frame_crop";
-  readonly clampedRect?: readonly [number, number, number, number];
+  readonly clampedRect?: RoiRect;
   /** Measured crop in the caller's coordinate space, without grid rounding. */
-  readonly actualRect?: readonly [number, number, number, number];
+  readonly actualRect?: RoiRect;
+}
+
+interface TargetReview {
+  readonly frame: LiveFrame;
+  readonly epoch: number;
+  readonly regions: { rect: RoiRect; round: number }[];
+  reminded: boolean;
+}
+
+// One prior image must show the whole requested neighborhood. A patch that
+// straddles two old crops may reveal useful context even with no new pixels.
+function containsRegion(
+  [x, y, w, h]: RoiRect,
+  [rx, ry, rw, rh]: RoiRect,
+): boolean {
+  return x <= rx && y <= ry && x + w >= rx + rw && y + h >= ry + rh;
+}
+
+// Compare *both* edges in source pixels. A measured crop may differ from
+// the requested grid box even when the two requests are byte-identical.
+function nativeReviewRect(
+  frame: LiveFrame,
+  space: ResolvedCoordinateSpace,
+  [x, y, w, h]: RoiRect,
+): RoiRect {
+  const width = frame.sourceWidth ?? frame.width;
+  const height = frame.sourceHeight ?? frame.height;
+  const sx = width / (space === "norm1000" ? 1000 : frame.width);
+  const sy = height / (space === "norm1000" ? 1000 : frame.height);
+  const left = Math.min(width - 1, Math.round(x * sx));
+  const top = Math.min(height - 1, Math.round(y * sy));
+  return [
+    left,
+    top,
+    Math.max(1, Math.round((x + w) * sx) - left),
+    Math.max(1, Math.round((y + h) * sy) - top),
+  ];
 }
 
 export type LiveRoiInspector = (params: {
@@ -143,6 +181,8 @@ export interface SlowGearReflectInput extends PointerFeedback {
   readonly postFrame?: LiveFrame;
   readonly postFrameVisionShm?: VisionShmDescriptor;
   readonly attachPostFrame?: boolean;
+  /** Present only for a single, unacted visual target. Re-check after model awaits. */
+  readonly isTargetFrameCurrent?: () => boolean;
   readonly warnings: readonly string[];
   readonly stalledBursts?: number;
   readonly maxStalledBursts?: number;
@@ -155,6 +195,7 @@ export interface SlowGearReflectOutput {
   readonly elapsedMs: number;
   readonly toolRounds: number;
   readonly usedRoiZoom?: boolean;
+  readonly repeatedRoi?: boolean;
   readonly recalledSummary?: string;
 }
 
@@ -817,7 +858,10 @@ export class SlowGear {
         ? [frameToLedgerImage(attachableFrame, input.postFrameVisionShm)]
         : [];
 
+    const focused =
+      !!attachableFrame && input.isTargetFrameCurrent?.() === true;
     const reflectText = slowReflectTurn({
+      singleTarget: focused,
       ts: startedAt,
       goal: input.goal,
       step: input.step,
@@ -847,12 +891,24 @@ export class SlowGear {
       tag: "arbiter_verdict",
     });
 
+    // Local to this reflection. The active Slow view preserves its tool images
+    // until eviction, compaction, a new observation or a change of intent.
+    let review: TargetReview | undefined =
+      focused && attachableFrame
+        ? {
+            frame: attachableFrame,
+            epoch: this.#ledger.prefixEpoch,
+            regions: [],
+            reminded: false,
+          }
+        : undefined;
     let decision = await this.#completeAndCommitDecision(
       input,
       preserveFromTurnIndex,
     );
     let toolRounds = 0;
     let usedRoiZoom = false;
+    let repeatedRoi = false;
     const recalledSnippets: string[] = [];
     const maxRounds = Math.max(0, this.#params.slowMaxToolRounds);
 
@@ -865,13 +921,32 @@ export class SlowGear {
         toolRounds += 1;
         usedRoiZoom = true;
         this.#metrics?.increment("toolRounds");
-        await this.#executeRoiZoomTool(
+        if (
+          review &&
+          (review.epoch !== this.#ledger.prefixEpoch ||
+            !input.isTargetFrameCurrent?.())
+        ) {
+          review = undefined;
+        }
+        const outcome = await this.#executeRoiZoomTool(
           roiDirective,
           attachableFrame,
           toolRounds,
           maxRounds,
           input.signal,
+          review,
         );
+        if (outcome === "repeated") {
+          repeatedRoi = true;
+          // The model has already reviewed these pixels and declined the
+          // chance to decide or request new evidence. Do not guess a click.
+          decision = {
+            taskCompleted: false,
+            shouldContinue: false,
+            nextActionPlan: "",
+          };
+          break;
+        }
         decision = await this.#completeAndCommitDecision(
           input,
           preserveFromTurnIndex,
@@ -953,6 +1028,7 @@ export class SlowGear {
       elapsedMs,
       toolRounds,
       ...(usedRoiZoom ? { usedRoiZoom: true } : {}),
+      ...(repeatedRoi ? { repeatedRoi: true } : {}),
       ...(recalledSnippets.length > 0
         ? { recalledSummary: recalledSnippets.join("\n---\n") }
         : {}),
@@ -1326,7 +1402,8 @@ export class SlowGear {
     round: number,
     maxRounds: number,
     signal: AbortSignal,
-  ): Promise<void> {
+    review?: TargetReview,
+  ): Promise<void | "repeated"> {
     const ts = this.#clock();
     const coordSpace = this.#getCoordinateSpace();
     const rect = [
@@ -1336,8 +1413,37 @@ export class SlowGear {
       directive.height,
     ] as const;
 
+    const requested = clampRoiRectToBounds({
+      rect,
+      coordinateSpace: coordSpace,
+      ...(frame ? { referenceDimensions: frame } : {}),
+    });
+    if (review) {
+      const pixels = nativeReviewRect(review.frame, coordSpace, requested);
+      const prior = review.regions.find(({ rect }) =>
+        containsRegion(rect, pixels),
+      );
+      if (prior) {
+        this.#history.recordProbe(
+          "roi_zoom",
+          `${directive.raw} -> covered by round ${String(prior.round)}`,
+          ts,
+        );
+        if (review.reminded) return "repeated";
+        review.reminded = true;
+        const text = slowToolResultTurn({
+          ts,
+          directive: directive.raw,
+          round,
+          maxRounds,
+          result: `This area is already covered by the native crop in round ${String(prior.round)}. Use it to decide now. Only request a different area if it adds context. If still uncertain, stop without guessing.`,
+        });
+        this.#ledger.appendUser(text, [], { ts, tag: "slow_tool_roi" });
+        return;
+      }
+    }
+
     let roiRes: LiveRoiZoomResult | undefined;
-    let croppedResult: CroppedJpegRegionResult | undefined;
     if (this.#inspectRoi) {
       try {
         roiRes = await this.#inspectRoi({
@@ -1364,12 +1470,12 @@ export class SlowGear {
           : {}),
       });
       if (cropped) {
-        croppedResult = cropped;
         roiRes = {
           jpeg: cropped.jpeg,
           width: cropped.width,
           height: cropped.height,
           source: "frame_crop",
+          actualRect: localRoiRect(cropped, coordSpace, frame),
           clampedRect: clampRoiRectToBounds({
             rect,
             coordinateSpace: coordSpace,
@@ -1408,21 +1514,20 @@ export class SlowGear {
       return;
     }
 
-    const [cx, cy, cw, ch] =
-      roiRes.clampedRect ??
-      clampRoiRectToBounds({
-        rect,
-        coordinateSpace: coordSpace,
-        ...(croppedResult ? { cropped: croppedResult } : {}),
-        ...(frame && frame.width > 0 && frame.height > 0
-          ? {
-              referenceDimensions: {
-                width: frame.width,
-                height: frame.height,
-              },
-            }
-          : {}),
-      });
+    const bounds = roiRes.clampedRect ?? requested;
+    const [cx, cy, cw, ch] = bounds;
+    if (review && roiRes.jpeg.byteLength > 0) {
+      const pixels = nativeReviewRect(
+        review.frame,
+        coordSpace,
+        roiRes.actualRect ?? bounds,
+      );
+      // A later native inspection can still improve a downscaled fallback.
+      if (roiRes.width >= pixels[2] && roiRes.height >= pixels[3]) {
+        review.regions.push({ rect: pixels, round });
+        review.reminded = false;
+      }
+    }
 
     this.#history.recordProbe(
       "roi_zoom",

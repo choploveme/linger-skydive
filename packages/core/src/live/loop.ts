@@ -54,6 +54,7 @@ import {
   extractRoiTargetObjective,
   formatMotionKinematicsNote,
   isRoiPointClick,
+  isSingleTargetReviewGoal,
   localRoiRect,
   type RoiRect,
   parseRoiRefinementFallback,
@@ -4386,7 +4387,7 @@ export class LiveLoop {
       }
       if (bareDoneWithoutAction) {
         slowWarnings.push(
-          "Fast gear emitted done without executing any GUI, overlay, or say action — critically verify from the screenshot whether the requested target is genuinely absent/already complete or if an action is still required.",
+          "Fast gear emitted done without executing any GUI, overlay, or say action — verify from the screenshot whether the request is satisfied or an action is still required.",
         );
       }
       if (prematureProgressDone) {
@@ -4523,8 +4524,39 @@ export class LiveLoop {
           "slow",
           this.#lastActionFinishedAt,
         );
+        // A clean first-turn stop can mean uncertainty, regardless of the
+        // wording (or language) of the Fast summary. Never shortcut execution.
+        const reviewGoal = resolveEffectiveGoal();
+        const singleTarget =
+          turnIndex === 1 &&
+          handle.kind === "task" &&
+          (bareDoneWithoutAction || gaveUpWithNoop) &&
+          !prematureProgressDone &&
+          !explicitRepeat &&
+          !stepHadPreempted &&
+          !stepHadError &&
+          !stepRes.parseErrorCount &&
+          !burstExecutedAccumulator.length &&
+          !stepRes.waitCount &&
+          !drainedNotes.length &&
+          !realtimeStreamActive &&
+          !executorIsMouseHeld &&
+          !windowHasSecureInput &&
+          slowPostFrame !== undefined &&
+          slowPostFrame === executionFrame &&
+          isSingleTargetReviewGoal(reviewGoal);
         slowRes = await this.#slowGear.reflect({
-          goal: resolveEffectiveGoal(),
+          goal: reviewGoal,
+          ...(singleTarget
+            ? {
+                isTargetFrameCurrent: () =>
+                  permitted() &&
+                  this.#getMode() === "drive" &&
+                  !this.#liveNotes.length &&
+                  this.#frames.latest() === slowPostFrame &&
+                  this.#getCoordinateSpace() === coordSpace,
+              }
+            : {}),
           step: reportedSteps(),
           maxSteps,
           executed: burstExecutedAccumulator,
@@ -4787,6 +4819,16 @@ export class LiveLoop {
       };
 
       if (reflectSignal.aborted) continue;
+      // Exhausting repeated probes is not a negative visual verdict. Do not
+      // launch quadrant rescue solely on the original unverified Fast summary.
+      if (slowRes.repeatedRoi) {
+        return {
+          steps: reportedSteps(),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+          status: "paused",
+          reason: "repeated_roi",
+        };
+      }
       if (slowRes.decision.taskCompleted || !slowRes.decision.shouldContinue) {
         if (
           !slowRes.decision.taskCompleted &&
