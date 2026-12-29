@@ -1669,6 +1669,21 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
         expect(ttsSynthesizeCalls).toBe(1);
         expect(ttsBinaryFrames.length).toBeGreaterThan(framesBeforeLocal);
       });
+
+      // Text turn also speaks aloud when spokenRepliesEnabled === true and ttsAdapter is configured,
+      // even when STT is off (`voiceMode === "off"`).
+      await host.reconfigureVoice({
+        voiceMode: "off",
+        handsFree: false,
+        ttsAdapter: localTtsAdapter,
+      });
+      const framesBeforeText = ttsBinaryFrames.length;
+      scriptedReply = 'say "text turn spoken"\ndone "done"\n';
+      await host.runTurn("check screen via text");
+      await vi.waitFor(() => {
+        expect(ttsSynthesizeCalls).toBe(2);
+        expect(ttsBinaryFrames.length).toBeGreaterThan(framesBeforeText);
+      });
     } finally {
       await host.stop("shutdown");
       xaiSocket?.destroy();

@@ -28,6 +28,7 @@ import {
   type StopSessionOrigin,
   type StuckFallbackSignal,
 } from "../host-bridge/hybrid-protocol.js";
+import { formatUserFacingErrorLabel } from "./error-display.js";
 import { ObservationStore } from "./observation-store.js";
 import {
   PREFLIGHT_CAPTURE_PREFIX,
@@ -2147,8 +2148,8 @@ export class LiveSkydiveHost extends EventEmitter {
         !this.isRunning &&
         !this.#loop.hasActiveTask &&
         this.#settings.spokenRepliesEnabled &&
-        this.#voice.voiceMode !== "off" &&
-        this.#voice.voiceMode !== "xai-live",
+        this.#voice.voiceMode !== "xai-live" &&
+        (this.#voice.voiceMode !== "off" || Boolean(this.#voice.ttsAdapter)),
       );
       this.#dispatchSay(note.summary, allowSpeak, true);
       spoke = allowSpeak;
@@ -5673,10 +5674,12 @@ export class LiveSkydiveHost extends EventEmitter {
           ) {
             this.#dispatchSay(
               replyText,
-              source === "voice" &&
-                this.#settings.spokenRepliesEnabled &&
-                this.#voice.voiceMode !== "off" &&
-                this.#voice.voiceMode !== "xai-live",
+              this.#settings.spokenRepliesEnabled &&
+                this.#voice.voiceMode !== "xai-live" &&
+                (source === "voice"
+                  ? this.#voice.voiceMode !== "off" ||
+                    Boolean(this.#voice.ttsAdapter)
+                  : Boolean(this.#voice.ttsAdapter)),
               true,
             );
           }
@@ -5855,9 +5858,12 @@ export class LiveSkydiveHost extends EventEmitter {
 
       this.#activeTurnAllowSpokenReply =
         options.allowSpokenReply ??
-        (source === "voice" &&
-          this.#voice.voiceMode !== "off" &&
-          this.#voice.voiceMode !== "xai-live");
+        (this.#voice.voiceMode !== "xai-live" &&
+          (source === "voice"
+            ? this.#voice.voiceMode !== "off" || Boolean(this.#voice.ttsAdapter)
+            : Boolean(
+                this.#settings.spokenRepliesEnabled && this.#voice.ttsAdapter,
+              )));
 
       const effectiveMode = this.#settings.mode;
       this.#hostEvents.publish({
@@ -6068,10 +6074,12 @@ export class LiveSkydiveHost extends EventEmitter {
           if (this.#server.isClientConnected && !this.#privacyHoldActive) {
             this.#dispatchSay(
               replyText,
-              source === "voice" &&
-                this.#settings.spokenRepliesEnabled &&
-                this.#voice.voiceMode !== "off" &&
-                this.#voice.voiceMode !== "xai-live",
+              this.#settings.spokenRepliesEnabled &&
+                this.#voice.voiceMode !== "xai-live" &&
+                (source === "voice"
+                  ? this.#voice.voiceMode !== "off" ||
+                    Boolean(this.#voice.ttsAdapter)
+                  : Boolean(this.#voice.ttsAdapter)),
               true,
             );
           }
@@ -6252,7 +6260,7 @@ export class LiveSkydiveHost extends EventEmitter {
       ) {
         this.#lastError = error;
         if (this.#server.isClientConnected && !this.#retiring) {
-          const label = error.length > 64 ? `${error.slice(0, 61)}...` : error;
+          const label = formatUserFacingErrorLabel(error);
           this.#server.sendJson("computer.label.updated", {
             state: "error",
             label,
@@ -8990,8 +8998,8 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#settings.spokenRepliesEnabled &&
       !this.#privacyHoldActive &&
       (progress || this.#activeTurnAllowSpokenReply) &&
-      this.#voice.voiceMode !== "off" &&
-      this.#voice.voiceMode !== "xai-live",
+      this.#voice.voiceMode !== "xai-live" &&
+      (this.#voice.voiceMode !== "off" || Boolean(this.#voice.ttsAdapter)),
     );
     if (!shouldSpeak) {
       this.#server.sendJson("say", { text: trimmed, speak: false });
@@ -9331,30 +9339,26 @@ export class LiveSkydiveHost extends EventEmitter {
   #formatVoiceErrorLabel(code: string): string {
     switch (code) {
       case "voice_hold_too_long":
-        return "Recording cancelled after two minutes. Try a shorter request.";
       case "voice_request_too_long":
-        return "Request too long. Nothing submitted. Try a shorter request.";
+        return "Recording too long";
       case "xai_missing_api_key":
-        return "Add an xAI API key in Linger Voice settings";
       case "openai_missing_api_key":
-        return "Add an OpenAI API key in Linger Voice settings";
       case "gemini_missing_api_key":
-        return "Add a Google Gemini API key in Linger Voice settings";
+      case "ptt_stt_unconfigured":
+        return "Voice not configured";
       case "xai_http_401":
       case "xai_http_403":
-        return "xAI voice key was rejected";
+        return "Invalid voice key";
       case "xai_connect_timeout":
-      case "xai_connect_failed":
       case "xai_session_timeout":
-        return "Could not reach xAI Live Voice";
+        return "Slow connection";
+      case "xai_connect_failed":
+        return "Connection failed";
       case "local_voice_sidecar_unavailable":
-        return "Local speech is unavailable. Check Voice settings.";
       case "local_voice_transcription_failed":
-        return "Local transcription failed. Check Voice settings and try again.";
-      case "ptt_stt_unconfigured":
-        return "Configure a speech provider in Voice settings";
+        return "Voice unavailable";
       default:
-        return "Voice connection error";
+        return "Voice unavailable";
     }
   }
 
