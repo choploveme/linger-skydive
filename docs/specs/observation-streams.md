@@ -96,10 +96,11 @@ its result.
 | `ax.unchanged`   | Preserve the existing scroll-only geometry proof.                                                     |
 
 Legacy peers retain frame-based AX delivery. Ordinary Fast steps wait zero
-milliseconds for AX. Fast text hints are off by default, independently of
-the executor. With `fastAxHints` enabled, hints contain only fixed state
-labels from a recent,
-complete table. A verified revision reuses its fixed labels after the timing
+milliseconds for AX. Automatic delivery keeps the original Fast hints.
+The on-demand pilot defaults to omitting them. Set `SKYDIVE_FAST_AX_HINTS`
+to `1` or `0` to override either default independently of executor lookups.
+Hosts read both flags during construction. Hints contain only fixed state
+labels from a recent, complete table. A verified revision reuses its fixed labels after the timing
 checks. A changed image can use hints if the same identified target
 was scanned across its capture time and the scan took at most 250 ms. Click
 and typing bindings retain the existing stricter checks. A step freezes the
@@ -119,7 +120,10 @@ cannot authorize a retry or erase the attempted action.
 Start the host with `SKYDIVE_AX_ON_DEMAND=1` to opt in. Both peers must
 negotiate `ax_on_demand_v1` and `ax_revision_v1` on macOS. Unset the
 variable and restart the host to restore automatic tables. Background
-operation and older peers keep the frame-driven policy.
+operation and older peers keep the frame-driven policy. Generic peers do
+not advertise the pilot. A companion must handle correlated table replies
+to opt in. Change drive mode through session settings. A host-only temporary
+override across the drive boundary returns `mode_changed` on negotiated peers.
 
 1. Keep the current approved frame as an anchor. Frames, image-only
    inspections, notifications, microphone activity and coverage timers never
@@ -137,13 +141,30 @@ operation and older peers keep the frame-driven policy.
    permitted toggle or scrollbar before and after input. Only a change bit
    enters the receipt. Keyboard input keeps its existing focus checks.
    Speculative action chains that rely on continuous AX evidence stay disabled.
-4. A separate redaction pass on the capture worker checks roles and geometry
-   before publishing standard frames. Cache coverage per PID and capture
-   filter generation. On a change of focus, window, layout or an existing
-   mask's value, refresh it independently of actionable tables. An incomplete
-   walk masks the affected window or drops the frame. This pass can add
-   latency. Verify real desktop costs and secure fields across display and
-   crop changes before expanding the pilot.
+4. Privacy checks also apply to idle and warmup frames. Standard captures,
+   crops, guardian patches, click checks and label preparation share a
+   mask snapshot and recheck its validity before use. During the pilot,
+   static secondary peeks are withheld because the active display filter
+   cannot authorize a different display. Accessibility permission loss
+   retires coverage, withholds unverified pixels and reports
+   `permissions.status`. Revocation never enables an unmasked fallback.
+5. A cache miss queues discovery on the serial AX worker and discards the
+   current sample. On success the companion requests a fresh sample.
+   Coverage is scoped to the foreground PID and filter generation. Observer
+   invalidation retires the proof immediately. Its lifetime from discovery
+   is at most two seconds with full event registration and 500 ms with
+   incomplete coverage. Cache hits never extend it. The limits are pilot
+   safeguards, separate from actionable table requests.
+6. Privacy traversal follows sheet links, inspects empty dialog fallbacks
+   and separately probes permitted focus. It reads no text or values.
+   An unreadable node gets one retry. Uncertain subtrees are masked inside
+   their nearest clipping viewport. If no safe boundary exists or the walk
+   exceeds its deadline, no image is authorized. This can reduce frame
+   availability during heavy layout changes.
+
+Retain frame-driven delivery and verification messages until permission
+revocation, multiple displays, capture recovery, resize coverage and the
+first-action latency tail have been validated on the shipping app.
 
 ### Interpreting counts
 

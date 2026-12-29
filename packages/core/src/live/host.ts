@@ -5927,6 +5927,21 @@ export class LiveSkydiveHost extends EventEmitter {
         (options.mode !== this.#settings.mode || inheritedTemporaryMode)
           ? options.mode
           : undefined;
+      // A turn override is host-local. Crossing the drive boundary would
+      // change who initiates AX requests without changing the native peer.
+      if (
+        temporaryMode &&
+        this.#negotiatedCapabilities.negotiated.includes("ax_on_demand_v1") &&
+        (temporaryMode === "drive") !== (this.#settings.mode === "drive")
+      ) {
+        return {
+          turnId: randomUUID(),
+          ok: false,
+          cancelledReason: "mode_changed",
+          records: [],
+          parseErrors: [],
+        };
+      }
       if (temporaryMode) {
         if (this.#temporaryModeOwner === undefined) {
           this.#temporaryModeRestoreTo = this.#settings.mode;
@@ -6345,12 +6360,7 @@ export class LiveSkydiveHost extends EventEmitter {
               : completedEvent.status))
           : undefined;
 
-      if (
-        !ok &&
-        error &&
-        !cancelledReason &&
-        effectiveStatus !== "paused"
-      ) {
+      if (!ok && error && !cancelledReason && effectiveStatus !== "paused") {
         this.#lastError = error;
         if (this.#server.isClientConnected && !this.#retiring) {
           const label = formatUserFacingErrorLabel(error);
@@ -6795,13 +6805,15 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#lastPointerLanding = undefined;
       this.#frameStore.resetPreflightProbe();
       this.#companionCapabilities = new Set(auth.capabilities ?? []);
-      const capabilities = DEFAULT_HOST_CAPABILITIES.filter(
-        (cap) =>
-          cap !== "ax_on_demand_v1" ||
-          (this.#targetOs === "macos" &&
-            this.#params.macosAxOnDemand &&
-            this.#companionCapabilities.has("ax_revision_v1")),
-      );
+      const capabilities = [...DEFAULT_HOST_CAPABILITIES];
+      if (
+        this.#targetOs === "macos" &&
+        this.#params.macosAxOnDemand &&
+        this.#companionCapabilities.has("ax_revision_v1") &&
+        this.#companionCapabilities.has("ax_on_demand_v1")
+      ) {
+        capabilities.push("ax_on_demand_v1");
+      }
       this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
         capabilities,
         auth.capabilities,
@@ -7103,6 +7115,7 @@ export class LiveSkydiveHost extends EventEmitter {
           (msg.type !== "ax.invalidated" &&
             !this.#acceptsCapturePart(msg.data.frame_seq, true))
         ) {
+          if (msg.type === "ax.elements") this.#executor.rejectTable(msg.data);
           return;
         }
         if (
@@ -7112,6 +7125,7 @@ export class LiveSkydiveHost extends EventEmitter {
           isProtectedBundleId(this.#composition.frontmostBundleId) ||
           this.#composition.secureInput
         ) {
+          if (msg.type === "ax.elements") this.#executor.rejectTable(msg.data);
           return;
         }
         const revisions =
@@ -7151,9 +7165,13 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#metrics.recordObservation("axLateTables");
           break;
         }
-        if (msg.data.frame_seq < (this.#frameRing.latestAx?.frame_seq ?? 0))
+        if (
+          msg.data.frame_seq < (this.#frameRing.latestAx?.frame_seq ?? 0) ||
+          (revisions && !this.#observations.recordAx(msg.data))
+        ) {
+          this.#executor.rejectTable(msg.data);
           break;
-        if (revisions && !this.#observations.recordAx(msg.data)) break;
+        }
         this.#metrics.recordObservation("axScans");
         const sanitizedAx = this.#frameRing.setAxElements(msg.data);
         this.#executor.onAxElements(sanitizedAx);

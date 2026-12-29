@@ -1387,10 +1387,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var streamEpoch: UInt64 = 0
     private var pendingPeek: (id: CGDirectDisplayID, request: String)?
     private var peekCursorDisplay: CGDirectDisplayID?
-    var secureRectsProvider: (@Sendable () -> [CGRect])?
-    // Called only after privacy preflight, off the main thread and outside
-    // capture locks. The returned fence must still be valid after encoding.
-    var prepareSecureRects: (@Sendable (pid_t, AXWindowAccess) -> (@Sendable () -> Bool)?)?
+    struct Redaction: Sendable {
+        let fields: [CGRect]
+        let valid: @Sendable () -> Bool
+    }
+    var prepareSecureRects: (@Sendable (pid_t?, AXWindowAccess, Bool) -> Redaction?)?
+
+    // A missing proof is distinct from an empty set of sensitive rectangles.
+    // Call outside stateLock. Never let an optional provider turn a denial
+    // into an unmasked capture.
+    private func redaction(for pid: pid_t?, secondary: Bool = false) -> Redaction? {
+        guard let prepareSecureRects else { return Redaction(fields: [], valid: { true }) }
+        return prepareSecureRects(pid, currentWindowAccess, secondary)
+    }
     private var latestCGImage: CGImage?
     private var labelAnchor: LabelAnchor?
     private var preparationID: UUID?
@@ -2155,7 +2164,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     func guardianPatches(_ points: [CGPoint], pid: pid_t, frameGen: UInt64) -> [GuardianPatch]? {
         guard !Thread.isMainThread, pid > 0, frameGen > 0, (1...2).contains(points.count),
               points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }),
-              let secureRectsProvider, let excludedOverlayRectsProvider else { return nil }
+              let excludedOverlayRectsProvider, let masks = redaction(for: pid) else { return nil }
         var deadline = DispatchTime.now() + .milliseconds(250)
         let requestedAt = SkydiveProtocolConstants.monotonicNowMs()
         let epoch = approvalEpoch
@@ -2177,7 +2186,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         guard let (stream, filter, display, target) = active(),
               Double(filter.pointPixelScale) == display.scale else { return nil }
         func currentTargets() -> GuardianPatch.Capture? {
-            guard DispatchTime.now() < deadline, AXIsProcessTrusted(), PermissionsManager.cachedScreenCaptureAccess(),
+            guard masks.valid(), DispatchTime.now() < deadline, AXIsProcessTrusted(), PermissionsManager.cachedScreenCaptureAccess(),
                   CGDisplayIsActive(display.displayID) != 0, CGDisplayBounds(display.displayID) == display.displayRect,
                   points.allSatisfy({ displayIDForPoint($0) == display.displayID }) else { return nil }
             guard let front = guardianWindows(pid: pid, bundle: target.bundleID, points: points, deadline: deadline),
@@ -2186,7 +2195,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                                                           kCGNullWindowID) as? [[String: Any]],
                   let capture = GuardianPatch.Capture(points: points, pid: pid, display: display,
                                                      access: target.windowAccess, windows: windows,
-                                                     secure: secureRectsProvider(), overlays: excludedOverlayRectsProvider(),
+                                                     secure: masks.fields, overlays: excludedOverlayRectsProvider(),
                                                      passThroughPanels: front.panels, hitWindows: front.hits,
                                                      dockPID: front.dockPID, notificationPID: front.notificationPID),
                   let (liveStream, liveFilter, liveDisplay, liveTarget) = active(),
@@ -2268,6 +2277,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let width = diffDetector.gridWidth, height = diffDetector.gridHeight
         // On a 4 fps stream the one-shot callback can take longer than 120 ms.
         // Bound it to one frame period. A timeout still rejects the click.
+        guard let masks = redaction(for: pid) else { return .unavailable }
         let read = beginBeforeDownStill(filter: filter, config: config, deadline: .now() + .milliseconds(250)) {
             [weak self] pixels, _ -> ([UInt8], LabelFingerprint?)? in
             guard let grid = FrameChangeDetector.sampleBGRA(pixels, gridWidth: width, gridHeight: height) else { return nil }
@@ -2276,7 +2286,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 // Use the same cursor-free, redacted crop as the read. No OCR,
                 // JPEG, frame publication or extra retained image on this path.
                 guard let self, let raw = self.frameImage(pixels),
-                      let image = CaptureRedaction.masking(raw, in: rect, fields: self.secureRectsProvider?() ?? []) else { return nil }
+                      let image = CaptureRedaction.masking(raw, in: rect, fields: masks.fields) else { return nil }
                 key = LabelFingerprint(image, displayID: displayID, pid: pid, display: rect, area: area)
             } else {
                 key = nil
@@ -2285,7 +2295,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
         let result = read()
         guard !result.timedOut else { return .timeout }
-        guard let (grid, key) = result.value else { return .unavailable }
+        guard masks.valid(), let (grid, key) = result.value else { return .unavailable }
         guard AXIsProcessTrusted(), PermissionsManager.cachedScreenCaptureAccess() else { return .permission }
         let current = readFrontmostAndCursor()
         guard current.pid == pid, captureAllowed(frontBundle: current.bundleID) else { return .context }
@@ -2495,7 +2505,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
               checkBackgroundWindow() else { return nil }
         let (img, snap, source, epoch) = stateLock.withLock { (latestCGImage, latestSnapshot, stream, streamEpoch) }
         guard let original = img, let snap, let source, snap.displayRect.width > 0, snap.displayRect.height > 0,
-              let img = CaptureRedaction.masking(original, in: snap.displayRect, fields: secureRectsProvider?() ?? []) else {
+              let masks = redaction(for: readFrontmostAndCursor().pid),
+              let img = CaptureRedaction.masking(original, in: snap.displayRect, fields: masks.fields) else {
             return nil
         }
         let imgW = CGFloat(img.width)
@@ -2519,7 +2530,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             kCGImageDestinationLossyCompressionQuality: quality,
         ]
         CGImageDestinationAddImage(dest, cropped, options as CFDictionary)
-        guard CGImageDestinationFinalize(dest),
+        guard CGImageDestinationFinalize(dest), masks.valid(),
               stateLock.withLock({ stream === source && snapshotSource != nil && latestSnapshot != nil && streamEpoch == epoch }),
               captureAllowed(frontBundle: readFrontmostAndCursor().bundleID) else {
             return nil
@@ -3264,12 +3275,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                       let pixels = CMSampleBufferGetImageBuffer(buffer),
                       self.stateLock.withLock({ self.snapshotSource?.filter === filter && (frameSeq == 0 || self.frameSeq == frameSeq) }),
                       self.captureAllowed(frontBundle: self.readFrontmostAndCursor().bundleID),
+                      let masks = self.redaction(for: self.readFrontmostAndCursor().pid),
                       let raw = self.frameImage(pixels),
-                      let image = CaptureRedaction.masking(raw, in: clamped, fields: self.secureRectsProvider?() ?? []),
+                      let image = CaptureRedaction.masking(raw, in: clamped, fields: masks.fields),
                       let jpeg = Self.encodeJPEG(cgImage: image, quality: Self.roiJpegQuality),
                       jpeg.count <= SkydiveProtocolConstants.maxScreenFrameBytes else { return }
                 let frontAfter = self.readFrontmostAndCursor()
-                guard self.captureAllowed(frontBundle: frontAfter.bundleID), PermissionsManager.cachedScreenCaptureAccess() else { return }
+                guard masks.valid(), self.captureAllowed(frontBundle: frontAfter.bundleID), PermissionsManager.cachedScreenCaptureAccess() else { return }
                 let rectArr = [Double(clamped.origin.x), Double(clamped.origin.y), Double(clamped.width), Double(clamped.height)]
                 _ = self.publishROIUnderGenerationFence(capturedGeneration: capturedPowerGen, epoch: epoch) {
                     guard self.stateLock.withLock({
@@ -3525,12 +3537,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     let frontAfter = self.readFrontmostAndCursor()
                     guard PermissionsManager.cachedScreenCaptureAccess(),
                           self.captureAllowed(frontBundle: frontAfter.bundleID),
+                          let masks = self.redaction(for: frontAfter.pid, secondary: true),
                           let redacted = CaptureRedaction.masking(
                               cgImage,
                               in: targetDisplayFrame,
-                              fields: self.secureRectsProvider?() ?? []
+                              fields: masks.fields
                           ),
-                          let jpeg = Self.encodeJPEG(cgImage: redacted, quality: Self.jpegQuality(tier)),
+                          let jpeg = Self.encodeJPEG(cgImage: redacted, quality: Self.jpegQuality(tier)), masks.valid(),
                           jpeg.count <= SkydiveProtocolConstants.maxScreenFrameBytes else { return }
 
                     let scale = self.displayBackingScale(displayID: targetDisplayID)
@@ -4186,9 +4199,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                           guard self.preparationID == ticket, self.stream === stream,
                                 self.latestTarget?.pid == pid else { return nil }
                           return self.latestSnapshot?.displayRect
-                      }), let raw = self.frameImage(pixels),
-                      let image = CaptureRedaction.masking(raw, in: rect, fields: self.secureRectsProvider?() ?? []) else { return }
-                self.prepareLabels(ticket, image: image, displayID: display.displayID, pid: pid, display: rect, area: area)
+                      }), let masks = self.redaction(for: pid),
+                      let raw = self.frameImage(pixels),
+                      let image = CaptureRedaction.masking(raw, in: rect, fields: masks.fields) else { return }
+                self.prepareLabels(ticket, image: image, displayID: display.displayID, pid: pid, display: rect, area: area, masks: masks)
                 return
             }
             guard let self else {
@@ -4215,8 +4229,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     private func prepareLabels(_ ticket: UUID, image: CGImage, displayID: CGDirectDisplayID,
-                               pid: pid_t, display: CGRect, area: CGRect) {
+                               pid: pid_t, display: CGRect, area: CGRect, masks: Redaction) {
         func stillAllowed() -> Bool {
+            guard masks.valid() else { return false }
             let front = readFrontmostAndCursor()
             guard front.pid == pid, PermissionsManager.cachedScreenCaptureAccess(),
                   case .allowed = privacyPolicy.evaluate(frontmostBundleID: front.bundleID) else { return false }
@@ -4549,16 +4564,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         #if SKYDIVE_VOICE_LAB
         let rasterStarted = SkydiveProtocolConstants.monotonicNowMs()
         #endif
-        var maskFence: (@Sendable () -> Bool)?
-        if let pid = frontInfo.pid, let prepareSecureRects,
-           let access = stateLock.withLock({ captureMode == .drive ? snapshotSource?.windowAccess : nil }) {
-            guard let fence = prepareSecureRects(pid, access) else { return }
-            maskFence = fence
-        }
+        guard let masks = redaction(for: frontInfo.pid) else { return }
         let quality = Self.jpegQuality(tier)
         guard let original = frameImage(pixelBuffer),
               let rawImage = CaptureRedaction.masking(original, in: displayRect,
-                                                       fields: secureRectsProvider?() ?? []) else { return }
+                                                       fields: masks.fields) else { return }
 
         // B1: Optional one-shot in-memory red crosshair on post-action VLM JPEG copy
         // (never shown on desktop, never baked into `latestCGImage` used by OCR/inspect).
@@ -4633,7 +4643,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             guard front.pid == frontInfo.pid, captureAllowed(frontBundle: front.bundleID),
                   PermissionsManager.cachedScreenCaptureAccess() else { return }
         }
-        guard maskFence?() != false else { return }
+        guard masks.valid() else { return }
         guard privacyPolicy.evaluate(frontmostBundleID: frontInfo.bundleID) == .allowed else {
             _ = captureAllowed(frontBundle: frontInfo.bundleID)
             return

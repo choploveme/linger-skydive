@@ -11,6 +11,7 @@
  * - Privacy -> blocks `type` while `secure_input` is active without pausing other operations.
  */
 
+import { DemandAxCoordinator } from "./demand-ax.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -1341,19 +1342,14 @@ export class CompanionExecutor implements LiveExecutor {
     { pid: number; current: (frame: LiveFrame | undefined) => boolean }
   >();
 
-  #tableRequest?: { id: string; frame: MediaFrameMetaData; finish: () => void };
+  readonly #demand = new DemandAxCoordinator();
 
   expectsTable(table: AxElementsData) {
-    const pending = this.#tableRequest;
-    return (
-      pending !== undefined &&
-      pending.frame === this.#latestMeta &&
-      pending.id === table.request_id &&
-      pending.frame.seq === table.frame_seq &&
-      pending.frame.capture_pid === table.target_pid &&
-      (pending.frame.capture_bundle_id ?? pending.frame.frontmost_bundle_id) ===
-        table.target_bundle_id
-    );
+    return this.#demand.matches(table, this.#latestMeta);
+  }
+
+  rejectTable(table: AxElementsData) {
+    if (this.expectsTable(table)) this.#demand.cancel();
   }
 
   // Only a whole-utterance local shortcut needs structural discovery before
@@ -1388,33 +1384,14 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestAx?.frame_seq === meta.seq
     )
       return;
-    if (this.#tableRequest) return;
-    const id = this.#randomId();
-    // Arm before sending: the in-memory companion can answer synchronously.
-    // Never let a late result become the next command's evidence.
-    return new Promise<void>((resolve) => {
-      const finish = () => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", finish);
-        if (this.#tableRequest?.finish === finish)
-          this.#tableRequest = undefined;
-        resolve();
-      };
-      const timer = setTimeout(finish, 80);
-      timer.unref?.();
-      signal.addEventListener("abort", finish, { once: true });
-      this.#tableRequest = { id, frame: meta, finish };
-      if (
-        !this.#transport.sendJson("computer.inspect.request", {
-          request_id: id,
-          tier: "standard",
-          ax_frame_seq: meta.seq,
-        })
-      ) {
-        finish();
-        return;
-      }
-      this.#onAxObservation?.("axTableRequests");
+    return this.#demand.request(meta, signal, this.#randomId, (id) => {
+      const sent = this.#transport.sendJson("computer.inspect.request", {
+        request_id: id,
+        tier: "standard",
+        ax_frame_seq: meta.seq,
+      });
+      if (sent) this.#onAxObservation?.("axTableRequests");
+      return sent;
     });
   }
 
@@ -1676,7 +1653,7 @@ export class CompanionExecutor implements LiveExecutor {
     }
     if (this.#scrollMeta && !sameScrollSurface(this.#scrollMeta, meta))
       this.#scrollMeta = undefined;
-    this.#tableRequest?.finish();
+    this.#demand.cancel();
     // Retain the original basis only for a possible safety veto. Never map
     // the old table onto a fresh (even pixel-identical) companion sequence.
     if (this.#onDemandAx()) this.invalidateAx();
@@ -1714,7 +1691,7 @@ export class CompanionExecutor implements LiveExecutor {
 
   onAxElements(ax: AxElementsData): void {
     if (this.#onDemandAx() && !this.expectsTable(ax)) return;
-    this.#tableRequest?.finish();
+    this.#demand.cancel();
     this.#controlBinding = undefined;
     if (isProtectedBundleId(ax.target_bundle_id)) return;
     const sanitized = sanitizeAxElements(ax);
@@ -2497,7 +2474,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   invalidateAx(): void {
-    this.#tableRequest?.finish();
+    this.#demand.cancel();
     this.#controlBinding = undefined;
     this.#latestAx = undefined;
     this.#verifiedAxFrameSeq = undefined;
@@ -5692,7 +5669,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   #flushAllMetaAndAxWaiters(): void {
-    this.#tableRequest?.finish();
+    this.#demand.cancel();
     for (const waiter of this.#frameMetaWaiters) {
       clearTimeout(waiter.timer);
       waiter.cleanupAbort();

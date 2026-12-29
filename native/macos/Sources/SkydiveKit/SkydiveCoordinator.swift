@@ -489,6 +489,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         stopMicIfNeeded(commit: false)
         captureManager.stop()
         axObserverMonitor.stop()
+        axPrivacy.reset()
         axActivity.report()
         stateLock.withLock {
             axObservations.reset()
@@ -612,6 +613,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.captureManager.stop()
                 self.axObserverMonitor.detachObserver()
                 self.stateLock.withLock { self.axObservations.reset() }
+                self.axPrivacy.reset()
                 self.axBuilder.clearTables()
                 let builderToRestore = self.axBuilder
                 let exitAfterRestore = self.shouldExitOnStop
@@ -638,24 +640,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
         }
 
-        captureManager.secureRectsProvider = { [weak self] in
-            guard let self else { return [] }
-            return self.axBuilder.visibleSecureRects() + self.axPrivacy.rectangles
-        }
-        captureManager.prepareSecureRects = { [weak self] pid, access in
-            guard let self else { return nil }
-            guard self.stateLock.withLock({ self.axDemandLocked.active && self.shouldObserveAXLocked() }),
-                  pid != getpid() else { return { true } }
-            guard AXIsProcessTrusted(), access.allowsProcess(pid) else { return nil }
-            guard let token = self.axPrivacy.refresh(pid: pid, access: access, discover: {
-                self.axActivity.record { $0.privacyPasses += 1 }
-                return self.axBuilder.discoverSecureRects(pid: pid, access: access)
-            }) else { return nil }
-            return { [weak self] in
-                guard let self else { return false }
-                return AXIsProcessTrusted() &&
-                    self.axPrivacy.valid(token, pid: pid, access: self.captureManager.currentWindowAccess)
-            }
+        captureManager.prepareSecureRects = { [weak self] pid, access, secondary in
+            self?.captureRedaction(pid: pid, access: access, secondary: secondary)
         }
         captureManager.onDisplayInvalidated = { [weak self] in
             // Do not wait for a new JPEG. A detached display may never
@@ -665,6 +651,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.commandExecutor.recordInterruption()
             _ = self.cancelSettlerAndCorrelation()
             self.stateLock.withLock { self.axObservations.reset() }
+            self.axPrivacy.reset()
             self.axBuilder.clearTables()
             self.cancelPendingConfirmIfAny()
             self.commandExecutor.clickPacing.finish(tab: false)
@@ -2234,6 +2221,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if previous != app.processIdentifier {
             if previous != nil {
                 commandExecutor.recordInterruption()
+                axPrivacy.reset()
                 axBuilder.clearTables()
             }
             retireSpeechForTargetChange()
@@ -2292,7 +2280,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             return true
         }()
 
-        axPrivacy.invalidate()
+        axPrivacy.reset()
         axBuilder.clearTables()
         axBuilder.forceNextKeyframe()
         captureManager.retainPlanningFrame(nil)
@@ -2528,7 +2516,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                    command.element == nil, command.verb == "click" || command.verb == "scroll",
                    let pid = verification?.pid, payload.inputCapturePID.map({ $0 == pid }) ?? true,
                    self.stateLock.withLock({ self.axDemandLocked.active && !self.voicePrivacy.blocked }),
-                   !PrivacyPolicy.desktopUnavailable() {
+                   !IsSecureEventInputEnabled(), !PrivacyPolicy.desktopUnavailable(),
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
                     self.axActivity.record { $0.localChecks += 1 }
                     probe = AXControlProbe.arm(command, pid: pid, builder: self.axBuilder)
                 }
@@ -2774,6 +2763,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if reason == "secure_input" || reason == "protected_app" { suppressMicForPrivacy() }
         stateLock.withLock { axObservations.reset() }
         interruptAndNotify(reason: reason)
+        axPrivacy.reset()
         axBuilder.clearTables()
         cancelPendingConfirmIfAny()
     }
@@ -2781,10 +2771,70 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private func updateVideoPause(_ reason: ComposerCaptureGate.Reason, active: Bool) {
         guard captureManager.setComposerPause(reason, active: active) else { return }
         stateLock.withLock { axObservations.reset() }
+        axPrivacy.reset()
         axBuilder.clearTables()
         if !captureManager.composerPaused {
             axBuilder.forceNextKeyframe()
             captureManager.requestWarmupFrame()
+        }
+    }
+
+    /// Coverage is a prerequisite of every drive image, including warmup,
+    /// independent of turn state or whether a microphone is streaming.
+    private func captureRedaction(pid: pid_t?, access: AXWindowAccess,
+                                  secondary: Bool) -> ScreenCaptureManager.Redaction? {
+        guard stateLock.withLock({ axDemandLocked.active }) else {
+            return .init(fields: axBuilder.visibleSecureRects(), valid: { [weak self] in
+                guard let self else { return false }
+                return !self.stateLock.withLock { self.axDemandLocked.active }
+            })
+        }
+        let trusted = AXIsProcessTrusted()
+        if axPrivacy.permissionChanged(trusted: trusted) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.socketClient.sendText(type: "permissions.status",
+                    data: self.permissionsManager.currentStatus().toJSONObject())
+            }
+        }
+        // A different display has its own filter. The active display's
+        // permission proof cannot authorize a static secondary peek.
+        guard trusted, !secondary, let pid, pid != getpid(), access.allowsProcess(pid),
+              !IsSecureEventInputEnabled(), stateLock.withLock({ isStarted && !voicePrivacy.blocked })
+        else { return nil }
+        let complete = axObserverMonitor.privacyCoverageComplete(for: pid)
+        switch axPrivacy.lookup(pid: pid, access: access, complete: complete) {
+        case .pending: return nil
+        case .ready(let snapshot):
+            return .init(fields: snapshot.rectangles, valid: { [weak self] in
+                guard let self, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+                      self.stateLock.withLock({ self.isStarted && self.axDemandLocked.active && !self.voicePrivacy.blocked }),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+                return self.axPrivacy.valid(snapshot, access: self.captureManager.currentWindowAccess)
+            })
+        case .start(let ticket):
+            // Coalesce notifications before the first IPC. Never hold a capture
+            // buffer while waiting, and always re-sample pixels after discovery.
+            axQueue.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+                guard let self else { return }
+                let current = {
+                    self.axPrivacy.isCurrent(ticket) &&
+                    self.captureManager.currentWindowAccess == access &&
+                    self.stateLock.withLock { self.isStarted && self.axDemandLocked.active && !self.voicePrivacy.blocked }
+                }
+                var fields: [CGRect]?
+                if current(), AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                    self.axActivity.record { $0.privacyPasses += 1 }
+                    fields = self.axBuilder.discoverSecureRects(pid: pid, access: access, current: current)
+                }
+                let retry = self.axPrivacy.finish(ticket, rectangles: fields,
+                    complete: complete && self.axObserverMonitor.privacyCoverageComplete(for: pid))
+                if retry && self.stateLock.withLock({ self.isStarted && self.axDemandLocked.active }) {
+                    self.captureManager.requestWarmupFrame()
+                }
+            }
+            return nil
         }
     }
 
@@ -3120,7 +3170,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             return
         }
         // A rejected structural request is not a request for another image.
-        if payload.axFrameSeq != nil && stateLock.withLock({ axDemandLocked.active }) { return }
+        if payload.axFrameSeq != nil && stateLock.withLock({ supportsAXDemand && supportsAXRevision }) { return }
         let rect: CGRect?
         if let arr = payload.rect, arr.count >= 4 {
             rect = CGRect(x: arr[0], y: arr[1], width: arr[2], height: arr[3])
@@ -3167,11 +3217,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             return true
         }
         guard changed else { return }
-        axPrivacy.invalidate()
         retireSpeechForTargetChange()
         cancelPendingConfirmIfAny()
         releaseHeldInputsAtTurnBoundary()
         overlayController.clearInk()
+        axPrivacy.reset()
         axBuilder.clearTables()
         if mode != .background || !bindFrontmost(NSWorkspace.shared.frontmostApplication) {
             captureManager.setCaptureTarget(mode: mode, bundleID: nil, pid: nil)

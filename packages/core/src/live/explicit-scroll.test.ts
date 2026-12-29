@@ -52,7 +52,7 @@ function harness(
     alsoAmend?: boolean;
     screen?: boolean;
     privacy?: boolean;
-    demand?: "full" | "no-post";
+    demand?: "full" | "no-post" | "smooth";
     beforeInput?:
       | "lease"
       | "mode"
@@ -204,6 +204,20 @@ function harness(
     });
   }
   const first = present(1);
+  if (options.demand === "smooth") {
+    // The first settled frame already arrived with the command receipt,
+    // so the loop can skip waitFresh. Advance after reading that snapshot.
+    const latest = frames.latest.bind(frames);
+    frames.latest = () => {
+      const snapshot = latest();
+      if (snapshot?.companionSeq === 2) {
+        frames.latest = latest;
+        now += 8;
+        present(3);
+      }
+      return snapshot;
+    };
+  }
   const loop = new LiveLoop({
     os: "macos",
     frames,
@@ -261,6 +275,17 @@ function harness(
 }
 
 describe("explicit wheel gesture", () => {
+  it("binds smooth scroll evidence to the newest post-action frame", async () => {
+    const h = harness({ demand: "smooth" });
+    try {
+      const result = await h.loop.submitTask("scroll down", "voice");
+      expect(h.lookups).toEqual([1, 3]);
+      expect(h.sent).toHaveLength(1);
+      expect(result.status).toBe("completed");
+    } finally {
+      await h.close();
+    }
+  });
   it.each(["full", "no-post"] as const)(
     "needs independent post-scroll evidence in demand mode (%s)",
     async (demand) => {

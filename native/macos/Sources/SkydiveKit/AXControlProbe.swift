@@ -52,14 +52,27 @@ struct AXControlProbe {
             if scrolling ? (kind == "AXScrollArea" || kind == "AXWebArea")
                          : (kind == "AXCheckBox" || kind == "AXRadioButton" || kind == "AXSwitch") {
                 guard let window = element(item, kAXWindowAttribute), permitted(window) else { return nil }
+                let control: AXUIElement
+                if scrolling {
+                    guard let child = element(item, bar) else {
+                        // A web area or nested scroller can delegate this axis
+                        // to a parent. Resolve a single target for both reads.
+                        guard let parent = element(item, kAXParentAttribute) else { return nil }
+                        node = parent
+                        continue
+                    }
+                    guard role(child) == "AXScrollBar" else { return nil }
+                    control = child
+                } else {
+                    control = item
+                }
                 func read() -> Double? {
                     guard role(item) == kind,
                           let current = element(item, kAXWindowAttribute), CFEqual(current, window),
                           permitted(current) else { return nil }
-                    var control = item
                     if scrolling {
-                        guard let child = element(item, bar), role(child) == "AXScrollBar" else { return nil }
-                        control = child
+                        guard let child = element(item, bar), CFEqual(control, child),
+                              role(control) == "AXScrollBar" else { return nil }
                     }
                     // No editor, text, selection or label can enter this path.
                     var raw: CFTypeRef?
@@ -68,8 +81,10 @@ struct AXControlProbe {
                           builder.currentWindowAccess == access else { return nil }
                     return number.doubleValue
                 }
-                guard let initial = read() else { return nil }
-                return Self(target: item, changed: { read().map { $0 != initial } })
+                if let initial = read() {
+                    return Self(target: control, changed: { read().map { $0 != initial } })
+                }
+                guard scrolling, permitted(item) else { return nil }
             }
             if !scrolling && !["AXStaticText", "AXImage", "AXGroup"].contains(kind) { break }
             guard let parent = element(item, kAXParentAttribute) else { break }

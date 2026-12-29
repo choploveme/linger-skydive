@@ -51,45 +51,118 @@ final class AXActivity: @unchecked Sendable {
     }
 }
 
-/// Privacy coverage is independent of the actionable table and survives
-/// action/plan eviction. Never hold the state lock across an AX round trip.
+/// Only a committed discovery for the current capture filter can authorize
+/// pixels. A miss schedules work on the serial AX lane, never in JPEG encoding.
 final class AXPrivacyCoverage: @unchecked Sendable {
+    struct Ticket: Equatable, Sendable {
+        let pid: pid_t
+        let generation: UUID
+        let revision: UInt64
+    }
+    struct Snapshot: Sendable {
+        let ticket: Ticket
+        let rectangles: [CGRect]
+        let checkedAt: TimeInterval
+        let lifetime: TimeInterval
+    }
+    enum Lookup {
+        case ready(Snapshot)
+        case start(Ticket)
+        case pending
+    }
+
     private let lock = NSLock()
     private var revision: UInt64 = 0
-    private var current: (pid: pid_t, generation: UUID)?
-    private var masks: [pid_t: [CGRect]] = [:]
+    private var current: Snapshot?
+    private var inFlight: Ticket?
+    private var permissionDenied = false
+    private var retryAfter: TimeInterval = 0
 
-    var rectangles: [CGRect] { lock.withLock { masks.values.flatMap { $0 } } }
+    private func clearLocked() {
+        revision &+= 1
+        current = nil
+        inFlight = nil
+        retryAfter = 0
+    }
+
+    func reset() {
+        lock.withLock {
+            clearLocked()
+            permissionDenied = false
+        }
+    }
+
+    /// Notify once per permission edge, including recovery.
+    func permissionChanged(trusted: Bool) -> Bool {
+        lock.withLock {
+            let denied = !trusted
+            guard permissionDenied != denied else { return false }
+            permissionDenied = denied
+            clearLocked()
+            return true
+        }
+    }
 
     func invalidate(pid: pid_t? = nil, valueOnly: Bool = false) {
         lock.withLock {
-            if let pid, let current, current.pid != pid { return }
-            if valueOnly, let current, masks[current.pid]?.isEmpty == true { return }
+            if let pid, pid != (current?.ticket.pid ?? inFlight?.pid) { return }
+            if valueOnly, current?.rectangles.isEmpty == true { return }
+            // Retire the fence immediately. Keep the slot until the worker
+            // acknowledges cancellation, coalescing bursts during live resize.
             current = nil
             revision &+= 1
         }
     }
 
-    func refresh(pid: pid_t, access: AXWindowAccess, discover: () -> [CGRect]?) -> UInt64? {
-        let (token, known) = lock.withLock {
-            if current?.pid == pid && current?.generation == access.generation { return (revision, true) }
-            // A switch also retires the former PID's fence. While checking the
-            // new window, an event for either PID must cancel this discovery.
+    func lookup(pid: pid_t, access: AXWindowAccess, complete: Bool,
+                now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Lookup {
+        lock.withLock {
+            guard !permissionDenied, access.allowsProcess(pid) else { return .pending }
+            let lifetime = complete ? 2.0 : 0.5
+            if let current, current.ticket.pid == pid, current.ticket.generation == access.generation,
+               now - current.checkedAt < min(current.lifetime, lifetime) {
+                return .ready(current)
+            }
             current = nil
+            if let inFlight {
+                if inFlight.pid != pid || inFlight.generation != access.generation { revision &+= 1 }
+                return .pending
+            }
+            guard now >= retryAfter else { return .pending }
             revision &+= 1
-            return (revision, false)
-        }
-        if known { return token }
-        guard let next = discover() else { return nil }
-        return lock.withLock {
-            guard token == revision else { return nil }
-            masks[pid] = next
-            current = (pid, access.generation)
-            return revision
+            let ticket = Ticket(pid: pid, generation: access.generation, revision: revision)
+            inFlight = ticket
+            return .start(ticket)
         }
     }
 
-    func valid(_ token: UInt64, pid: pid_t, access: AXWindowAccess) -> Bool {
-        lock.withLock { revision == token && current?.pid == pid && current?.generation == access.generation }
+    func isCurrent(_ ticket: Ticket) -> Bool {
+        lock.withLock { inFlight == ticket && revision == ticket.revision }
+    }
+
+    /// Return true only when a new sample should be requested. A permanent
+    /// AX failure cannot create a tight retry loop.
+    func finish(_ ticket: Ticket, rectangles: [CGRect]?, complete: Bool,
+                now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.withLock {
+            guard inFlight == ticket else { return false }
+            inFlight = nil
+            guard ticket.revision == revision else { return true }
+            guard let rectangles else {
+                retryAfter = now + 0.25
+                return false
+            }
+            current = Snapshot(ticket: ticket, rectangles: rectangles, checkedAt: now,
+                               lifetime: complete ? 2.0 : 0.5)
+            return true
+        }
+    }
+
+    func valid(_ snapshot: Snapshot, access: AXWindowAccess,
+               now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.withLock {
+            current?.ticket == snapshot.ticket && access.generation == snapshot.ticket.generation &&
+                now - snapshot.checkedAt < snapshot.lifetime
+        }
     }
 }

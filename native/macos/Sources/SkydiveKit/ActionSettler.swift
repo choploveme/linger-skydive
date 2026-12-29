@@ -65,9 +65,17 @@ public final class AXObserverMonitor: @unchecked Sendable {
         kAXCreatedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification,
     ]
     private var registered = 0
+    private var geometryRegistered = 0
 
     func coverageComplete(for pid: pid_t) -> Bool {
         lock.withLock { currentPID == pid && registered == Self.trackedNotifications.count }
+    }
+
+    func privacyCoverageComplete(for pid: pid_t) -> Bool {
+        lock.withLock {
+            currentPID == pid && registered == Self.trackedNotifications.count &&
+                geometryRegistered == Self.geometryNotifications.count
+        }
     }
 
     public static let trackedNotifications: [(CFString, ObservedAXEventKind)] = [
@@ -216,9 +224,9 @@ public final class AXObserverMonitor: @unchecked Sendable {
         let refcon = Unmanaged.passRetained(box).toOpaque()
         let appElement = AXUIElementCreateApplication(pid)
 
-        for name in Self.geometryNotifications {
-            _ = AXObserverAddNotification(obs, appElement, name as CFString, refcon)
-        }
+        let geometryCount = Self.geometryNotifications.filter { name in
+            AXObserverAddNotification(obs, appElement, name as CFString, refcon) == .success
+        }.count
         let count = Self.trackedNotifications.filter { notification, _ in
             AXObserverAddNotification(obs, appElement, notification, refcon) == .success
         }.count
@@ -229,6 +237,7 @@ public final class AXObserverMonitor: @unchecked Sendable {
         lock.withLock {
             currentPID = pid
             registered = count
+            geometryRegistered = geometryCount
             observer = obs
             observerSource = source
             contextBox = box
@@ -243,6 +252,8 @@ public final class AXObserverMonitor: @unchecked Sendable {
             observerSource = nil
             contextBox = nil
             currentPID = 0
+            registered = 0
+            geometryRegistered = 0
             return tuple
         }
 

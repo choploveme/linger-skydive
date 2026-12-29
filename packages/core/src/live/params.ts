@@ -127,9 +127,9 @@ export interface LiveParams {
 }
 
 export const LIVE_PARAMS: LiveParams = Object.freeze({
-  fastAxHints: false,
+  fastAxHints: true,
   // Roll out only to pilots until native redaction and IPC cost are verified.
-  macosAxOnDemand: process.env.SKYDIVE_AX_ON_DEMAND === "1",
+  macosAxOnDemand: false,
   fastMaxTokens: T.actionMaxTokens,
   fastTemperature: T.fastTemperature,
   slowMaxTokens: T.reflectMaxTokens,
@@ -219,12 +219,18 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   receiptTimeoutMs: T.receiptTimeoutMs,
 });
 
-/** Test-only helper: merge overrides onto the frozen constants. */
+/** Read rollout flags at construction. Existing sessions keep their policy. */
 export function resolveLiveParams(overrides?: Partial<LiveParams>): LiveParams {
-  if (!overrides) return LIVE_PARAMS;
-  const defined = Object.entries(overrides).filter(([, v]) => v !== undefined);
+  const defined = Object.entries(overrides ?? {}).filter(
+    ([, v]) => v !== undefined,
+  );
+  const macosAxOnDemand =
+    overrides?.macosAxOnDemand ?? process.env.SKYDIVE_AX_ON_DEMAND === "1";
+  const hints = process.env.SKYDIVE_FAST_AX_HINTS;
   return Object.freeze({
     ...LIVE_PARAMS,
+    macosAxOnDemand,
+    fastAxHints: hints === "1" || (hints !== "0" && !macosAxOnDemand),
     ...(Object.fromEntries(defined) as Partial<LiveParams>),
   });
 }

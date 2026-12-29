@@ -1,3 +1,9 @@
+import {
+  DEFAULT_HOST_CAPABILITIES,
+  DEFAULT_COMPANION_CAPABILITIES,
+} from "../protocol/contracts.js";
+import { resolveLiveParams } from "./params.js";
+import { DemandAxCoordinator } from "./demand-ax.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { computeFrameBlobKey } from "../models/frame-dedup.js";
 import { validateCompanionMessage } from "../protocol/codec.js";
@@ -262,7 +268,7 @@ describe("admitted observations", () => {
       let current = first;
       const loop = new LiveLoop({
         clock: () => 1100,
-        ...(enabled ? { params: { fastAxHints: true } } : {}),
+        params: { fastAxHints: enabled },
         observations: store,
         frames: {
           latest: () => current,
@@ -1330,5 +1336,68 @@ describe("asynchronous vision sampling", () => {
       await vi.advanceTimersByTimeAsync(1000);
     }
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+});
+
+describe("macOS AX negotiation and table lifetime", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+  });
+  it("keeps default peers on automatic delivery and reads both flags per session", () => {
+    expect(DEFAULT_HOST_CAPABILITIES).not.toContain("ax_on_demand_v1");
+    expect(DEFAULT_COMPANION_CAPABILITIES).not.toContain("ax_on_demand_v1");
+    vi.stubEnv("SKYDIVE_AX_ON_DEMAND", undefined);
+    vi.stubEnv("SKYDIVE_FAST_AX_HINTS", undefined);
+    const baseline = resolveLiveParams();
+    expect(baseline).toMatchObject({
+      macosAxOnDemand: false,
+      fastAxHints: true,
+    });
+    vi.stubEnv("SKYDIVE_AX_ON_DEMAND", "1");
+    expect(resolveLiveParams()).toMatchObject({
+      macosAxOnDemand: true,
+      fastAxHints: false,
+    });
+    vi.stubEnv("SKYDIVE_FAST_AX_HINTS", "1");
+    expect(resolveLiveParams().fastAxHints).toBe(true);
+    vi.stubEnv("SKYDIVE_AX_ON_DEMAND", "0");
+    vi.stubEnv("SKYDIVE_FAST_AX_HINTS", "0");
+    expect(resolveLiveParams().fastAxHints).toBe(false);
+    expect(baseline).toMatchObject({
+      macosAxOnDemand: false,
+      fastAxHints: true,
+    });
+  });
+
+  it("retires rejected evidence immediately without cancelling a different request", async () => {
+    vi.useFakeTimers();
+    const demand = new DemandAxCoordinator();
+    const m = meta(1),
+      reply = { ...table(1), request_id: "id1" };
+    const abort = new AbortController();
+    const wait = demand.request(
+      m,
+      abort.signal,
+      () => "id1",
+      () => true,
+    );
+    expect(demand.matches(reply, m)).toBe(true);
+    expect(demand.matches(reply, { ...m })).toBe(false);
+    expect(demand.matches({ ...reply, target_pid: 42 }, m)).toBe(false);
+    demand.cancel();
+    await wait;
+    expect(vi.getTimerCount()).toBe(0);
+    const next = demand.request(
+      m,
+      abort.signal,
+      () => "id2",
+      () => true,
+    );
+    expect(demand.matches(reply, m)).toBe(false);
+    expect(demand.matches({ ...reply, request_id: "id2" }, m)).toBe(true);
+    abort.abort();
+    await next;
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

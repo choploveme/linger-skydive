@@ -541,10 +541,7 @@ function promoteBareAnnotationShape(
   frontmostApp: string | undefined,
   targetGoal: string | undefined,
 ): LiveCommand {
-  if (
-    cmd.kind !== "gui" ||
-    (cmd.verb !== "circle" && cmd.verb !== "ellipse")
-  ) {
+  if (cmd.kind !== "gui" || (cmd.verb !== "circle" && cmd.verb !== "ellipse")) {
     return cmd;
   }
   const shouldPromote =
@@ -3163,7 +3160,9 @@ export class LiveLoop {
         this.#frames.latest() === executionFrame
       ) {
         const lookup = this.#executor.prepareLocalTable?.(
-          effectiveGoal, executionFrame, signal,
+          effectiveGoal,
+          executionFrame,
+          signal,
         );
         if (lookup) {
           await lookup;
@@ -3171,7 +3170,8 @@ export class LiveLoop {
         }
       }
       const scroll =
-        mayPropose && permitted() &&
+        mayPropose &&
+        permitted() &&
         this.#os === "macos" &&
         this.#getMode() === "drive" &&
         executionFrame
@@ -3184,7 +3184,8 @@ export class LiveLoop {
       // A miss goes straight to the regular Fast / Slow path.
       const control =
         !scroll &&
-        mayPropose && permitted() &&
+        mayPropose &&
+        permitted() &&
         executionFrame &&
         stepTs - executionFrame.ts < this.#params.finalVoiceFrameReuseMs &&
         this.#frames.latest()?.seq === executionFrame.seq
@@ -3971,6 +3972,17 @@ export class LiveLoop {
             reason: handle.interruptReason,
           };
         if (!prevStale && postFrame && !stepHadError && !stepHadPreempted) {
+          // A smooth scroll may have advanced while the input receipt was
+          // being checked. Bind both lookup and verification to the same frame.
+          const latest = this.#frames.latest();
+          if (
+            latest &&
+            latest.seq >= postFrame.seq &&
+            latest.frameGen === postFrame.frameGen &&
+            latest.activeDisplayId === postFrame.activeDisplayId &&
+            latest.companionSeq > postFrame.companionSeq
+          )
+            postFrame = latest;
           const evidence = scroll.requestEvidence?.(postFrame, signal);
           if (evidence) {
             await evidence;

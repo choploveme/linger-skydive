@@ -24,6 +24,7 @@ const images = [60, 180, 120].map(
 
 interface Scene {
   demand?: boolean;
+  checkTemporaryMode?: boolean;
   wrongRequest?: boolean;
   disableDemand?: boolean;
   frameAgeMs?: number;
@@ -438,6 +439,13 @@ async function runScene(scene: Scene = {}) {
     });
     offsetMs = scene.frameAgeMs ?? 0;
     start = performance.now();
+    if (scene.checkTemporaryMode) {
+      const rejected = await host.runTurn("点击 Videos。", { mode: "dry-run" });
+      expect(rejected.cancelledReason).toBe("mode_changed");
+      expect(host.getSettingsState().mode).toBe("drive");
+      expect(lookups).toEqual([]);
+      expect(sent).toEqual([]);
+    }
     const turn = await host.loop.submitTask(
       scene.goal ?? "点击 Videos。",
       "voice",
@@ -462,6 +470,11 @@ async function runScene(scene: Scene = {}) {
 }
 
 describe("macOS demand-driven AX", () => {
+  it("rejects an unsynchronized temporary mode without changing the next drive turn", async () => {
+    const r = await runScene({ demand: true, checkTemporaryMode: true });
+    expect(r.lookups).toEqual([1, 2]);
+    expect(r.turn.status).toBe("completed");
+  });
   it("requests one exact-frame table before and after a shortcut, counting each only once", async () => {
     const r = await runScene({ demand: true });
     expect(r.lookups).toEqual([1, 2]);
