@@ -800,7 +800,9 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         },
       };
 
+      const traceDir = createTempDir("arena-trace-");
       const report = await runArenaLiveEval({
+        traceReportPath: path.join(traceDir, "report.json"),
         arenaRoot: arenaDir,
         vlm,
         browserFactory,
@@ -811,6 +813,44 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         stepTimeoutMs: 5_000,
         taskTimeoutMs: 15_000,
       });
+
+      const rawTrace = readFileSync(
+        path.join(traceDir, readdirSync(traceDir)[0]!, "attempts.jsonl"),
+        "utf8",
+      );
+      expect(rawTrace).not.toContain(secretKey);
+      expect(rawTrace).not.toMatch(/data:image|cup-2/);
+      const rows = rawTrace
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toMatchObject({
+        id: "A1",
+        outcome: { score: 920, passed: true, actionsExecuted: 5 },
+      });
+      expect(rows[1].id).toBe("A2");
+      expect(rows[0].events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ event: "command.dispatched" }),
+          expect.objectContaining({
+            event: "device.received",
+            commands: [
+              expect.objectContaining({
+                verb: "drag",
+                point: [128, 80],
+                end: [1152, 720],
+              }),
+            ],
+          }),
+          expect.objectContaining({ event: "device.receipt", ok: true }),
+          expect.objectContaining({
+            event: "slow_decision",
+            taskCompleted: true,
+          }),
+          expect.objectContaining({ event: "turn.result" }),
+        ]),
+      );
 
       // 1. Verify loopback Arena URLs were loaded with lang & seed.
       expect(visitedUrls[0]).toMatch(

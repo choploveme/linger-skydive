@@ -1866,7 +1866,17 @@ describe("LiveLoop & SlowGear", () => {
         },
       );
 
+      const parses: Readonly<Record<string, unknown>>[] = [];
+      const detach = loop.onDiagnostic((name, data) => {
+        if (name === "slow.parse") parses.push(data);
+        if (name === "fast.input") throw new Error("failed observer");
+      });
       const completed = await loop.submitTask("Verify ticket and echo hi");
+      detach();
+      expect(parses).toHaveLength(4);
+      expect(parses[2]).toMatchObject({ rescue: false, valid: false });
+      expect(parses[3]).toMatchObject({ rescue: true, valid: true });
+      expect(JSON.stringify(parses)).not.toContain("Checking shell output next");
       expect(completed.status).toBe("completed");
       expect(metrics.counters.toolRounds).toBe(2);
       // 1 initial + 2 tool follow-ups + 1 JSON rescue = 4 slow calls.

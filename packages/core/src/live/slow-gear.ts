@@ -203,6 +203,10 @@ export interface SlowGearOptions {
 }
 
 export interface SlowGearReflectInput extends PointerFeedback {
+  readonly onDiagnostic?: (
+    name: string,
+    data: Readonly<Record<string, unknown>>,
+  ) => void;
   readonly goal: string;
   readonly step: number;
   readonly maxSteps: number;
@@ -1441,7 +1445,7 @@ export class SlowGear {
   }
 
   async #completeAndCommitDecision(
-    { step, signal, beforeCommit }: SlowGearReflectInput,
+    { step, signal, beforeCommit, onDiagnostic }: SlowGearReflectInput,
     preserveFromTurnIndex?: number,
   ): Promise<LiveSlowDecision> {
     signal.throwIfAborted();
@@ -1454,6 +1458,11 @@ export class SlowGear {
       parseSlowDecisionJson(completion.content) ??
       parseSlowDecisionJson(completion.reasoning);
 
+    onDiagnostic?.("slow.parse", {
+      rescue: false,
+      valid: !!decision,
+      plan: decision?.nextActionPlan,
+    });
     if (decision) {
       this.#ledger.appendAssistant(
         formatDecisionWireText(completion, decision),
@@ -1486,12 +1495,19 @@ export class SlowGear {
     const rescue = await this.#callSlowModel(signal, preserveFromTurnIndex);
     await beforeCommit?.();
     signal.throwIfAborted();
-    decision = parseSlowDecisionJson(rescue.content) ??
-      parseSlowDecisionJson(rescue.reasoning) ?? {
-        taskCompleted: false,
-        shouldContinue: false,
-        nextActionPlan: "",
-      };
+    decision =
+      parseSlowDecisionJson(rescue.content) ??
+      parseSlowDecisionJson(rescue.reasoning);
+    onDiagnostic?.("slow.parse", {
+      rescue: true,
+      valid: !!decision,
+      plan: decision?.nextActionPlan,
+    });
+    decision ??= {
+      taskCompleted: false,
+      shouldContinue: false,
+      nextActionPlan: "",
+    };
 
     this.#ledger.appendAssistant(formatDecisionWireText(rescue, decision), {
       ts: this.#clock(),
