@@ -10,7 +10,7 @@ function sanitize(value, secrets) {
   if (typeof value !== "string") return value;
   let text = value;
   for (const secret of secrets) {
-    if (secret) text = text.replaceAll(secret, "[redacted]");
+    text = text.replaceAll(secret, "[redacted]");
   }
   // Never persist inline thought blocks, typed payloads, data URLs or auth headers.
   if (/<\/?(?:think|thinking|analysis|reasoning)\b/i.test(text))
@@ -35,8 +35,14 @@ function sanitize(value, secrets) {
     )
     .replace(/\bhttps?:\/\/[^\s"']+/gi, "[url]")
     .replace(/[^\s@"']{1,128}@[^\s@"']{1,255}\.[^\s@"']+/g, "[email]")
+    // Unquoted payloads belong to command lines. In prose, "Paste button"
+    // and "file type dropdown" are ordinary UI labels.
     .replace(
-      /\b(type|paste|write|insert_text)(?:[ \t]+|\()[^\n]*/gi,
+      /^([ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]*)?(?:type|paste|write|insert_text))[ \t]+.+/gim,
+      "$1 [redacted]",
+    )
+    .replace(
+      /\b(type|paste|write|insert_text)[ \t]*["'“‘(].*/gi,
       "$1 [redacted]",
     );
   return text.length > MAX_TEXT
@@ -46,6 +52,11 @@ function sanitize(value, secrets) {
 
 export function createTraceWriter(reportPath, suite, profile, secrets = []) {
   if (!reportPath) throw new Error("--trace requires a JSON report path");
+  // Local gateways often use a single digit or letter as a placeholder key.
+  // Keep header-based redaction active for credentials of any length.
+  const secretValues = secrets
+    .map((secret) => secret?.trim())
+    .filter((secret) => secret?.length >= 4);
   const base = path.resolve(reportPath);
   mkdirSync(path.dirname(base), { recursive: true });
   const file = path.join(mkdtempSync(base + ".trace-"), "attempts.jsonl");
@@ -231,7 +242,7 @@ export function createTraceWriter(reportPath, suite, profile, secrets = []) {
             appendFileSync(
               file,
               JSON.stringify(record, (_key, value) =>
-                sanitize(value, secrets),
+                sanitize(value, secretValues),
               ) + "\n",
               { mode: 0o600 },
             );

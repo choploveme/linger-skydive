@@ -352,6 +352,66 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     expect(officialGroundingScore([5, 5], null)).toBe(false);
   });
 
+  function writeTraceFixture(secrets: string[]) {
+    const out = path.join(makeTempDir("trace-"), "output.json");
+    const profile = {
+      ...desktopPromptProfile(core, "macos", {
+        model: "test",
+        coordinateSpace: "norm1000",
+      }),
+      model: "test",
+    };
+    const writer = createTraceWriter(out, "mock", profile, secrets);
+    const trace = writer.start("item");
+    trace.beginTurn("Click the Paste button in the toolbar", 3);
+    trace.add("slow_decision", {
+      nextActionPlan: "Click the file type dropdown at 480 260",
+      userReply: "The write permission is enabled",
+    });
+    trace.add("fast.output", {
+      output: "click 100 200\nnoop",
+      commands: [
+        '  type "private-one"',
+        "1. paste private-two",
+        "- write private-three",
+        'Then type "private-four"',
+        'Execute write("private-five")',
+        "Next insert_text 'private-six'",
+      ],
+      error: "test-key-123 Bearer x",
+    });
+    trace.finish({ reason: "no_device_action" });
+    return readFileSync(writer.file, "utf8");
+  }
+
+  it("preserves prose and planned coordinates while redacting text commands", () => {
+    const raw = writeTraceFixture([]);
+    const { events } = JSON.parse(raw);
+    expect(events[0].instruction).toBe("Click the Paste button in the toolbar");
+    expect(events[1].nextActionPlan).toBe(
+      "Click the file type dropdown at 480 260",
+    );
+    expect(events[1].userReply).toBe("The write permission is enabled");
+    expect(raw).not.toContain("private-");
+  });
+
+  it("ignores short placeholder keys without exposing trimmed secrets or authorization headers", () => {
+    const raw = writeTraceFixture([
+      "0",
+      "x",
+      "no",
+      "ok",
+      "   abc ",
+      "  test-key-123  ",
+    ]);
+    expect(JSON.parse(raw)).toMatchObject({
+      profile: { coordinateSpace: "norm1000" },
+      outcome: { reason: "no_device_action" },
+    });
+    expect(JSON.parse(raw).events[2].output).toBe("click 100 200\nnoop");
+    expect(raw).not.toMatch(/test-key-123|Bearer x/);
+  });
+
   it("keeps private, bounded and independent per-attempt traces", () => {
     const dir = makeTempDir("trace-");
     const out = path.join(dir, "output.json");

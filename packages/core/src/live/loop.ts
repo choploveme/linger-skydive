@@ -614,6 +614,11 @@ async function nextChunkOrAbort(
   });
 }
 
+type DiagnosticListener = (
+  name: string,
+  data: Readonly<Record<string, unknown>>,
+) => void;
+
 export class LiveLoop {
   #model: LiveModel;
   readonly #executor: LiveExecutor;
@@ -1125,21 +1130,31 @@ export class LiveLoop {
 
   // Separate from normal events: diagnostic text may contain user data.
   // Only construct snapshots when an explicit, per-loop observer is attached.
-  #diagnostic?: (name: string, data: Readonly<Record<string, unknown>>) => void;
+  #diagnostic?: DiagnosticListener;
+  #diagnosticListeners?: Set<DiagnosticListener>;
 
-  onDiagnostic(
-    listener: (name: string, data: Readonly<Record<string, unknown>>) => void,
-  ): () => void {
-    const receive: typeof listener = (name, data) => {
+  onDiagnostic(listener: DiagnosticListener): () => void {
+    const listeners = (this.#diagnosticListeners ??=
+      new Set<DiagnosticListener>());
+    const receive: DiagnosticListener = (name, data) => {
       try {
         listener(name, data);
       } catch {
         // An observer must never interrupt execution.
       }
     };
-    this.#diagnostic = receive;
+    listeners.add(receive);
+    if (listeners.size === 1) {
+      this.#diagnostic = receive;
+    } else if (listeners.size === 2) {
+      this.#diagnostic = (name, data) => {
+        for (const notify of listeners) notify(name, data);
+      };
+    }
     return () => {
-      if (this.#diagnostic === receive) this.#diagnostic = undefined;
+      if (listeners.delete(receive) && listeners.size <= 1) {
+        this.#diagnostic = listeners.values().next().value;
+      }
     };
   }
 
@@ -4758,7 +4773,9 @@ export class LiveLoop {
         });
         slowRes = await this.#slowGear.reflect({
           goal: reviewGoal,
-          ...(this.#diagnostic ? { onDiagnostic: this.#diagnostic } : {}),
+          ...(this.#diagnostic
+            ? { onDiagnostic: (name, data) => this.#diagnostic?.(name, data) }
+            : {}),
           ...(singleTarget
             ? {
                 isTargetFrameCurrent: () =>
