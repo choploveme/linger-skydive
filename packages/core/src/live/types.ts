@@ -28,9 +28,11 @@ export interface LiveFrame {
   height: number;
   companionSeq: number;
   frameGen: number;
-  /** Original pre-downscale companion JPEG dimensions (`meta.width`, `meta.height`). */
+  /** Source dimensions, falling back to the encoded image for older companions. */
   sourceWidth?: number;
   sourceHeight?: number;
+  /** Encoded image dimensions cannot establish native crop resolution. */
+  sourceSizeEstimated?: boolean;
   /** Active display identifier (`meta.display_id`). */
   activeDisplayId?: number;
   /** Active display global bounds `[x, y, width, height]` (`meta.active_display_rect`). */

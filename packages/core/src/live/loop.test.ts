@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { TokenBudgetGuard } from "../models/provider-matrix.js";
 import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
+import { LiveFrameStore } from "./frames.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
 import { ContextOverflowError } from "./model-client.js";
@@ -371,6 +372,7 @@ describe("single-target ROI review", () => {
   function setup(
     options: {
       norm?: boolean;
+      windowsCrop?: boolean;
       lowRes?: boolean;
       fail?: boolean;
       measured?: readonly [number, number, number, number];
@@ -379,7 +381,13 @@ describe("single-target ROI review", () => {
     const clock = new FakeClock();
     const model = new FakeModel();
     const executor = new FakeExecutor(clock);
-    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const native = {
+      ...makeFrame(1, clock.now),
+      sourceWidth: 1280,
+      sourceHeight: 800,
+    };
+    const frames = new FakeFrameSource(clock, native);
+    frames.capture = async () => native;
     const inspections: string[] = [];
     const loop = new LiveLoop({
       model,
@@ -391,6 +399,15 @@ describe("single-target ROI review", () => {
       inspectRoi: async ({ rect, frame }) => {
         inspections.push(rect.join(" "));
         if (options.fail && inspections.length === 1) return undefined;
+        if (options.windowsCrop) {
+          const large = inspections.length === 1;
+          return {
+            jpeg: native.jpeg,
+            width: large ? 1881 : 768,
+            height: large ? 1056 : 432,
+            source: "companion_inspect",
+          };
+        }
         const [x, y, w, h] = rect;
         const scale = options.lowRes && inspections.length === 1 ? 0.5 : 1;
         // Match host inspection: round the two edges independently.
@@ -413,7 +430,9 @@ describe("single-target ROI review", () => {
         };
       },
     });
-    model.enqueueFast(['done "not found"\n']);
+    model.enqueueFast([
+      options.windowsCrop ? 'done "unsure"\n' : 'done "not found"\n',
+    ]);
     return { loop, model, executor, frames, inspections, clock };
   }
 
@@ -510,6 +529,85 @@ describe("single-target ROI review", () => {
     }
   });
 
+  it("pauses on a covered request after the last round's reminder", async () => {
+    const { loop, model, executor, inspections } = setup();
+    const subset = plan("roi_zoom 20 40 40 40");
+    model.enqueueSlow(
+      ...Array.from({ length: 11 }, (_, i) =>
+        plan(`roi_zoom ${String(i * 100)} 0 100 100`),
+      ),
+      subset,
+      subset,
+    );
+    model.enqueueFast(["click 40 60\ndone\n"]);
+    try {
+      const result = await loop.submitTask("Click the arrow");
+      expect(result).toMatchObject({
+        status: "paused",
+        reason: "repeated_roi",
+      });
+      expect(inspections).toHaveLength(11);
+      expect(model.slowRequests).toHaveLength(13);
+      expect(model.fastRequests).toHaveLength(1);
+      expect(executor.calls).toHaveLength(0);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each(["known", "missing", "missing after dedup"] as const)(
+    "allows a detail crop on a downscaled Windows frame with %s source size",
+    async (size) => {
+      const { loop, model, frames, inspections, clock } = setup({
+        norm: true,
+        windowsCrop: true,
+      });
+      const store = new LiveFrameStore({ clock: clock.fn });
+      const meta = {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1313,
+        height: 733,
+        scale: 1,
+        active_display_rect: [0, 0, 3840, 2160] as const,
+        displays: [],
+        cursor: { x: 0, y: 0 },
+      };
+      const jpeg = makeFrame(1, clock.now).jpeg;
+      const full = { ...meta, source_width: 3840, source_height: 2160 };
+      if (size === "missing after dedup")
+        store.ingestCompanionFrame(full, jpeg);
+      const { frame, deduplicated } = store.ingestCompanionFrame(
+        { ...(size === "known" ? full : meta), seq: 2 },
+        jpeg,
+      );
+      expect(deduplicated).toBe(size === "missing after dedup");
+      frames.setLatest(frame);
+      frames.capture = async () => frame;
+      const detail = plan("roi_zoom 100 100 200 200");
+      model.enqueueSlow(plan("roi_zoom 0 0 800 800"), detail, detail);
+      try {
+        await loop.submitTask("Click the arrow");
+        expect(extractMessageText(model.slowRequests[1]?.at(-1))).not.toContain(
+          "1:1 high-resolution",
+        );
+        expect(
+          extractMessageText(model.slowRequests[2]?.at(-1)).includes(
+            "1:1 high-resolution",
+          ),
+        ).toBe(size === "known");
+        expect(inspections).toEqual([
+          "0 0 800 800",
+          "100 100 200 200",
+          ...(size === "known" ? [] : ["100 100 200 200"]),
+        ]);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
   it("bounds repeated subsets and never forwards an unresolved probe as a click", async () => {
     const { loop, model, executor, inspections } = setup();
     model.enqueueSlow(
@@ -581,6 +679,19 @@ describe("LiveLoop & SlowGear", () => {
     ["Click Export twice", "done", false],
     ["Click the button when it turns green", "done", false],
     ["Do not click Export", "done", false],
+    ["Do not click. Report visibility only.\nTarget: Export", "done", false],
+    ["Wait until it turns green.\nTarget: Export", "done", false],
+    ["Target: Export\nThen type a filename", "done", false],
+    [
+      "Single-screen desktop grounding check: do not click.\nTarget request: Export",
+      "done",
+      false,
+    ],
+    [
+      'Single-screen desktop grounding check: click the exact UI target requested below once, then stop with done. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent".\nTarget request: Export',
+      "done",
+      true,
+    ],
     ["Which button should I click?", "done", false],
     ["Click Export", 'escalate "need help"', false],
     ["Click Export", "click 20 30\ndone", false],
@@ -608,7 +719,7 @@ describe("LiveLoop & SlowGear", () => {
           expect(text).toContain("pixel");
           expect(text).toContain("keep_running");
           expect(text).not.toContain("run_shell");
-          expect(text).not.toContain("absent");
+          expect(text.replace(goal, "")).not.toContain("absent");
           expect(executor.calls).toHaveLength(0);
         }
       } finally {

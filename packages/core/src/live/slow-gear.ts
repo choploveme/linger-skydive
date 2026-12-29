@@ -119,9 +119,10 @@ function nativeReviewRect(
   frame: LiveFrame,
   space: ResolvedCoordinateSpace,
   [x, y, w, h]: RoiRect,
-): RoiRect {
-  const width = frame.sourceWidth ?? frame.width;
-  const height = frame.sourceHeight ?? frame.height;
+): RoiRect | undefined {
+  // Older companions may report only the size of the encoded preview.
+  const { sourceWidth: width = 0, sourceHeight: height = 0 } = frame;
+  if (frame.sourceSizeEstimated || width <= 0 || height <= 0) return undefined;
   const sx = width / (space === "norm1000" ? 1000 : frame.width);
   const sy = height / (space === "norm1000" ? 1000 : frame.height);
   const left = Math.min(width - 1, Math.round(x * sx));
@@ -132,6 +133,34 @@ function nativeReviewRect(
     Math.max(1, Math.round((x + w) * sx) - left),
     Math.max(1, Math.round((y + h) * sy) - top),
   ];
+}
+
+// Classify the pending request before spending a tool round. In particular,
+// the last allowed round may itself be the coverage reminder.
+function prepareRoiZoom(
+  directive: LiveRoiZoomDirective,
+  coordSpace: ResolvedCoordinateSpace,
+  frame: LiveFrame | undefined,
+  review: TargetReview | undefined,
+) {
+  const rect: RoiRect = [
+    directive.x,
+    directive.y,
+    directive.width,
+    directive.height,
+  ];
+  const requested = clampRoiRectToBounds({
+    rect,
+    coordinateSpace: coordSpace,
+    ...(frame ? { referenceDimensions: frame } : {}),
+  });
+  const pixels =
+    review && nativeReviewRect(review.frame, coordSpace, requested);
+  const coveredBy =
+    pixels &&
+    review?.regions.find((region) => containsRegion(region.rect, pixels))
+      ?.round;
+  return { directive, coordSpace, rect, requested, coveredBy };
 }
 
 export type LiveRoiInspector = (params: {
@@ -910,43 +939,51 @@ export class SlowGear {
     let usedRoiZoom = false;
     let repeatedRoi = false;
     const recalledSnippets: string[] = [];
-    const maxRounds = Math.max(0, this.#params.slowMaxToolRounds);
+    const maxRounds = Math.max(0, this.#params.slowMaxToolRounds) || 0;
 
-    while (toolRounds < maxRounds && !input.signal.aborted) {
+    while (!input.signal.aborted) {
       const plan = decision.nextActionPlan.trim();
       if (!plan || decision.taskCompleted) break;
 
       const roiDirective = parseRoiZoomDirective(plan);
-      if (roiDirective) {
+      if (
+        roiDirective &&
+        review &&
+        (review.epoch !== this.#ledger.prefixEpoch ||
+          !input.isTargetFrameCurrent?.())
+      ) {
+        review = undefined;
+      }
+      const zoom =
+        roiDirective &&
+        prepareRoiZoom(
+          roiDirective,
+          this.#getCoordinateSpace(),
+          attachableFrame,
+          review,
+        );
+      if (zoom?.coveredBy !== undefined && review?.reminded) {
+        repeatedRoi = true;
+        decision = {
+          taskCompleted: false,
+          shouldContinue: false,
+          nextActionPlan: "",
+        };
+        break;
+      }
+      if (toolRounds >= maxRounds) break;
+      if (zoom) {
         toolRounds += 1;
         usedRoiZoom = true;
         this.#metrics?.increment("toolRounds");
-        if (
-          review &&
-          (review.epoch !== this.#ledger.prefixEpoch ||
-            !input.isTargetFrameCurrent?.())
-        ) {
-          review = undefined;
-        }
-        const outcome = await this.#executeRoiZoomTool(
-          roiDirective,
+        await this.#executeRoiZoomTool(
+          zoom,
           attachableFrame,
           toolRounds,
           maxRounds,
           input.signal,
           review,
         );
-        if (outcome === "repeated") {
-          repeatedRoi = true;
-          // The model has already reviewed these pixels and declined the
-          // chance to decide or request new evidence. Do not guess a click.
-          decision = {
-            taskCompleted: false,
-            shouldContinue: false,
-            nextActionPlan: "",
-          };
-          break;
-        }
         decision = await this.#completeAndCommitDecision(
           input,
           preserveFromTurnIndex,
@@ -1397,50 +1434,31 @@ export class SlowGear {
   }
 
   async #executeRoiZoomTool(
-    directive: LiveRoiZoomDirective,
+    zoom: ReturnType<typeof prepareRoiZoom>,
     frame: LiveFrame | undefined,
     round: number,
     maxRounds: number,
     signal: AbortSignal,
     review?: TargetReview,
-  ): Promise<void | "repeated"> {
+  ): Promise<void> {
     const ts = this.#clock();
-    const coordSpace = this.#getCoordinateSpace();
-    const rect = [
-      directive.x,
-      directive.y,
-      directive.width,
-      directive.height,
-    ] as const;
-
-    const requested = clampRoiRectToBounds({
-      rect,
-      coordinateSpace: coordSpace,
-      ...(frame ? { referenceDimensions: frame } : {}),
-    });
-    if (review) {
-      const pixels = nativeReviewRect(review.frame, coordSpace, requested);
-      const prior = review.regions.find(({ rect }) =>
-        containsRegion(rect, pixels),
+    const { directive, coordSpace, rect, requested, coveredBy } = zoom;
+    if (review && coveredBy !== undefined) {
+      this.#history.recordProbe(
+        "roi_zoom",
+        `${directive.raw} -> covered by round ${String(coveredBy)}`,
+        ts,
       );
-      if (prior) {
-        this.#history.recordProbe(
-          "roi_zoom",
-          `${directive.raw} -> covered by round ${String(prior.round)}`,
-          ts,
-        );
-        if (review.reminded) return "repeated";
-        review.reminded = true;
-        const text = slowToolResultTurn({
-          ts,
-          directive: directive.raw,
-          round,
-          maxRounds,
-          result: `This area is already covered by the native crop in round ${String(prior.round)}. Use it to decide now. Only request a different area if it adds context. If still uncertain, stop without guessing.`,
-        });
-        this.#ledger.appendUser(text, [], { ts, tag: "slow_tool_roi" });
-        return;
-      }
+      review.reminded = true;
+      const text = slowToolResultTurn({
+        ts,
+        directive: directive.raw,
+        round,
+        maxRounds,
+        result: `This area is already covered by the native crop in round ${String(coveredBy)}. Use it to decide now. Only request a different area if it adds context. If still uncertain, stop without guessing.`,
+      });
+      this.#ledger.appendUser(text, [], { ts, tag: "slow_tool_roi" });
+      return;
     }
 
     let roiRes: LiveRoiZoomResult | undefined;
@@ -1516,17 +1534,14 @@ export class SlowGear {
 
     const bounds = roiRes.clampedRect ?? requested;
     const [cx, cy, cw, ch] = bounds;
-    if (review && roiRes.jpeg.byteLength > 0) {
-      const pixels = nativeReviewRect(
-        review.frame,
-        coordSpace,
-        roiRes.actualRect ?? bounds,
-      );
-      // A later native inspection can still improve a downscaled fallback.
-      if (roiRes.width >= pixels[2] && roiRes.height >= pixels[3]) {
-        review.regions.push({ rect: pixels, round });
-        review.reminded = false;
-      }
+    const pixels =
+      frame && nativeReviewRect(frame, coordSpace, roiRes.actualRect ?? bounds);
+    const native =
+      pixels && roiRes.width >= pixels[2] && roiRes.height >= pixels[3];
+    // A later native inspection can still improve a downscaled fallback.
+    if (review && pixels && native && roiRes.jpeg.byteLength > 0) {
+      review.regions.push({ rect: pixels, round });
+      review.reminded = false;
     }
 
     this.#history.recordProbe(
@@ -1549,7 +1564,7 @@ export class SlowGear {
     const xEnd = cx + cw;
     const yEnd = cy + ch;
     const resultText =
-      `Attached 1:1 high-resolution crop (${String(roiRes.width)}x${String(roiRes.height)}, source=${roiRes.source}) covering full-screen ${coordSpace} box ` +
+      `Attached ${native ? "1:1 high-resolution " : ""}crop (${String(roiRes.width)}x${String(roiRes.height)}, source=${roiRes.source}) covering full-screen ${coordSpace} box ` +
       `x=${String(cx)}..${String(xEnd)}, y=${String(cy)}..${String(yEnd)}. ` +
       `Map any target inside this crop back into full-screen ${coordSpace} coordinates when writing next_plan.`;
     const turnText = slowToolResultTurn({

@@ -747,27 +747,30 @@ const NEGATIVE_CLICK_INTENT_RE = /\b(?:do\s+not|don't|never)\s+click\b/i;
 // A focused review is narrower than ROI eligibility. A named target must
 // not override a workflow, a timing condition or a read-only instruction.
 export function isSingleTargetReviewGoal(goal: string): boolean {
-  const objective = extractRoiTargetObjective(goal);
+  const body = goal.trim().replace(GROUNDING_WRAPPER_PREAMBLE_RE, "").trim();
   if (
-    !objective ||
-    goal.includes(" | Live user updates:") ||
-    MULTI_STEP_WORKFLOW_RE.test(objective) ||
-    NEGATIVE_CLICK_INTENT_RE.test(objective) ||
+    !body ||
+    body.includes(" | Live user updates:") ||
+    MULTI_STEP_WORKFLOW_RE.test(body) ||
+    NEGATIVE_CLICK_INTENT_RE.test(body) ||
     /[\r\n?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch)\b|(?:不要|别点|禁止|等待|等到|如果|出现时|以后)/iu.test(
-      objective,
+      body,
     )
   )
     return false;
+  const objective = extractRoiTargetObjective(body);
   return (
-    hasExplicitRoiTargetLabel(goal) ||
+    hasExplicitRoiTargetLabel(body) ||
     /^(?:please\s+)?(?:(?:left|right|double)[ -]?)?(?:click|tap|select|choose|toggle|tick|untick)\b|^(?:请)?(?:帮我)?(?:点击|单击|双击|右键|点一下|点选|勾选|选中)/iu.test(
       objective,
     )
   );
 }
 
+// Only the fixed grounding instructions may contain a conditional refusal
+// that is boilerplate. Preserve any user-written restrictions in this line.
 const GROUNDING_WRAPPER_PREAMBLE_RE =
-  /^\s*Single-screen\s+desktop\s+grounding\s+check:[^\n]*\r?\n(?=\s*Target\s+request\s*:)/i;
+  /^\s*Single-screen desktop grounding check: click (?:once\.(?: If absent, do NOT click anything\.)?|the exact UI target requested below once, then stop with done\. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent"\.)\r?\n(?=Target request:)/i;
 
 /**
  * Returns `true` ONLY when a drive-mode click task ended with an "absent /
@@ -2700,6 +2703,7 @@ export async function captureMacLocalScreenFrame(
       frameGen: 0,
       sourceWidth: scaled.width,
       sourceHeight: scaled.height,
+      sourceSizeEstimated: true,
       secureInput: false,
     };
   } catch {
@@ -2707,6 +2711,20 @@ export async function captureMacLocalScreenFrame(
   } finally {
     await unlink(tmpPath).catch(() => undefined);
   }
+}
+
+function sourceDimensions(meta: MediaFrameMetaData) {
+  const { source_width: width = 0, source_height: height = 0 } = meta;
+  const known =
+    Number.isSafeInteger(width) &&
+    width > 0 &&
+    Number.isSafeInteger(height) &&
+    height > 0;
+  return {
+    sourceWidth: known ? width : meta.width,
+    sourceHeight: known ? height : meta.height,
+    sourceSizeEstimated: !known,
+  };
 }
 
 export class LiveFrameStore implements LiveFrameSource {
@@ -3242,8 +3260,7 @@ export class LiveFrameStore implements LiveFrameSource {
       height: scaledHeight,
       companionSeq: meta.seq,
       frameGen: meta.frame_gen,
-      sourceWidth: meta.source_width ?? meta.width,
-      sourceHeight: meta.source_height ?? meta.height,
+      ...sourceDimensions(meta),
       activeDisplayId: meta.display_id,
       activeDisplayRect: meta.active_display_rect,
       ...(meta.displays.length > 0 ? { displays: meta.displays } : {}),
@@ -3577,8 +3594,7 @@ export class LiveFrameStore implements LiveFrameSource {
       ts,
       companionSeq: meta.seq,
       frameGen: meta.frame_gen,
-      sourceWidth: meta.source_width ?? meta.width,
-      sourceHeight: meta.source_height ?? meta.height,
+      ...sourceDimensions(meta),
       activeDisplayId: meta.display_id,
       activeDisplayRect: meta.active_display_rect,
       displays: meta.displays.length > 0 ? meta.displays : undefined,
