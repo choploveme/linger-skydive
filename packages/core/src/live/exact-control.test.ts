@@ -23,6 +23,10 @@ const images = [60, 180, 120].map(
 );
 
 interface Scene {
+  demand?: boolean;
+  checkTemporaryMode?: boolean;
+  wrongRequest?: boolean;
+  disableDemand?: boolean;
   frameAgeMs?: number;
   goal?: string;
   count?: number;
@@ -74,6 +78,8 @@ async function runScene(scene: Scene = {}) {
   const { hostTransport, createCompanionClient } =
     createInMemoryCompanionTransportPair();
   const sent: ComputerCommandsData[] = [];
+  const lookups: number[] = [];
+  const publishers = new Map<number, (id?: string) => void>();
   const requests: string[] = [];
   const events: string[] = [];
   let fast = 0,
@@ -90,7 +96,11 @@ async function runScene(scene: Scene = {}) {
     settings: { mode: scene.mode ?? "drive", coordinateSpace: "norm1000" },
     enableHostDirectOpen: false,
     enableLocalScreenCaptureFallback: false,
-    params: { postActionSettleMs: 1, postActionFreshTimeoutMs: 20 },
+    params: {
+      postActionSettleMs: 1,
+      postActionFreshTimeoutMs: 20,
+      macosAxOnDemand: !!scene.demand && !scene.disableDemand,
+    },
     liveModel: {
       async *streamFast(messages) {
         requests.push(JSON.stringify(messages));
@@ -230,10 +240,22 @@ async function runScene(scene: Scene = {}) {
         images[scene.sameImage || seq === 1 ? 0 : settled ? 1 : 2]!,
       );
       if (!scene.noAx && !(seq === 2 && scene.post === "missing")) {
-        const publish = () =>
+        const publish = (id?: string) =>
           client.sendEnvelope("ax.elements", {
+            ...(id ? { request_id: id } : {}),
             table_id: "t" + seq,
             frame_seq: seq,
+            ...(scene.demand
+              ? {
+                  scan: {
+                    id: seq,
+                    generation: 0,
+                    revision: seq,
+                    started_ms: 100 + seq,
+                    finished_ms: 101 + seq,
+                  },
+                }
+              : {}),
             target_bundle_id: bundle,
             target_pid: 7,
             truncated: false,
@@ -249,11 +271,25 @@ async function runScene(scene: Scene = {}) {
               : {}),
             ...scene.ax,
           });
-        if (scene.lateAx && seq === 2) setTimeout(publish, 20);
+        if (scene.demand && !scene.disableDemand) publishers.set(seq, publish);
+        else if (scene.lateAx && seq === 2) setTimeout(publish, 20);
         else publish();
       }
     };
     client.on("message", (m: HostToCompanionMessage) => {
+      if (
+        m.type === "computer.inspect.request" &&
+        m.data.ax_frame_seq !== undefined
+      ) {
+        const seq = m.data.ax_frame_seq;
+        lookups.push(seq);
+        if (scene.demand)
+          queueMicrotask(() =>
+            publishers.get(seq)?.(
+              scene.wrongRequest ? "wrong" : m.data.request_id,
+            ),
+          );
+      }
       if (
         m.type === "computer.inspect.request" &&
         m.data.request_id.startsWith("preflight-")
@@ -309,7 +345,11 @@ async function runScene(scene: Scene = {}) {
       protocol_minor: 1,
       app_version: "1.0.0-test",
       pid: 7070,
-      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+      capabilities: [
+        "protocol.v1.1",
+        "lease.actuator_epoch",
+        ...(scene.demand ? ["ax_revision_v1", "ax_on_demand_v1"] : []),
+      ],
     });
     if (!scene.noPermissions) permissions(true);
     if (scene.beforeInput) {
@@ -399,6 +439,13 @@ async function runScene(scene: Scene = {}) {
     });
     offsetMs = scene.frameAgeMs ?? 0;
     start = performance.now();
+    if (scene.checkTemporaryMode) {
+      const rejected = await host.runTurn("点击 Videos。", { mode: "dry-run" });
+      expect(rejected.cancelledReason).toBe("mode_changed");
+      expect(host.getSettingsState().mode).toBe("drive");
+      expect(lookups).toEqual([]);
+      expect(sent).toEqual([]);
+    }
     const turn = await host.loop.submitTask(
       scene.goal ?? "点击 Videos。",
       "voice",
@@ -411,6 +458,8 @@ async function runScene(scene: Scene = {}) {
       slow,
       turn,
       sent,
+      lookups,
+      observations: host.metrics.snapshot().observations,
       wireMs,
       elapsed: performance.now() - start,
       selected,
@@ -419,6 +468,58 @@ async function runScene(scene: Scene = {}) {
     await host.stop("shutdown");
   }
 }
+
+describe("macOS demand-driven AX", () => {
+  it("rejects an unsynchronized temporary mode without changing the next drive turn", async () => {
+    const r = await runScene({ demand: true, checkTemporaryMode: true });
+    expect(r.lookups).toEqual([1, 2]);
+    expect(r.turn.status).toBe("completed");
+  });
+  it("requests one exact-frame table before and after a shortcut, counting each only once", async () => {
+    const r = await runScene({ demand: true });
+    expect(r.lookups).toEqual([1, 2]);
+    expect(r.sent).toHaveLength(1);
+    expect(r.fast).toBe(0);
+    expect(r.turn.status).toBe("completed");
+    expect(r.observations).toMatchObject({
+      axTableRequests: 2,
+      axScans: 2,
+      axTablesConsulted: 2,
+      axTablesEffective: 2,
+      axLocalPlans: 1,
+      axLocalConfirmed: 1,
+    });
+  });
+  it("does not request a tree for ordinary Fast or for a legacy session", async () => {
+    for (const scene of [
+      { demand: true, goal: "Describe this screen" },
+      { demand: true, noPermissions: true },
+      { demand: true, disableDemand: true },
+      {},
+    ])
+      expect((await runScene(scene)).lookups).toEqual([]);
+  });
+  it("rejects an unsolicited table even on the requested frame", async () => {
+    const r = await runScene({ demand: true, wrongRequest: true });
+    expect(r.lookups).toEqual([1]);
+    expect(r.fast).toBeGreaterThan(0);
+    expect(r.observations?.axLateTables).toBe(1);
+    expect(r.observations?.axScans).toBeUndefined();
+  });
+  it("distinguishes lookup misses from useful evidence", async () => {
+    const r = await runScene({ demand: true, goal: "Click Other" });
+    expect(r.lookups).toEqual([1]);
+    expect(r.fast).toBeGreaterThan(0);
+    expect(r.observations?.axTablesConsulted).toBe(1);
+    expect(r.observations?.axTablesEffective).toBeUndefined();
+  });
+  it("never replays an unverified local action or polls a missing post table", async () => {
+    const r = await runScene({ demand: true, post: "missing" });
+    expect(r.lookups).toEqual([1, 2]);
+    expect(r.sent).toHaveLength(1);
+    expect(r.observations?.axLocalConfirmed).toBeUndefined();
+  });
+});
 
 describe("exact AX tab activation", () => {
   it("activates a still-bound tab exactly once past the coordinate preflight threshold", async () => {

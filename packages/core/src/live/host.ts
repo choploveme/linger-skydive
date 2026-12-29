@@ -1046,6 +1046,8 @@ export class LiveSkydiveHost extends EventEmitter {
       getSessionId: () => this.#sessionId,
       getActiveTurnId: () => this.#currentCollectorTaskId ?? "live-turn",
       getCoordinateSpace: () => this.#resolveEffectiveCoordinateSpace(),
+      onDemandAx: () => this.#usesOnDemandAx(),
+      onAxObservation: (event) => this.#metrics.recordObservation(event),
       supportsCompanionConfirm: () =>
         this.#companionConnected &&
         this.#companionCapabilities.has("safety_guardian_v1"),
@@ -2401,6 +2403,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#settings = normalized.nextState;
 
     if (prevMode !== this.#settings.mode) {
+      this.#retireDemandAx();
       if (this.#voiceIntent) {
         this.#cancelIntent(true);
         this.#releaseSpeechHold("discard");
@@ -4046,7 +4049,9 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#fastStepStreamPreempted = false;
     this.#fastStepBaselineFrame = this.#frameStore.latest();
     this.#fastStepCoalesceBaseline =
-      this.#customExecutor === undefined && this.#settings.mode === "drive"
+      this.#customExecutor === undefined &&
+      this.#settings.mode === "drive" &&
+      !this.#usesOnDemandAx()
         ? this.#executor.captureCoalescedClickBaseline(
             this.#fastStepBaselineFrame,
           )
@@ -4142,6 +4147,8 @@ export class LiveSkydiveHost extends EventEmitter {
     if (!this.#isContextSafeForChunk(frame) || hasHeldInput) {
       return false;
     }
+    // Missing evidence cannot prove the keyboard target is clear.
+    if (this.#usesOnDemandAx()) return false;
     const ax = this.#executor.latestAxElements;
     if (hasDialogAxElement(ax) || hasFocusedEditableAxElement(ax)) {
       return false;
@@ -4157,7 +4164,10 @@ export class LiveSkydiveHost extends EventEmitter {
     ) {
       return false;
     }
-    return (this.#executor.latestAxElements?.elements.length ?? 0) === 0;
+    return (
+      !this.#usesOnDemandAx() &&
+      (this.#executor.latestAxElements?.elements.length ?? 0) === 0
+    );
   }
 
   async *#guardedStreamFast(
@@ -4924,6 +4934,20 @@ export class LiveSkydiveHost extends EventEmitter {
     return false;
   }
 
+  #retireDemandAx(): void {
+    if (!this.#negotiatedCapabilities.negotiated.includes("ax_on_demand_v1"))
+      return;
+    this.#executor.invalidateAx();
+    this.#frameRing.invalidateAx();
+  }
+
+  #usesOnDemandAx(): boolean {
+    return (
+      this.#settings.mode === "drive" &&
+      this.#negotiatedCapabilities.negotiated.includes("ax_on_demand_v1")
+    );
+  }
+
   #canActOnControl(): boolean {
     return (
       this.#loop.activeGoalAmendments.length === 0 && this.#hasControlAccess()
@@ -4988,6 +5012,15 @@ export class LiveSkydiveHost extends EventEmitter {
         typeof ext.hasHighConfidenceAxHit === "function"
           ? ext.hasHighConfidenceAxHit(cmd, frame, targetGoal)
           : false,
+      prepareLocalTable: (goal, frame, signal) => {
+        if (
+          this.#customExecutor ||
+          !this.#usesOnDemandAx() ||
+          !this.#canActOnControl()
+        )
+          return;
+        return this.#executor.prepareLocalTable(goal, frame, signal);
+      },
       freezeActionBasis: (frame) => baseExecutor.freezeActionBasis?.(frame),
       discardLocalCommand: (command) =>
         this.#executor.discardLocalCommand(command),
@@ -5886,11 +5919,27 @@ export class LiveSkydiveHost extends EventEmitter {
         (options.mode !== this.#settings.mode || inheritedTemporaryMode)
           ? options.mode
           : undefined;
+      // A turn override is host-local. Crossing the drive boundary would
+      // change who initiates AX requests without changing the native peer.
+      if (
+        temporaryMode &&
+        this.#negotiatedCapabilities.negotiated.includes("ax_on_demand_v1") &&
+        (temporaryMode === "drive") !== (this.#settings.mode === "drive")
+      ) {
+        return {
+          turnId: randomUUID(),
+          ok: false,
+          cancelledReason: "mode_changed",
+          records: [],
+          parseErrors: [],
+        };
+      }
       if (temporaryMode) {
         if (this.#temporaryModeOwner === undefined) {
           this.#temporaryModeRestoreTo = this.#settings.mode;
         }
         this.#temporaryModeOwner = modeOwnerToken;
+        if (temporaryMode !== this.#settings.mode) this.#retireDemandAx();
         this.#settings = { ...this.#settings, mode: temporaryMode };
       }
 
@@ -5967,6 +6016,7 @@ export class LiveSkydiveHost extends EventEmitter {
             restoreTo !== undefined &&
             this.#settings.mode === temporaryMode
           ) {
+            if (restoreTo !== temporaryMode) this.#retireDemandAx();
             this.#settings = { ...this.#settings, mode: restoreTo };
           }
         }
@@ -6306,12 +6356,7 @@ export class LiveSkydiveHost extends EventEmitter {
               : completedEvent.status))
           : undefined;
 
-      if (
-        !ok &&
-        error &&
-        !cancelledReason &&
-        effectiveStatus !== "paused"
-      ) {
+      if (!ok && error && !cancelledReason && effectiveStatus !== "paused") {
         this.#lastError = error;
         if (this.#server.isClientConnected && !this.#retiring) {
           const label = formatUserFacingErrorLabel(error);
@@ -6756,8 +6801,17 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#lastPointerLanding = undefined;
       this.#frameStore.resetPreflightProbe();
       this.#companionCapabilities = new Set(auth.capabilities ?? []);
+      const capabilities = [...DEFAULT_HOST_CAPABILITIES];
+      if (
+        this.#targetOs === "macos" &&
+        this.#params.macosAxOnDemand &&
+        this.#companionCapabilities.has("ax_revision_v1") &&
+        this.#companionCapabilities.has("ax_on_demand_v1")
+      ) {
+        capabilities.push("ax_on_demand_v1");
+      }
       this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
-        DEFAULT_HOST_CAPABILITIES,
+        capabilities,
         auth.capabilities,
       );
       this.#companionMicState = "off";
@@ -6816,7 +6870,7 @@ export class LiveSkydiveHost extends EventEmitter {
             "permissions",
             "mic_control",
             "turn_cancel",
-            ...DEFAULT_HOST_CAPABILITIES,
+            ...capabilities,
           ]),
         ],
         negotiated_capabilities: this.#negotiatedCapabilities.negotiated,
@@ -7057,6 +7111,7 @@ export class LiveSkydiveHost extends EventEmitter {
           (msg.type !== "ax.invalidated" &&
             !this.#acceptsCapturePart(msg.data.frame_seq, true))
         ) {
+          if (msg.type === "ax.elements") this.#executor.rejectTable(msg.data);
           return;
         }
         if (
@@ -7066,11 +7121,13 @@ export class LiveSkydiveHost extends EventEmitter {
           isProtectedBundleId(this.#composition.frontmostBundleId) ||
           this.#composition.secureInput
         ) {
+          if (msg.type === "ax.elements") this.#executor.rejectTable(msg.data);
           return;
         }
         const revisions =
           this.#negotiatedCapabilities.negotiated.includes("ax_revision_v1");
         if (msg.type === "ax.verified") {
+          if (this.#usesOnDemandAx()) break;
           if (revisions && this.#observations.verify(msg.data)) {
             this.#metrics.recordObservation("axVerified");
             this.#executor.onAxVerified(msg.data);
@@ -7092,6 +7149,7 @@ export class LiveSkydiveHost extends EventEmitter {
           break;
         }
         if (msg.type === "ax.unchanged") {
+          if (this.#usesOnDemandAx()) break;
           if (
             this.#negotiatedCapabilities.negotiated.includes("ax.unchanged_v1")
           ) {
@@ -7099,9 +7157,17 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           break;
         }
-        if (msg.data.frame_seq < (this.#frameRing.latestAx?.frame_seq ?? 0))
+        if (this.#usesOnDemandAx() && !this.#executor.expectsTable(msg.data)) {
+          this.#metrics.recordObservation("axLateTables");
           break;
-        if (revisions && !this.#observations.recordAx(msg.data)) break;
+        }
+        if (
+          msg.data.frame_seq < (this.#frameRing.latestAx?.frame_seq ?? 0) ||
+          (revisions && !this.#observations.recordAx(msg.data))
+        ) {
+          this.#executor.rejectTable(msg.data);
+          break;
+        }
         this.#metrics.recordObservation("axScans");
         const sanitizedAx = this.#frameRing.setAxElements(msg.data);
         this.#executor.onAxElements(sanitizedAx);

@@ -79,6 +79,7 @@ export const SKYDIVE_CAPABILITIES = [
   "ax_delta_stable_ids",
   "ax.unchanged_v1",
   "ax_revision_v1",
+  "ax_on_demand_v1",
   "roi_frame",
   "menu",
   "set_value",

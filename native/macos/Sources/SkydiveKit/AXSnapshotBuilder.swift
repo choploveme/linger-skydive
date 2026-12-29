@@ -671,6 +671,7 @@ struct AXObservationQueue {
     private(set) var latest: Request?
     private(set) var revision: UInt64 = 0
     private(set) var dirty = false
+    private var notifiedFrame: UInt64?
     private(set) var lastScanMs: Double = 0
 
     // Retain the approved capture anchor. An event racing a tree walk
@@ -680,7 +681,8 @@ struct AXObservationQueue {
         generation &+= 1
         latest = Request(frameSeq: current.frameSeq, captureMs: current.captureMs,
                          target: current.target, generation: generation)
-        let notify = !dirty
+        let notify = !dirty || notifiedFrame != current.frameSeq
+        notifiedFrame = current.frameSeq
         dirty = true
         return notify ? latest : nil
     }
@@ -695,6 +697,7 @@ struct AXObservationQueue {
     mutating func reset(after timeMs: Double = 0) {
         generation &+= 1
         dirty = false
+        notifiedFrame = nil
         lastScanMs = 0
         earliestCaptureMs = timeMs
         latest = nil
@@ -724,8 +727,11 @@ struct AXObservationQueue {
         return request
     }
 
-    func rescan(frameSeq: UInt64) -> Request? {
+    mutating func rescan(frameSeq: UInt64) -> Request? {
         guard let latest, latest.frameSeq == frameSeq, !latest.target.background else { return nil }
+        // Always notify if an event retires this explicit request, even if
+        // its anchor had an earlier invalidation. Preserve dirty for accept().
+        notifiedFrame = nil
         return latest
     }
 
@@ -1086,6 +1092,134 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         }
     }
 
+    // Table discovery, privacy discovery and restoration share the serial
+    // AX queue. Lifecycle bookkeeping never holds a lock over remote IPC.
+    private func prepareApplication(pid: pid_t, access: AXWindowAccess) -> AXUIElement {
+        let restricted = access.requiresWindow(for: pid)
+        attributeLifecycle.restoreAll(exceptPID: pid)
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.15)
+        // Temporarily enable Chromium/Electron accessibility trees only when not
+        // already active; restore back to false once the task/observation ends so
+        // Electron renderers do not remain permanently in VoiceOver DOM-sync mode.
+        attributeLifecycle.activateIfNeeded(pid: pid, appElement: appElement)
+
+        // A window-only walk can leave Chromium's web area dormant. Read the
+        // application role first so its renderer can publish page controls.
+        _ = copyStringAttribute(appElement, kAXRoleAttribute as CFString)
+        // WebKit exposes only the window decorations until the first focus
+        // query. Discard the reference and never read the field's contents.
+        if !restricted { _ = copyElementAttribute(appElement, kAXFocusedUIElementAttribute as CFString) }
+
+        return appElement
+    }
+
+    private func permittedRoots(_ appElement: AXUIElement, pid: pid_t, access: AXWindowAccess) -> [AXUIElement] {
+        access.roots(
+            pid: pid, application: appElement,
+            focused: copyElementAttribute(appElement, kAXFocusedWindowAttribute as CFString),
+            main: copyElementAttribute(appElement, kAXMainWindowAttribute as CFString),
+            windows: copyElementArrayAttribute(appElement, kAXWindowsAttribute as CFString) ?? [],
+            windowID: { access.ownedWindowID(of: $0, pid: pid) }
+        )
+    }
+
+    /// No names, values, selections or actionable handles leave this pass.
+    func discoverSecureRects(pid: pid_t, access: AXWindowAccess, current: () -> Bool = { true }) -> [CGRect]? {
+        guard access == currentWindowAccess, access.allowsProcess(pid), AXIsProcessTrusted(),
+              !PrivacyPolicy.desktopUnavailable(), current() else { return nil }
+        let app = prepareApplication(pid: pid, access: access)
+        let roots = permittedRoots(app, pid: pid, access: access)
+        guard !roots.isEmpty, current() else { return nil }
+        let restricted = access.requiresWindow(for: pid)
+        let focus = restricted ? nil : copyElementAttribute(app, kAXFocusedUIElementAttribute as CFString)
+        // Never use the SPI's truncated child arrays as proof of completeness.
+        // Cache only role and subrole, then follow the live child links.
+        var cache: [AXUIElement: [String: Any]] = [:]
+        let roleKeys = [kAXRoleAttribute, kAXSubroleAttribute]
+        let deadline = ProcessInfo.processInfo.systemUptime + 1.5
+        if !restricted && DynamicSPI.shared.isEnabled() {
+            for root in roots.prefix(2) {
+                guard current() else { return nil }
+                if let tree = DynamicSPI.shared.copySafeHierarchy(root: root, attributes: roleKeys,
+                                                                  maxArrayCount: 128, maxDepth: 24) {
+                    cache.merge(tree) { first, _ in first }
+                }
+            }
+        }
+        func permitted(_ node: AXUIElement) -> Bool {
+            var owner: pid_t = 0
+            return AXUIElementGetPid(node, &owner) == .success && owner == pid && access.permits(node, pid: pid)
+        }
+        func bounds(_ node: AXUIElement) -> CGRect? {
+            guard permitted(node) else { return nil }
+            let g = attributes(of: node, [kAXPositionAttribute, kAXSizeAttribute])
+            guard let p = g[0], let s = g[1], CFGetTypeID(p) == AXValueGetTypeID(),
+                  CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+            var origin = CGPoint.zero, size = CGSize.zero
+            guard AXValueGetValue(p as! AXValue, .cgPoint, &origin),
+                  AXValueGetValue(s as! AXValue, .cgSize, &size) else { return nil }
+            return CGRect(origin: origin, size: size)
+        }
+        // Probe focused controls even when omitted from all window child lists.
+        var starts = roots
+        if let focus, permitted(focus) { starts.insert(focus, at: 0) }
+        func inspect(_ node: AXUIElement) -> AXPrivacyWalk.Step<AXUIElement> {
+            guard permitted(node) else { return .unknown }
+            AXUIElementSetMessagingTimeout(node, 0.08)
+            let role: String
+            let subrole: String?
+            let children: CFTypeRef?
+            if let attrs = cache[node], let cachedRole = attrs[kAXRoleAttribute] as? String,
+               let cachedSubrole = attrs[kAXSubroleAttribute] as? String {
+                role = cachedRole
+                subrole = cachedSubrole
+                children = self.attributes(of: node, [kAXChildrenAttribute])[0]
+            } else {
+                let fields = self.attributes(of: node, roleKeys + [kAXChildrenAttribute])
+                guard let name = fields[0] as? String, !name.isEmpty else { return .unknown }
+                role = name
+                subrole = fields[1] as? String
+                children = fields[2]
+            }
+            if AXSecurityFilter.isSecureNode(role: role, subrole: subrole) { return .sensitive }
+            // AXValue error results for unsupported/empty attributes are
+            // normal on leaves. Never conflate a timeout with an empty list.
+            var unreadable = false
+            func array(_ value: CFTypeRef?) -> [AXUIElement] {
+                if let items = value as? [AXUIElement] { return items }
+                var code = AXError.failure
+                if let value, CFGetTypeID(value) == AXValueGetTypeID(),
+                   AXValueGetValue(value as! AXValue, .axError, &code),
+                   code == .attributeUnsupported || code == .noValue { return [] }
+                unreadable = true
+                return []
+            }
+            func links(_ key: String) -> [AXUIElement] {
+                var raw: CFTypeRef?
+                switch AXUIElementCopyAttributeValue(node, key as CFString, &raw) {
+                case .noValue, .attributeUnsupported: return []
+                case .success: return array(raw)
+                default: unreadable = true; return []
+                }
+            }
+            let items = AXChildLinks.expand(role: role, children: array(children),
+                sheets: { links("AXSheets") }, contents: { links(kAXContentsAttribute) },
+                visible: { links(kAXVisibleChildrenAttribute) }, focused: { nil })
+            let sheet = role == "AXSheet" || role == "AXDialog"
+            // Focus alone cannot prove that an empty dialog has no other
+            // sensitive inputs. Cover the dialog and still inspect the focus.
+            if sheet && (unreadable || items.isEmpty) { return .sensitive }
+            if unreadable { return .unknown }
+            // A scroll viewport or sheet is a bounded fallback. An unreadable
+            // top-level window must not poison the cache with a black frame.
+            return .children(items, clips: sheet || role == "AXScrollArea")
+        }
+        return AXPrivacyWalk.collect(roots: starts, current: {
+            current() && self.currentWindowAccess == access && ProcessInfo.processInfo.systemUptime < deadline
+        }, bounds: bounds, read: inspect)
+    }
+
     public func captureFrontmostSnapshot(
         frameSeq: UInt64,
         preferredBundleID: String? = nil,
@@ -1116,28 +1250,8 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             return tableRevision
         }
         let restricted = access.requiresWindow(for: pid)
-        attributeLifecycle.restoreAll(exceptPID: pid)
-        let appElement = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appElement, 0.15)
-        // Temporarily enable Chromium/Electron accessibility trees only when not
-        // already active; restore back to false once the task/observation ends so
-        // Electron renderers do not remain permanently in VoiceOver DOM-sync mode.
-        attributeLifecycle.activateIfNeeded(pid: pid, appElement: appElement)
-
-        // A window-only walk can leave Chromium's web area dormant. Read the
-        // application role first so its renderer can publish page controls.
-        _ = copyStringAttribute(appElement, kAXRoleAttribute as CFString)
-        // WebKit exposes only the window decorations until the first focus
-        // query. Discard the reference and never read the field's contents.
-        if !restricted { _ = copyElementAttribute(appElement, kAXFocusedUIElementAttribute as CFString) }
-
-        let rootElements = access.roots(
-            pid: pid, application: appElement,
-            focused: copyElementAttribute(appElement, kAXFocusedWindowAttribute as CFString),
-            main: copyElementAttribute(appElement, kAXMainWindowAttribute as CFString),
-            windows: copyElementArrayAttribute(appElement, kAXWindowsAttribute as CFString) ?? [],
-            windowID: { access.ownedWindowID(of: $0, pid: pid) }
-        )
+        let appElement = prepareApplication(pid: pid, access: access)
+        let rootElements = permittedRoots(appElement, pid: pid, access: access)
         guard !rootElements.isEmpty else { return nil }
 
         var candidates: [CandidateNode] = []
@@ -1267,23 +1381,11 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 shortcut = nil
             }
 
-            var childElements = (props[7] as? [AXUIElement]) ?? []
-            // macOS 26 Tahoe empty-shell AXSheet probe: also inspect contents/visibleChildren/focused
-            // when a sheet reports empty AXChildren so Save/Open sheets never appear empty.
-            if childElements.isEmpty && (role == "AXSheet" || role == "AXDialog") {
-                if let contents = copyElementArrayAttribute(el, kAXContentsAttribute as CFString), !contents.isEmpty {
-                    childElements = contents
-                } else if let visible = copyElementArrayAttribute(el, kAXVisibleChildrenAttribute as CFString), !visible.isEmpty {
-                    childElements = visible
-                } else if !restricted, let focusedChild = copyElementAttribute(appElement, kAXFocusedUIElementAttribute as CFString) {
-                    childElements = [focusedChild]
-                }
-            }
-            if role == "AXWindow", let sheets = copyElementArrayAttribute(el, "AXSheets" as CFString), !sheets.isEmpty {
-                for sheet in sheets where !childElements.contains(where: { CFEqual($0, sheet) }) {
-                    childElements.append(sheet)
-                }
-            }
+            let childElements = AXChildLinks.expand(role: role, children: (props[7] as? [AXUIElement]) ?? [],
+                sheets: { copyElementArrayAttribute(el, "AXSheets" as CFString) ?? [] },
+                contents: { copyElementArrayAttribute(el, kAXContentsAttribute as CFString) ?? [] },
+                visible: { copyElementArrayAttribute(el, kAXVisibleChildrenAttribute as CFString) ?? [] },
+                focused: { restricted ? nil : copyElementAttribute(appElement, kAXFocusedUIElementAttribute as CFString) })
             // Detect whether this row/group contains an AXSecureTextField sibling or nested
             // descendant (e.g. AXRow -> AXGroup -> ... -> AXSecureTextField) in BOTH SPI and
             // non-SPI paths. Scans all direct children and row/group descendants up to `maxDepth`;

@@ -556,10 +556,7 @@ function promoteBareAnnotationShape(
   frontmostApp: string | undefined,
   targetGoal: string | undefined,
 ): LiveCommand {
-  if (
-    cmd.kind !== "gui" ||
-    (cmd.verb !== "circle" && cmd.verb !== "ellipse")
-  ) {
+  if (cmd.kind !== "gui" || (cmd.verb !== "circle" && cmd.verb !== "ellipse")) {
     return cmd;
   }
   const shouldPromote =
@@ -3190,8 +3187,26 @@ export class LiveLoop {
         !drainedNotes.length &&
         this.#params.reflectMode === "smart" &&
         permitted();
+      if (
+        mayPropose &&
+        this.#os === "macos" &&
+        this.#getMode() === "drive" &&
+        executionFrame &&
+        this.#frames.latest() === executionFrame
+      ) {
+        const lookup = this.#executor.prepareLocalTable?.(
+          effectiveGoal,
+          executionFrame,
+          signal,
+        );
+        if (lookup) {
+          await lookup;
+          if (signal.aborted || handle.interruptStatus) break;
+        }
+      }
       const scroll =
         mayPropose &&
+        permitted() &&
         this.#os === "macos" &&
         this.#getMode() === "drive" &&
         executionFrame
@@ -3201,11 +3216,11 @@ export class LiveLoop {
               permitted,
             )
           : undefined;
-      // A synchronous first-step proposal only. A miss has no extra frame
-      // wait and goes straight to the regular Fast / Slow path.
+      // A miss goes straight to the regular Fast / Slow path.
       const control =
         !scroll &&
         mayPropose &&
+        permitted() &&
         executionFrame &&
         stepTs - executionFrame.ts < this.#params.finalVoiceFrameReuseMs &&
         this.#frames.latest()?.seq === executionFrame.seq
@@ -3999,7 +4014,34 @@ export class LiveLoop {
             status: handle.interruptStatus ?? "cancelled",
             reason: handle.interruptReason,
           };
-        const moved = !prevStale && postFrame && scroll.verified(postFrame);
+        if (!prevStale && postFrame && !stepHadError && !stepHadPreempted) {
+          // A smooth scroll may have advanced while the input receipt was
+          // being checked. Bind both lookup and verification to the same frame.
+          const latest = this.#frames.latest();
+          if (
+            latest &&
+            latest.seq >= postFrame.seq &&
+            latest.frameGen === postFrame.frameGen &&
+            latest.activeDisplayId === postFrame.activeDisplayId &&
+            latest.companionSeq > postFrame.companionSeq
+          )
+            postFrame = latest;
+          const evidence = scroll.requestEvidence?.(postFrame, signal);
+          if (evidence) {
+            await evidence;
+            if (signal.aborted || handle.interruptStatus)
+              return {
+                steps: reportedSteps(),
+                status: handle.interruptStatus ?? "cancelled",
+                reason: handle.interruptReason,
+              };
+          }
+        }
+        const moved =
+          !signal.aborted &&
+          !prevStale &&
+          postFrame &&
+          scroll.verified(postFrame);
         this.#logger?.info("skydive.live.explicit_scroll", {
           verified: !!moved,
         });
@@ -5296,6 +5338,7 @@ export class LiveLoop {
     if (input.executionFrame)
       this.#executor.freezeActionBasis?.(input.executionFrame);
     const axHint =
+      this.#params.fastAxHints &&
       input.executionFrame &&
       !input.localCommand &&
       safeFrames.at(-1) === input.executionFrame

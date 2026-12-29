@@ -822,6 +822,8 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       }
       assertFields(
         typeof d.table_id === "string" &&
+          (d.request_id === undefined ||
+            (isNonEmptyString(d.request_id) && d.request_id.length <= 128)) &&
           (d.arrived_from === undefined ||
             (isRecord(d.arrived_from) &&
               typeof d.arrived_from.table_id === "string" &&
