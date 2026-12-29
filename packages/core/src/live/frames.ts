@@ -711,6 +711,28 @@ export function parseRoiRefinementFallback(
 const ABSENT_CLAIM_RE =
   /\b(?:absent|not\s+found|not\s+visible|not\s+present|missing|does\s+not\s+exist|doesn't\s+exist|cannot\s+find|can't\s+find|couldn't\s+find|no\s+such|unavailable|unable\s+to\s+locate|not\s+on\s+(?:this|the)\s+screen)\b/i;
 const NEGATIVE_CLICK_INTENT_RE = /\b(?:do\s+not|don't|never)\s+click\b/i;
+// A focused review is narrower than ROI eligibility. A named target must
+// not override a workflow, a timing condition or a read-only instruction.
+export function isSingleTargetReviewGoal(goal: string): boolean {
+  const objective = extractRoiTargetObjective(goal);
+  if (
+    !objective ||
+    goal.includes(" | Live user updates:") ||
+    MULTI_STEP_WORKFLOW_RE.test(objective) ||
+    NEGATIVE_CLICK_INTENT_RE.test(objective) ||
+    /[\r\n?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch)\b|(?:不要|别点|禁止|等待|等到|如果|出现时|以后)/iu.test(
+      objective,
+    )
+  )
+    return false;
+  return (
+    hasExplicitRoiTargetLabel(goal) ||
+    /^(?:please\s+)?(?:(?:left|right|double)[ -]?)?(?:click|tap|select|choose|toggle|tick|untick)\b|^(?:请)?(?:帮我)?(?:点击|单击|双击|右键|点一下|点选|勾选|选中)/iu.test(
+      objective,
+    )
+  );
+}
+
 const GROUNDING_WRAPPER_PREAMBLE_RE =
   /^\s*Single-screen\s+desktop\s+grounding\s+check:[^\n]*\r?\n(?=\s*Target\s+request\s*:)/i;
 

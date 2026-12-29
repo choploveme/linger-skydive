@@ -363,6 +363,127 @@ function countMessageImages(msg: ChatMessage | undefined): number {
 // ---------------------------------------------------------------------------
 
 describe("LiveLoop & SlowGear", () => {
+  it.each([
+    ["Click Export", 'done "not sure"', true],
+    ["点击右上角的下载按钮", "noop", true],
+    ["Target: right arrow in the toolbar", "done", true],
+    ["Click Export then enter a filename", "done", false],
+    ["Target: click Export then type a name", "done", false],
+    ["Click Export twice", "done", false],
+    ["Click the button when it turns green", "done", false],
+    ["Do not click Export", "done", false],
+    ["Which button should I click?", "done", false],
+    ["Click Export", 'escalate "need help"', false],
+    ["Click Export", "click 20 30\ndone", false],
+  ] as const)(
+    "routes %s / %s without interpreting the done summary",
+    async (goal, first, focused) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      const executor = new FakeExecutor(clock);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      model.enqueueFast([first + "\n"]);
+      try {
+        await loop.submitTask(goal);
+        const text = extractMessageText(model.slowRequests[0]?.at(-1));
+        expect(text).toContain(goal);
+        expect(text.includes("single visual target")).toBe(focused);
+        expect(text.includes("milestone plan")).toBe(!focused);
+        if (focused) {
+          expect(text).toContain("pixel");
+          expect(text).toContain("keep_running");
+          expect(text).not.toContain("run_shell");
+          expect(text).not.toContain("absent");
+          expect(executor.calls).toHaveLength(0);
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each(["guide", "dry-run", "changed", "private"] as const)(
+    "keeps normal review for %s screens",
+    async (scenario) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+      const loop = new LiveLoop({
+        model,
+        executor: new FakeExecutor(clock),
+        frames,
+        getMode: () =>
+          scenario === "guide" || scenario === "dry-run" ? scenario : "drive",
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      model.enqueueFast(async function* () {
+        if (scenario === "changed" || scenario === "private") {
+          frames.setLatest(
+            makeFrame(3, clock.now, { secureInput: scenario === "private" }),
+          );
+        }
+        yield 'done "uncertain"\n';
+      });
+      try {
+        await loop.submitTask("Click the arrow");
+        expect(extractMessageText(model.slowRequests[0]?.at(-1))).toContain(
+          "milestone plan",
+        );
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it("routes a recovered target through Fast and verifies the actual action normally", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      getCoordinateSpace: () => "norm1000",
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    model.enqueueFast(['done "uncertain"\n'], ["click 450 320\ndone\n"]);
+    model.enqueueSlow({
+      content:
+        '{"goal_met":false,"keep_running":true,"next_plan":"click 450 320"}',
+      elapsedMs: 10,
+    });
+    try {
+      const result = await loop.submitTask("Click the toolbar icon");
+      expect(result.status).toBe("completed");
+      expect(model.slowRequests).toHaveLength(2);
+      expect(extractMessageText(model.slowRequests[0]?.at(-1))).toContain(
+        "single visual target",
+      );
+      expect(extractMessageText(model.slowRequests[0]?.at(-1))).toContain(
+        "0..1000",
+      );
+      expect(extractMessageText(model.slowRequests[1]?.at(-1))).toContain(
+        "milestone plan",
+      );
+      expect(extractMessageText(model.fastRequests[1]?.at(-1))).toContain(
+        "click 450 320",
+      );
+      expect(executor.calls.map((c) => c.command.raw)).toEqual([
+        "click 450 320",
+      ]);
+    } finally {
+      await loop.close();
+    }
+  });
+
   it.each(["completed", "paused", "plan", "abort", "supplement", "rescue"])(
     "keeps the same task and ignores a stale Slow %s after new speech",
     async (scenario) => {

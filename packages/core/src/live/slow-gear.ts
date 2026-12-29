@@ -141,6 +141,8 @@ export interface SlowGearReflectInput extends PointerFeedback {
   readonly postFrame?: LiveFrame;
   readonly postFrameVisionShm?: VisionShmDescriptor;
   readonly attachPostFrame?: boolean;
+  /** Present only for a single, unacted visual target. Re-check after model awaits. */
+  readonly isTargetFrameCurrent?: () => boolean;
   readonly warnings: readonly string[];
   readonly stalledBursts?: number;
   readonly maxStalledBursts?: number;
@@ -815,7 +817,10 @@ export class SlowGear {
         ? [frameToLedgerImage(attachableFrame, input.postFrameVisionShm)]
         : [];
 
+    const focused =
+      !!attachableFrame && input.isTargetFrameCurrent?.() === true;
     const reflectText = slowReflectTurn({
+      singleTarget: focused,
       ts: startedAt,
       goal: input.goal,
       step: input.step,
