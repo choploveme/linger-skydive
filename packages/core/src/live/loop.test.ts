@@ -3034,6 +3034,9 @@ describe("Direct request completion evidence", () => {
     "不要点击导出按钮，只告诉我位置",
     "Locate the Export button",
     "Please don't click Save",
+    "Click Save, do not click Cancel or Save",
+    "Click Save | Live user updates: do not click",
+    "Read-only: Click Save, do not click Cancel",
     "Point to Login",
   ])("blocks a proposed click for %s", async (goal) => {
     const { loop, model, executor } = fixture();
@@ -3046,6 +3049,38 @@ describe("Direct request completion evidence", () => {
     expect(executor.calls).toHaveLength(0);
     await loop.close();
   });
+
+  it.each([
+    ["Wait, don't click Save, click Cancel instead", true],
+    ["别点保存，改点取消", true],
+    ["Don't click anything", false],
+    ["先别点，只告诉我在哪里", false],
+  ] as const)(
+    "checks the latest amendment before dispatching a proposed click (%s)",
+    async (amendment, allowed) => {
+      const { loop, model, executor } = fixture();
+      model.enqueueFast(
+        ['move 20 20\ndone "located"\n'],
+        ['click 70 80\ndone "clicked"\n'],
+      );
+      model.enqueueSlow(async () => {
+        expect(loop.amendActiveTask(amendment)).toBe(true);
+        return {
+          content: '{"goal_met":true,"keep_running":false}',
+          elapsedMs: 1,
+        };
+      });
+      try {
+        await loop.submitTask("Click Save");
+        expect(model.fastRequests).toHaveLength(2);
+        expect(executor.calls.map((c) => c.command.raw)).toEqual(
+          allowed ? ["move 20 20", "click 70 80"] : ["move 20 20"],
+        );
+      } finally {
+        await loop.close();
+      }
+    },
+  );
 
   it("keeps pure Q&A fast and permits an already satisfied state", async () => {
     const { loop, model } = fixture();
@@ -3166,6 +3201,11 @@ describe("Direct request completion evidence", () => {
     "Toggle Dark Mode, do not click Reset",
     "点击保存，不要点击保存为",
     "Click Save As, do not click Save",
+    "Don't click Save, click Cancel instead",
+    "Click Submit if valid; otherwise do not click.",
+    "Open Settings and click Save, do not click Reset",
+    "Click Save, do not click Cancel or Delete",
+    "Type 'do not click' into the search box",
   ])(
     "allows the requested action with a narrow exclusion in %s",
     async (goal) => {

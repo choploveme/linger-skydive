@@ -126,6 +126,11 @@ describe("WHI-2014: Multi-step 4K ROI gating, ax.verified hint freshness, and pr
       ["Toggle Dark Mode, do not click Reset", false, true],
       ["Click Submit twice, do not click Cancel", false],
       ['Type "do not click" into the search box', false],
+      ["Type 'do not click' into the search box", false],
+      ["Click Save, do not click Cancel or Delete", false, true],
+      ["Click Save, do not click Cancel or Save", false],
+      ["Open Settings and click Save, do not click Reset", false],
+      ["Click Submit if valid; otherwise do not click.", false],
       ["Drag the slider without clicking Reset", false],
       [
         "Click Save. If it is not on screen, do NOT click anything.",

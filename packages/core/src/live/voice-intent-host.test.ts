@@ -631,6 +631,7 @@ describe("Paused click clarification", () => {
     nowMs = Date.now,
     labels?: readonly string[],
     question = "你是指 Login 吗？",
+    goal = "点击页面上loin。",
   ) {
     const pair = createInMemoryCompanionTransportPair();
     const issued: string[] = [];
@@ -736,7 +737,7 @@ describe("Paused click clarification", () => {
       relaunch_required: false,
     });
     frame(1);
-    const result = await host.runTurn("点击页面上loin。", {
+    const result = await host.runTurn(goal, {
       fromSpeech: !!voiceIntent,
     });
     expect(result).toMatchObject({
@@ -822,6 +823,23 @@ describe("Paused click clarification", () => {
     }
     client.sendEnvelope("input.text", { source: "voice", text: "X" });
     await vi.waitFor(() => expect(issued).toEqual(["say", "click"]));
+  });
+
+  it("resumes the confirmed control while preserving a separate exclusion", async () => {
+    const goal = "Click Sav, do not click Cancel";
+    const { host, frame, issued, prompts } = await setup(
+      false,
+      Date.now,
+      ["Save"],
+      "Did you mean Save?",
+      goal,
+    );
+    frame(2);
+    expect((await host.runTurn("Save", { fromSpeech: true })).status).toBe(
+      "completed",
+    );
+    expect(prompts[1]).toContain(goal + " | Live user updates: Save");
+    expect(issued).toEqual(["say", "click"]);
   });
 
   it("routes a spoken correction through intent triage while the task is waiting", async () => {
