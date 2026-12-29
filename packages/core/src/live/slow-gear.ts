@@ -243,7 +243,11 @@ const ROI_ZOOM_DIRECTIVE_RE =
 const INLINE_ROI_ZOOM_RE =
   /\broi_zoom\s+[([{\s]{0,4}([+-]?\d+(?:\.\d+)?)(?:\s*,\s*|\s+;\s*|\s+)([+-]?\d+(?:\.\d+)?)(?:\s*[)\]}]\s*,?\s*|\s*,\s*|\s+;\s*|\s+)([+-]?\d+(?:\.\d+)?)(?:\s*,\s*|\s+;\s*|\s+)([+-]?\d+(?:\.\d+)?)(?=$|[\s)\]}`.,;!?])/i;
 const INLINE_ROI_DISALLOWED_PREFIX_RE =
-  /\bstep\s+[2-9]\b|(?:^|[\s.;!?])[2-9][.)、]\s|\b(?:if|otherwise|else|fallback|do\s+not|don't|never|without|previous|after|once|when|unless|then|already\s+(?:ran|executed|zoomed|probed|checked|tried)|click|double[\s-]?click|right[\s-]?click|tap|press|type|scroll|drag|open_app|open_url|switch_display|hotkey|hold_key|key_down|close|dismiss|select|choose|focus|toggle|check|uncheck|move|wait|window|mouse_down|mouse_up|run_shell|run_bash|run_code|recall_history)\b|(?:^|[:.)、]\s*)open\b|(?:如果|否则|若|不要|别|已经|点击|双击|右键|输入|滚动|拖动|拖拽|打开|关闭|选择|等待)/iu;
+  /\bstep\s+[2-9]\b|(?:^|[\s.;!?])[2-9][.)、]\s|\b(?:if|otherwise|else|fallback|avoid|skip|omit|ignore|forgo|do\s+not|don't|never|without|instead\s+of|previous|after|once|when|unless|then|already\s+(?:ran|executed|zoomed|probed|checked|tried)|click|double[\s-]?click|right[\s-]?click|tap|press|type|scroll|drag|open_app|open_url|switch_display|hotkey|hold_key|key_down|close|dismiss|select|choose|focus|toggle|check|uncheck|move|wait|window|mouse_down|mouse_up|run_shell|run_bash|run_code|recall_history|say|reply|tell|ask)\b|(?:^|[:.)、]\s*)open\b|(?:如果|否则|若|不要|别|避免|跳过|无需|不用|已经|点击|双击|右键|输入|滚动|拖动|拖拽|打开|关闭|选择|等待)/iu;
+const INLINE_ROI_POSITIVE_PREFIX_RE =
+  /^(?:[-*•]\s+)?(?:(?:step\s*1\s*[:.)-]?\s*|[1１][.)、]\s*)?(?:(?:first|initially|start\s+by|begin\s+by|先|首先)\s*[,:：]?\s*)?(?:(?:use|run|call|execute|issue|invoke|probe(?:\s+with)?|zoom(?:\s+in)?(?:\s+(?:with|via|using|on|to\b[^:：]{0,40}))?|inspect(?:\s+(?:with|via|using|at|the\b[^:：]{0,40}))?|使用|调用|执行|放大[^:：]{0,20})\s*[:：-]?\s*)?)?`?$/iu;
+const INLINE_ROI_TRAILING_CONDITION_RE =
+  /\b(?:only\s+if|if\b|unless\b|when\b|whenever\b|in\s+case\b|otherwise\b|fallback\b|as\s+a\s+fallback)\b|(?:仅当|只有当|如果|若|否则|失败时|找不到时|兜底)/iu;
 const MAX_INLINE_ROI_ROUNDS = 2;
 const PROSE_BASH_FOLLOWING_WORDS = new Set([
   "button",
@@ -644,23 +648,129 @@ export function parseRoiZoomDirective(
 }
 
 /**
- * Extracts a leading Step-1 `roi_zoom X Y W H` probe embedded inside SlowGear
- * prose plans (e.g. `"Step 1: roi_zoom 785 690 110 40 ... Step 2: click ..."`
+ * Extracts an unconditional leading Step-1 `roi_zoom X Y W H` probe embedded
+ * inside SlowGear prose plans (e.g. `"Step 1: roi_zoom 785 690 110 40 ... Step 2: click ..."`
  * or `"1) Zoom to confirm...: roi_zoom 500 425 220 80 ... 2) click ..."`).
- * Strictly ignores conditional fallbacks (`"If not found, roi_zoom ..."`) and
- * post-click re-zooms so SlowGear only auto-executes genuine Step-1 zooms.
+ * Strictly ignores quoted text, avoidance/prohibition prefixes (`"Avoid roi_zoom ..."`),
+ * both leading and trailing conditions (`"Use roi_zoom ... only if the click fails."`),
+ * and post-click re-zooms so SlowGear only auto-executes genuine unconditional Step-1 zooms.
  */
 export function extractLeadingInlineRoiZoomDirective(
   plan: string,
 ): LiveRoiZoomDirective | undefined {
   const trimmed = plan.trim();
   if (!trimmed || trimmed.length > 2_000) return undefined;
-  const match = INLINE_ROI_ZOOM_RE.exec(trimmed);
+
+  // If a declarative preamble precedes an explicit `Step 1:` / `1)` marker
+  // (e.g. `"Target exists: ... Step 1: roi_zoom ..."`), validate that the
+  // preamble is outside quotes and contains no disallowed actions/conditions.
+  let scanSource = trimmed;
+  const step1Match =
+    /(?:^|[\s.;!?。！？])(?:step\s*1\s*[:.)-]|[1１][.)、])\s*/iu.exec(trimmed);
+  if (step1Match && step1Match.index > 0) {
+    const preamble = trimmed.slice(0, step1Match.index);
+    let preSingle = false;
+    let preDouble = false;
+    for (let i = 0; i < preamble.length; i += 1) {
+      const ch = preamble[i]!;
+      if (ch === "'" && !preDouble) {
+        const prev = i > 0 ? preamble[i - 1]! : " ";
+        const next = i + 1 < preamble.length ? preamble[i + 1]! : " ";
+        if (!(/[A-Za-z]/.test(prev) && /[A-Za-z]/.test(next))) {
+          preSingle = !preSingle;
+        }
+      } else if (ch === '"' && !preSingle) {
+        preDouble = !preDouble;
+      }
+    }
+    if (!preSingle && !preDouble) {
+      if (INLINE_ROI_DISALLOWED_PREFIX_RE.test(preamble.trim())) {
+        return undefined;
+      }
+      scanSource = trimmed.slice(step1Match.index).trim();
+    }
+  }
+
+  // Slice out ONLY the first executable sentence/step outside quotes.
+  let firstEnd = scanSource.length;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < scanSource.length; i += 1) {
+    const ch = scanSource[i]!;
+    if (ch === "'" && !inDouble) {
+      const prev = i > 0 ? scanSource[i - 1]! : " ";
+      const next = i + 1 < scanSource.length ? scanSource[i + 1]! : " ";
+      if (!(/[A-Za-z]/.test(prev) && /[A-Za-z]/.test(next))) {
+        inSingle = !inSingle;
+      }
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+    if (ch === "\n" || ch === ";" || ch === "；" || ch === "。") {
+      firstEnd = i;
+      break;
+    }
+    if (
+      (ch === "." || ch === "!" || ch === "?") &&
+      (i + 1 >= scanSource.length || /\s/.test(scanSource[i + 1]!))
+    ) {
+      // Do not split on numeric step markers like "1. roi_zoom ...".
+      const before = scanSource.slice(0, i).trim();
+      if (!(ch === "." && /^(?:[-*•]\s+)?\d+$/.test(before))) {
+        firstEnd = i;
+        break;
+      }
+    }
+    if (
+      i > 0 &&
+      /\s/.test(scanSource[i - 1]!) &&
+      /^(?:step\s*[2-9]\b|[2-9][.)、]\s)/iu.test(scanSource.slice(i))
+    ) {
+      firstEnd = i;
+      break;
+    }
+  }
+
+  const firstUnit = scanSource.slice(0, firstEnd).trim();
+  if (!firstUnit) return undefined;
+
+  const match = INLINE_ROI_ZOOM_RE.exec(firstUnit);
   if (!match) return undefined;
-  const prefix = trimmed.slice(0, match.index);
+
+  // Reject matches inside single or double quotes.
+  let qSingle = false;
+  let qDouble = false;
+  for (let i = 0; i < match.index; i += 1) {
+    const ch = firstUnit[i]!;
+    if (ch === "'" && !qDouble) {
+      const prev = i > 0 ? firstUnit[i - 1]! : " ";
+      const next = i + 1 < firstUnit.length ? firstUnit[i + 1]! : " ";
+      if (!(/[A-Za-z]/.test(prev) && /[A-Za-z]/.test(next))) {
+        qSingle = !qSingle;
+      }
+    } else if (ch === '"' && !qSingle) {
+      qDouble = !qDouble;
+    }
+  }
+  if (qSingle || qDouble) return undefined;
+
+  const prefix = firstUnit.slice(0, match.index);
   if (INLINE_ROI_DISALLOWED_PREFIX_RE.test(prefix)) {
     return undefined;
   }
+  if (!INLINE_ROI_POSITIVE_PREFIX_RE.test(prefix.trim())) {
+    return undefined;
+  }
+
+  const suffix = firstUnit.slice(match.index + match[0].length);
+  if (INLINE_ROI_TRAILING_CONDITION_RE.test(suffix)) {
+    return undefined;
+  }
+
   return buildRoiZoomDirective(match[0].trim(), [
     match[1]!,
     match[2]!,
@@ -1098,7 +1208,7 @@ export class SlowGear {
       }
 
       const inlineRoi =
-        inlineRoiRounds < MAX_INLINE_ROI_ROUNDS
+        decision.shouldContinue && inlineRoiRounds < MAX_INLINE_ROI_ROUNDS
           ? extractLeadingInlineRoiZoomDirective(plan)
           : undefined;
       if (inlineRoi) {

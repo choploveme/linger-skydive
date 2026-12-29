@@ -1271,4 +1271,485 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
     expect(fallbackGui[0]?.args.x).toBe(978);
     expect(fallbackGui[0]?.args.y).toBe(975);
   });
+
+  it("enforces PR #89 review invariants: read-only prohibitions, user-confirmation pause, comma-less conditionals, drag reply validation, trailing inline-roi conditions, speech-only quadrant rescue, and post-guard drag logging", async () => {
+    const frame4k = makeFrame({
+      width: 1280,
+      height: 720,
+      sourceWidth: 3840,
+      sourceHeight: 2160,
+    });
+    const frame1080 = makeFrame({
+      width: 1280,
+      height: 720,
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+    });
+
+    // 1) P1 — Read-only Chinese prohibition ("只告诉我删除按钮在哪里，不要点击。") and
+    //    negative-answer Q&A ("Check if the build passed") MUST NOT wake Slow, run
+    //    quadrant rescue, or emit a rescue click plan.
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "没找到", "", {
+        mode: "drive",
+        taskGoal: "只告诉我删除按钮在哪里，不要点击。",
+      }),
+    ).toBe(false);
+    expect(
+      shouldTriggerHighResQuadrantRescue(frame4k, "not found", "", {
+        mode: "drive",
+        taskGoal: "Check if the build passed",
+      }),
+    ).toBe(false);
+
+    // 1a) Read-only prohibition with bare `done "没找到"` wakes Slow, Slow concludes,
+    //     MUST NOT launch quadrant rescue or dispatch any GUI click.
+    let roInspectCalls = 0;
+    const roDispatched: LiveCommand[] = [];
+    const roLoop = new LiveLoop({
+      model: {
+        async *streamFast() {
+          yield 'done "没找到"\n';
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          return {
+            content: JSON.stringify({
+              goal_met: true,
+              keep_running: false,
+              next_plan: "",
+              user_reply: "当前画面中没有找到删除按钮。",
+            }),
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd): Promise<LiveActionResult> {
+          roDispatched.push(cmd);
+          return { command: cmd, ok: true, startedAt: 1, finishedAt: 2 };
+        },
+      },
+      frames: new StaticFrameSource(frame4k),
+      getCoordinateSpace: () => "norm1000",
+      hasHighConfidenceAxHit: () => false,
+      inspectRoi: async ({ rect }) => {
+        roInspectCalls += 1;
+        return {
+          jpeg: makeTestJpeg(64, 64, 55),
+          width: 512,
+          height: 512,
+          source: "companion_inspect",
+          actualRect: rect,
+        };
+      },
+      params: {
+        maxStepsPerTask: 3,
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 10,
+        reflectMode: "smart",
+      },
+    });
+    await roLoop.submitTask("只告诉我删除按钮在哪里，不要点击。");
+    expect(roInspectCalls).toBe(0);
+    expect(roDispatched.filter((c) => c.kind === "gui")).toHaveLength(0);
+    expect(roDispatched.some((c) => c.kind === "reply")).toBe(true);
+
+    // 1b) Negative-answer Q&A ("Check if the build passed") with Fast `say` + `done`
+    //     MUST stay Fast-only (0 Slow calls, 0 GUI dispatches, 0 ROI crops).
+    let qaBuildSlowCalls = 0;
+    const qaBuildDispatched: LiveCommand[] = [];
+    const qaBuildLoop = new LiveLoop({
+      model: {
+        async *streamFast() {
+          yield 'say "I cannot see a build status indicator on screen."\ndone "not found"\n';
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          qaBuildSlowCalls += 1;
+          return {
+            content: JSON.stringify({
+              goal_met: true,
+              keep_running: false,
+              next_plan: "",
+              user_reply: "",
+            }),
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd): Promise<LiveActionResult> {
+          qaBuildDispatched.push(cmd);
+          return { command: cmd, ok: true, startedAt: 1, finishedAt: 2 };
+        },
+      },
+      frames: new StaticFrameSource(frame4k),
+      getCoordinateSpace: () => "norm1000",
+      params: {
+        maxStepsPerTask: 3,
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 10,
+        reflectMode: "smart",
+      },
+    });
+    await qaBuildLoop.submitTask("Check if the build passed");
+    expect(qaBuildSlowCalls).toBe(0);
+    expect(qaBuildDispatched.filter((c) => c.kind === "gui")).toHaveLength(0);
+    expect(qaBuildDispatched.filter((c) => c.kind === "reply")).toHaveLength(1);
+
+    // 2) P1 — Inline `roi_zoom` MUST NOT run when Slow pauses for user confirmation
+    //    (`goal_met: false, keep_running: false, user_reply: "Should I save?"`).
+    let confirmSlowCalls = 0;
+    let confirmInspectCalls = 0;
+    const confirmDispatched: LiveCommand[] = [];
+    const confirmLoop = new LiveLoop({
+      model: {
+        async *streamFast() {
+          yield 'escalate "ask user before saving"\n';
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          confirmSlowCalls += 1;
+          if (confirmSlowCalls === 1) {
+            return {
+              content: JSON.stringify({
+                goal_met: false,
+                keep_running: false,
+                next_plan:
+                  "Step 1: roi_zoom 100 200 300 400. Step 2: click Save.",
+                user_reply: "Should I save?",
+              }),
+              elapsedMs: 1,
+            };
+          }
+          return {
+            content: JSON.stringify({
+              goal_met: false,
+              keep_running: true,
+              next_plan: "click 150 250",
+              user_reply: "",
+            }),
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd): Promise<LiveActionResult> {
+          confirmDispatched.push(cmd);
+          return { command: cmd, ok: true, startedAt: 1, finishedAt: 2 };
+        },
+      },
+      frames: new StaticFrameSource(frame4k),
+      getCoordinateSpace: () => "norm1000",
+      hasHighConfidenceAxHit: () => false,
+      inspectRoi: async ({ rect }) => {
+        confirmInspectCalls += 1;
+        return {
+          jpeg: makeTestJpeg(64, 64, 55),
+          width: 512,
+          height: 512,
+          source: "companion_inspect",
+          actualRect: rect,
+        };
+      },
+      params: {
+        maxStepsPerTask: 3,
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 10,
+        reflectMode: "smart",
+      },
+    });
+    const confirmRes = await confirmLoop.submitTask("Click Save");
+    expect(confirmSlowCalls).toBe(1);
+    expect(confirmInspectCalls).toBe(0);
+    expect(confirmDispatched.filter((c) => c.kind === "gui")).toHaveLength(0);
+    expect(confirmDispatched.map((c) => c.args.text)).toContain(
+      "Should I save?",
+    );
+    expect(confirmRes.status).toBe("paused");
+
+    // 3) P2 — Comma-less conditional follow-up (`Step 1: click File Step 2: if menu opens click Export`)
+    //    and single prerequisite (`Open the File menu to reveal Export.`) MUST stay blocked from
+    //    Turn-2 single-target ROI refinement against the final goal.
+    expect(
+      isSingleTargetSlowGroundingPlan(
+        "Step 1: click File Step 2: if menu opens click Export",
+        "Click Export",
+      ),
+    ).toBe(false);
+    expect(
+      isSingleTargetSlowGroundingPlan(
+        "Open the File menu to reveal Export.",
+        "Click Export",
+      ),
+    ).toBe(false);
+
+    // 4) P2 — Drag Stage-2 crop validation MUST reject multi-command replies (single-chunk
+    //    AND split-chunk) and ambiguous normalized fractions while keeping original grab (500, 500).
+    const runMalformedDrag = async (chunks: readonly string[]) => {
+      let fIdx = 0;
+      const execCmds: LiveCommand[] = [];
+      const loop = new LiveLoop({
+        model: {
+          async *streamFast() {
+            fIdx += 1;
+            if (fIdx === 1) {
+              yield 'drag 500 500 850 500\ndone "dragged"\n';
+            } else {
+              for (const c of chunks) {
+                yield c;
+              }
+            }
+          },
+          async completeSlow(): Promise<LiveSlowCompletion> {
+            return {
+              content: JSON.stringify({
+                goal_met: true,
+                keep_running: false,
+                next_plan: "",
+                user_reply: "",
+              }),
+              elapsedMs: 1,
+            };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 131_072;
+          },
+        },
+        executor: {
+          beginTask() {},
+          async endTask() {},
+          async releaseAll() {},
+          async execute(cmd): Promise<LiveActionResult> {
+            execCmds.push(cmd);
+            return { command: cmd, ok: true, startedAt: 1, finishedAt: 2 };
+          },
+        },
+        frames: new StaticFrameSource(frame1080),
+        getCoordinateSpace: () => "norm1000",
+        hasHighConfidenceAxHit: () => false,
+        inspectRoi: async ({ rect }) => ({
+          jpeg: makeTestJpeg(64, 64, 50),
+          width: 512,
+          height: 512,
+          source: "companion_inspect",
+          actualRect: rect,
+        }),
+        params: {
+          maxStepsPerTask: 3,
+          postActionSettleMs: 0,
+          postActionFreshTimeoutMs: 10,
+          reflectMode: "smart",
+        },
+      });
+      await loop.submitTask("Drag the slider handle to the right");
+      return execCmds.filter((c) => c.kind === "gui");
+    };
+
+    const singleChunkMalformed = await runMalformedDrag([
+      "drag 560 470 600 500\nclick 10 10\n",
+    ]);
+    expect(singleChunkMalformed[0]?.args.x1).toBe(500);
+    expect(singleChunkMalformed[0]?.args.y1).toBe(500);
+
+    const splitChunkMalformed = await runMalformedDrag([
+      "drag 560 470 600 500\n",
+      "click 10 10\n",
+    ]);
+    expect(splitChunkMalformed[0]?.args.x1).toBe(500);
+    expect(splitChunkMalformed[0]?.args.y1).toBe(500);
+
+    const fractionalDrag = await runMalformedDrag(["drag 0.56 0.47 600 500\n"]);
+    expect(fractionalDrag[0]?.args.x1).toBe(500);
+    expect(fractionalDrag[0]?.args.y1).toBe(500);
+
+    // 5) P2 — Trailing conditional, avoidance prefix, and quoted inline `roi_zoom` MUST NOT execute.
+    expect(
+      extractLeadingInlineRoiZoomDirective(
+        "Use roi_zoom 100 200 300 400 only if the click fails.",
+      ),
+    ).toBeUndefined();
+    expect(
+      extractLeadingInlineRoiZoomDirective("Avoid roi_zoom 100 200 300 400."),
+    ).toBeUndefined();
+    expect(
+      extractLeadingInlineRoiZoomDirective('Say "roi_zoom 100 200 300 400"'),
+    ).toBeUndefined();
+    expect(
+      extractLeadingInlineRoiZoomDirective(
+        "Step 1: roi_zoom 0 0 300 150 to locate the printer icon. Step 2: click 125 30.",
+      ),
+    ).toMatchObject({ x: 0, y: 0, width: 300, height: 150 });
+
+    // 6) P2 — Absence expressed solely in Fast `say` + neutral `done "answered"` on an explicit
+    //    click goal (`Click the Save icon`) on a 3x downscaled frame MUST reach quadrant rescue.
+    let speechQuadFast = 0;
+    let speechQuadInspect = 0;
+    const speechQuadDispatched: LiveCommand[] = [];
+    const speechQuadLoop = new LiveLoop({
+      model: {
+        async *streamFast() {
+          speechQuadFast += 1;
+          if (speechQuadFast === 1) {
+            yield 'say "I cannot see Save."\ndone "answered"\n';
+          } else if (speechQuadFast === 2) {
+            yield "click 500 500\n";
+          } else if (speechQuadFast <= 5) {
+            yield "noop\n";
+          } else if (speechQuadFast === 6) {
+            yield "click 505 500\n";
+          } else {
+            yield 'click 277 275\ndone "clicked"\n';
+          }
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          return {
+            content: JSON.stringify({
+              goal_met: true,
+              keep_running: false,
+              next_plan: "",
+              user_reply: "",
+            }),
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd): Promise<LiveActionResult> {
+          speechQuadDispatched.push(cmd);
+          return { command: cmd, ok: true, startedAt: 1, finishedAt: 2 };
+        },
+      },
+      frames: new StaticFrameSource(frame4k),
+      getCoordinateSpace: () => "norm1000",
+      hasHighConfidenceAxHit: () => false,
+      inspectRoi: async ({ rect }) => {
+        speechQuadInspect += 1;
+        return {
+          jpeg: makeTestJpeg(64, 64, 55),
+          width: 512,
+          height: 512,
+          source: "companion_inspect",
+          actualRect: rect,
+        };
+      },
+      params: {
+        maxStepsPerTask: 3,
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 10,
+        reflectMode: "smart",
+      },
+    });
+    await speechQuadLoop.submitTask("Click the Save icon");
+    expect(speechQuadInspect).toBeGreaterThanOrEqual(5);
+    expect(speechQuadDispatched.filter((c) => c.kind === "gui")).toHaveLength(
+      1,
+    );
+
+    // 7) P3 — Reversed drag direction rejection MUST emit `skydive.live.roi_refinement`
+    //    with `accepted: false`, `reason: "drag_direction_rejected"`, applied `refined: [500, 500]`,
+    //    and `rejectedCandidate` matching the rejected point.
+    let revIdx = 0;
+    const revLogs: Array<{ msg: string; data?: Record<string, unknown> }> = [];
+    const revDispatched: LiveCommand[] = [];
+    const revLoop = new LiveLoop({
+      model: {
+        async *streamFast() {
+          revIdx += 1;
+          if (revIdx === 1) {
+            yield 'drag 500 500 520 500\ndone "dragged"\n';
+          } else {
+            yield "click 598 500\n";
+          }
+        },
+        async completeSlow(): Promise<LiveSlowCompletion> {
+          return {
+            content: JSON.stringify({
+              goal_met: true,
+              keep_running: false,
+              next_plan: "",
+              user_reply: "",
+            }),
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd): Promise<LiveActionResult> {
+          revDispatched.push(cmd);
+          return { command: cmd, ok: true, startedAt: 1, finishedAt: 2 };
+        },
+      },
+      frames: new StaticFrameSource(frame1080),
+      getCoordinateSpace: () => "norm1000",
+      hasHighConfidenceAxHit: () => false,
+      inspectRoi: async ({ rect }) => ({
+        jpeg: makeTestJpeg(64, 64, 50),
+        width: 512,
+        height: 512,
+        source: "companion_inspect",
+        actualRect: rect,
+      }),
+      logger: {
+        info(msg, data) {
+          revLogs.push({ msg, data });
+        },
+        warn() {},
+        error() {},
+        debug() {},
+      },
+      params: {
+        maxStepsPerTask: 3,
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 10,
+        reflectMode: "smart",
+      },
+    });
+    await revLoop.submitTask("Drag the slider handle slightly right");
+    const revGui = revDispatched.filter((c) => c.kind === "gui");
+    expect(revGui[0]?.args.x1).toBe(500);
+    expect(revGui[0]?.args.y1).toBe(500);
+    const roiLog = revLogs.find((l) => l.msg === "skydive.live.roi_refinement");
+    expect(roiLog?.data?.accepted).toBe(false);
+    expect(roiLog?.data?.reason).toBe("drag_direction_rejected");
+    expect(roiLog?.data?.refined).toEqual([500, 500]);
+    expect(Array.isArray(roiLog?.data?.rejectedCandidate)).toBe(true);
+    expect((roiLog?.data?.rejectedCandidate as number[])[0]).toBeGreaterThan(
+      520,
+    );
+  });
 });

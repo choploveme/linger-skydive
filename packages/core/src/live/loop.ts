@@ -4924,7 +4924,7 @@ export class LiveLoop {
           handle.kind === "task" &&
           shouldTriggerHighResQuadrantRescue(
             currentFrame,
-            stepRes.doneSummary,
+            fastReplyAndDoneText || stepRes.doneSummary,
             slowRes.decision.userReply,
             { mode: this.#getMode(), taskGoal: resolveEffectiveGoal() },
           )
@@ -6888,29 +6888,68 @@ export class LiveLoop {
     if (!streamComplete || finishReason === "length") {
       return noopResult("unexpected_action", true, stage2BudgetExceeded, true);
     }
+    const maxCropX = coordSpace === "norm1000" ? 1000 : roiW;
+    const maxCropY = coordSpace === "norm1000" ? 1000 : roiH;
     let stage2X: number | undefined;
     let stage2Y: number | undefined;
     let stage2Noop = false;
     let explicitNoop = false;
-    if (
-      input.allowDragStart &&
-      stage2Cmd &&
-      stage2Cmd.kind === "gui" &&
-      stage2Cmd.verb === "drag" &&
-      typeof stage2Cmd.args.x1 === "number" &&
-      typeof stage2Cmd.args.y1 === "number"
-    ) {
-      stage2X = Number(stage2Cmd.args.x1);
-      stage2Y = Number(stage2Cmd.args.y1);
-    } else {
+    let matchedSingleDrag = false;
+    if (input.allowDragStart) {
+      const cleanedDragLine = stage2Raw
+        .trim()
+        .replace(/^`+|`+$/g, "")
+        .trim();
+      const dragLineMatch =
+        cleanedDragLine && !/[\r\n]/.test(cleanedDragLine)
+          ? /^drag\s+(\d{1,4}(?:\.\d+)?)\s+(\d{1,4}(?:\.\d+)?)\s+(\d{1,4}(?:\.\d+)?)\s+(\d{1,4}(?:\.\d+)?)$/i.exec(
+              cleanedDragLine,
+            )
+          : null;
+      if (dragLineMatch) {
+        const rawX1 = dragLineMatch[1]!;
+        const rawY1 = dragLineMatch[2]!;
+        const rawX2 = dragLineMatch[3]!;
+        const rawY2 = dragLineMatch[4]!;
+        const dx1 = Number(rawX1);
+        const dy1 = Number(rawY1);
+        const dx2 = Number(rawX2);
+        const dy2 = Number(rawY2);
+        const hasDecimalStart = rawX1.includes(".") || rawY1.includes(".");
+        const hasDecimalEnd = rawX2.includes(".") || rawY2.includes(".");
+        const ambiguousFraction =
+          (hasDecimalStart &&
+            (coordSpace === "norm1000" || (dx1 <= 1 && dy1 <= 1))) ||
+          (hasDecimalEnd &&
+            (coordSpace === "norm1000" || (dx2 <= 1 && dy2 <= 1)));
+        if (
+          ambiguousFraction ||
+          dx1 > maxCropX ||
+          dy1 > maxCropY ||
+          dx2 > maxCropX ||
+          dy2 > maxCropY
+        ) {
+          return noopResult(
+            "unexpected_action",
+            true,
+            stage2BudgetExceeded,
+            true,
+          );
+        }
+        stage2X = dx1;
+        stage2Y = dy1;
+        matchedSingleDrag = true;
+      }
+    }
+    if (!matchedSingleDrag) {
       const expectedCmd =
         input.allowDragStart && cmd.verb === "drag"
           ? (parseLiveCommand("click 0 0") ?? undefined)
           : cmd;
       const reply = parseRoiRefinementFallback(
         stage2Raw,
-        coordSpace === "norm1000" ? 1000 : roiW,
-        coordSpace === "norm1000" ? 1000 : roiH,
+        maxCropX,
+        maxCropY,
         expectedCmd,
         coordSpace,
       );
@@ -7479,9 +7518,34 @@ export class LiveLoop {
       }
     }
 
+    let rejectedCandidate: readonly [number, number] | undefined;
+    if (
+      accepted &&
+      isDrag &&
+      dragEndX !== undefined &&
+      dragEndY !== undefined
+    ) {
+      const origDx = dragEndX - coarseX;
+      const origDy = dragEndY - coarseY;
+      const origLen = Math.hypot(origDx, origDy);
+      const newDx = dragEndX - finalX;
+      const newDy = dragEndY - finalY;
+      const newLen = Math.hypot(newDx, newDy);
+      const projectedAlongOrig =
+        origLen > 0 ? (newDx * origDx + newDy * origDy) / origLen : 0;
+      if (newLen < 4 || projectedAlongOrig < 4) {
+        rejectedCandidate = [finalX, finalY];
+        finalX = coarseX;
+        finalY = coarseY;
+        accepted = false;
+        reason = "drag_direction_rejected";
+      }
+    }
+
     this.#logger?.info("skydive.live.roi_refinement", {
       coarse: [coarseX, coarseY],
       refined: [finalX, finalY],
+      ...(rejectedCandidate !== undefined ? { rejectedCandidate } : {}),
       accepted,
       reason,
       hops,
@@ -7504,17 +7568,6 @@ export class LiveLoop {
     }
 
     if (isDrag && dragEndX !== undefined && dragEndY !== undefined) {
-      const origDx = dragEndX - coarseX;
-      const origDy = dragEndY - coarseY;
-      const origLen = Math.hypot(origDx, origDy);
-      const newDx = dragEndX - finalX;
-      const newDy = dragEndY - finalY;
-      const newLen = Math.hypot(newDx, newDy);
-      const projectedAlongOrig =
-        origLen > 0 ? (newDx * origDx + newDy * origDy) / origLen : 0;
-      if (newLen < 4 || projectedAlongOrig < 4) {
-        return { command: cmd, budgetExceeded: totalBudgetExceeded };
-      }
       return {
         command: {
           ...cmd,
