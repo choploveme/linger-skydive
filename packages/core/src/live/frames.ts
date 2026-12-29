@@ -638,9 +638,12 @@ const MULTI_STEP_WORKFLOW_RE =
   /\b(?:then|after\s+that|finally)\b|\bnext\s*[,:]|\bnext\s+(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|search|send|select|open|close|save|submit|delete|go)\b|\band\s+(?:then\s+)?(?:click|double[\s-]?click|right[\s-]?click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|delete|run|calculate|compute|check|verify|disable|enable)\b|,\s*(?:then\s+)?(?:click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit)\b|;\s*\S+|\b1[.)]\s+.+\b2[.)]|(?:然后|接着|之后再?|并且|先.+再|第一步|1[.)、]\s*.+2[.)、]|后(?:点击|输入|搜索|发送|关闭|开启|打开|再|按|选)|并(?:输入|点击|发送|保存|删除|关闭|打开|按)|(?:点击|双击|右键|选中).+(?:输入|填写|发送|搜索|提交)|(?:打开|进入|切换到?|前往).+(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
 
 const SINGLE_CLICK_INTENT_RE =
-  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|check|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate|point\s+to)\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|关闭|最小化|最大化|选中|聚焦|定位)/iu;
+  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate|point\s+to|check\s+(?:the\s+|this\s+|that\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|check\s*box|box|option|toggle))\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|关闭|最小化|最大化|选中|聚焦|定位)/iu;
 
 const SINGLE_DRAG_INTENT_RE = /\bdrag\b|(?:拖动|拖拽)/iu;
+
+const READ_ONLY_QUERY_INTENT_RE =
+  /(?:只|只需|仅|仅仅)(?:告诉我|说明|查看|检查|确认|回答|报告|回复|标出|指出|看一眼|看看)|^\s*(?:请)?(?:帮我)?(?:告诉我|查看|查一下|看看|确认一下|检查一下|问一下)|^\s*(?:tell\s+me\s+(?:only|where|what|if|whether)|just\s+(?:tell|show|check|report|answer|look)|only\s+(?:tell|check|report|answer|inspect|show)|check\s+(?:if|whether|what|where|how|why|the\s+status|for\b)|is\s+|are\s+|does\s+|do\s+you\s+see|can\s+you\s+(?:see|tell)|what\s+|where\s+|which\s+|how\s+many|who\s+)/iu;
 
 const SLOW_PLAN_STEP_MARKER_RE =
   /(?:^|(?<=[\s.;!?—–。！？]))(?:step\s+\d+\s*:|[1-9][)）、]\s+|[1-9]\.\s+(?=[A-Za-z"'`\u4e00-\u9fff]))/giu;
@@ -675,7 +678,10 @@ const SLOW_PLAN_LEADING_PREREQ_DSL_RE =
   /^(?:open_app|open_url|switch_display|window|scroll|type|hotkey|hold_key|key_down|wait|escalate|滚动|切换窗口|输入|等待|press\s+(?:enter|return|tab|escape|esc|space|backspace|delete|up|down|left|right|key|[a-z0-9]+\+[a-z0-9+]+))\b/iu;
 
 const SLOW_PLAN_PREREQ_CHAIN_RE =
-  /`(?:open_app|open_url|switch_display|scroll|type|hotkey|press|hold_key|wait)\b|\b(?:open_app|open_url|switch_display|escalate)\b|\buse\s+hotkey\b|\bhotkey\s+[a-z0-9]+\+[a-z0-9+]+\b|(?:->|→)\s*(?:click|open|select|press|type|scroll|drag|tap|toggle|check|close|save|submit|点击|打开|输入)|\bbefore\s+(?:clicking|opening|selecting|typing|pressing|dragging|scrolling|toggling|submitting|saving|sending|closing)\b|^\s*first\b\s*,?\s*(?:open|click|expand|reveal|scroll|switch|navigate|select|close|dismiss|press|type|drag)\b|(?:先[^，。；\n先]{1,40}(?:再|后)|打开[^，。；\n打]{1,40}(?:后|再))/iu;
+  /`(?:open_app|open_url|switch_display|scroll|type|hotkey|press|hold_key|wait)\b|\b(?:open_app|open_url|switch_display|escalate)\b|\buse\s+hotkey\b|\bhotkey\s+[a-z0-9]+\+[a-z0-9+]+\b|(?:->|→)\s*(?:click|open|select|press|type|scroll|drag|tap|toggle|check|close|save|submit|点击|打开|输入)|\bbefore\s+(?:clicking|opening|selecting|typing|pressing|dragging|scrolling|toggling|submitting|saving|sending|closing)\b|\b(?:to\s+(?:reveal|expose|uncover|access|reach|bring\s+up)|in\s+order\s+to\s+(?:click|select|reach|access|find|reveal|open|toggle|use)|so\s+(?:that\s+)?(?:we|you)\s+can\s+(?:click|select|reach|access|find|open|toggle|see))\b|^\s*first\b\s*,?\s*(?:open|click|expand|reveal|scroll|switch|navigate|select|close|dismiss|press|type|drag)\b|(?:先[^，。；\n先]{1,40}(?:再|后)|打开[^，。；\n打]{1,40}(?:后|再)|以(?:展开|显示|露出|进入|访问|打开)|来(?:展开|显示|露出|点击|打开)|从而(?:点击|选择|打开))/iu;
+
+const SLOW_PLAN_CONDITIONAL_BODY_GUI_ACTION_RE =
+  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|scroll|drag|open_app|open_url|switch_display|hotkey|hold_key|key_down|select|choose|toggle|submit|send|dismiss|uncheck|untick|search|minimize|maximize|focus)\b(?!\s+(?:button|icon|dialog|menu|sheet|modal|popup|tab|option|label|field|window|panel|target|control|action|event)\b)|(?<!\b(?:the|a|an|this|that)\s+)\b(?:open|close|save|delete)\b(?!\s+(?:button|icon|dialog|menu|sheet|modal|popup|tab|option|label|field|window|panel|target|control|state|status)\b)|(?:点击|双击|右键|输入|填写|滚动|拖动|拖拽|打开|关闭|按下|选择|勾选|取消勾选|提交|发送|保存|删除)/iu;
 
 const SLOW_PLAN_LEADING_FIND_AND_ACTION_RE =
   /^(?:locate|find)\s+and\s+(?=(?:click|double[\s-]?click|right[\s-]?click|tap|press|drag)\b)/iu;
@@ -883,11 +889,16 @@ function isPurelyPostActionConditionalBranch(branch: string): boolean {
       trimmed,
     );
   if (!sepMatch) {
-    // No explicit separator (e.g. "if the label edit target was activated."):
-    // reject if an imperative GUI action appears after the condition subject.
+    // No explicit separator (e.g. "if menu opens click Export" without a comma):
+    // reject whenever an imperative GUI action appears anywhere in the clause
+    // unless the clause describes a failure/interception/absence fallback.
     const body = trimmed.replace(/^(?:if\b|如果|若)\s*/iu, "").trim();
     if (SLOW_PLAN_CLICK_FAILURE_CONDITION_RE.test(body)) return true;
-    return !SLOW_PLAN_SECOND_ACTION_IN_STEP_RE.test(body);
+    const unquotedBody = body.replace(/"[^"]*"|'[^']*'/g, " ");
+    return (
+      !SLOW_PLAN_SECOND_ACTION_IN_STEP_RE.test(unquotedBody) &&
+      !SLOW_PLAN_CONDITIONAL_BODY_GUI_ACTION_RE.test(unquotedBody)
+    );
   }
 
   const condition = sepMatch[1]!.trim();
@@ -1054,11 +1065,20 @@ export function isSingleTargetClickGoal(
   if (rawGoal === undefined) return true;
   const trimmed = rawGoal.trim();
   if (!trimmed) return false;
-  if (hasExplicitRoiTargetLabel(trimmed)) return true;
-  const core = extractRoiTargetObjective(trimmed)
+  const hasGroundingWrapper = GROUNDING_WRAPPER_PREAMBLE_RE.test(trimmed);
+  const inspectGoal = trimmed.replace(GROUNDING_WRAPPER_PREAMBLE_RE, "").trim();
+  if (!inspectGoal) return false;
+  if (NEGATIVE_CLICK_INTENT_RE.test(inspectGoal)) return false;
+  if (READ_ONLY_QUERY_INTENT_RE.test(inspectGoal)) return false;
+  const core = extractRoiTargetObjective(inspectGoal)
     .split(" | Live user updates:")[0]!
     .trim();
   if (!core) return false;
+  if (NEGATIVE_CLICK_INTENT_RE.test(core)) return false;
+  if (!hasGroundingWrapper && READ_ONLY_QUERY_INTENT_RE.test(core)) {
+    return false;
+  }
+  if (hasExplicitRoiTargetLabel(inspectGoal)) return true;
   if (MULTI_STEP_WORKFLOW_RE.test(core)) return false;
   if (SINGLE_CLICK_INTENT_RE.test(core)) return true;
   return options?.allowDrag === true && SINGLE_DRAG_INTENT_RE.test(core);
@@ -1157,7 +1177,8 @@ export function isAbsentClaimText(text: string | undefined): boolean {
   if (!text) return false;
   return ABSENT_CLAIM_RE.test(text);
 }
-const NEGATIVE_CLICK_INTENT_RE = /\b(?:do\s+not|don't|never)\s+click\b/i;
+const NEGATIVE_CLICK_INTENT_RE =
+  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:click|clicking|tap|tapping|press|pressing|interact|operate)\b|(?:不要|别|请勿|切勿|禁止|不用|无需|不准|不可|不能)(?:去|再)?(?:点击|单击|双击|右键|点一下|点按|点选|按下|按|点|操作|执行)|(?:不点击|别点|勿点)/iu;
 // A focused review is narrower than ROI eligibility. A named target must
 // not override a workflow, a timing condition or a read-only instruction.
 export function isSingleTargetReviewGoal(goal: string): boolean {
