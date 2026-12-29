@@ -27,6 +27,7 @@ export interface LiveTriggerTarget {
   submitTask(
     text: string,
     source?: LiveTaskSource,
+    maxTurns?: number,
   ): Promise<LiveTaskCompletedEvent>;
   submitPartial(text: string): Promise<LiveTaskCompletedEvent>;
   submitScreenWatch(
@@ -189,7 +190,7 @@ const AMBIENT_AUDIO_CUE_FILLERS = new Set<string>([
  * Rejects standalone interjection/filler ASR hallucinations emitted over
  * background game music or SFX (e.g. `"Yeah."`, `"嗯。"`) while preserving
  * actionable short replies (`"yes"`, `"no"`, `"ok"`, `"stop"`, `"停"`, `"好"`).
- * Scope callers strictly to ambient audio-cue envelopes.
+ * Apply only to transcripts from ambient system audio.
  */
 export function isAmbientAudioCueFiller(cleaned: string): boolean {
   if (!cleaned) return true;
@@ -770,6 +771,7 @@ export class LiveTriggerRouter {
 
   async onFinalTranscript(
     text: string,
+    maxTurns?: number,
   ): Promise<LiveTaskCompletedEvent | undefined> {
     this.#userSpeaking = false;
     this.#asrInFlight = false;
@@ -780,10 +782,15 @@ export class LiveTriggerRouter {
     this.onUtteranceStart();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
-    return this.#loop.submitTask(trimmed, "voice");
+    return maxTurns === undefined
+      ? this.#loop.submitTask(trimmed, "voice")
+      : this.#loop.submitTask(trimmed, "voice", maxTurns);
   }
 
-  async onTypedText(text: string): Promise<LiveTaskCompletedEvent | undefined> {
+  async onTypedText(
+    text: string,
+    maxTurns?: number,
+  ): Promise<LiveTaskCompletedEvent | undefined> {
     this.#lastSpeculativePartialNormalized = undefined;
     if (this.#inFlightInstantPromise) {
       await this.#inFlightInstantPromise.catch(() => undefined);
@@ -791,7 +798,9 @@ export class LiveTriggerRouter {
     this.onUtteranceStart();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
-    return this.#loop.submitTask(trimmed, "text");
+    return maxTurns === undefined
+      ? this.#loop.submitTask(trimmed, "text")
+      : this.#loop.submitTask(trimmed, "text", maxTurns);
   }
 
   #launchSpeculative(

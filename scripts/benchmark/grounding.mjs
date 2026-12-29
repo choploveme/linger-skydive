@@ -273,6 +273,9 @@ async function runByokJsonl(args) {
 }
 
 async function main() {
+  console.error(
+    "[diagnostic-only] Single-turn grounding uses a custom prompt. Use benchmarks/run-all.mjs for desktop evaluation.",
+  );
   if (process.argv.includes("--byok")) {
     await runByokJsonl(process.argv.slice(2));
     return;

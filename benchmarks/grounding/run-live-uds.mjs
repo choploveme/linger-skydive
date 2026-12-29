@@ -14,6 +14,9 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DEFAULT_CORE_DIST,
+  assertDesktopSystemPrompt,
+  unavailableShell,
+  desktopPromptProfile,
   REPO_ROOT,
   clamp,
   clampRoiRect,
@@ -199,16 +202,7 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-function buildTaskPrompt(instruction) {
-  return (
-    `Single-screen desktop grounding check: click the exact UI target requested below once, ` +
-    `then stop with done. If the requested target does NOT exist on this screen or is impossible, ` +
-    `do NOT click anything — immediately finish with done "absent".\n` +
-    `Target request: ${instruction}`
-  );
-}
-
-async function runItemLiveUds(item, manifestPath, ctx) {
+export async function runItemLiveUds(item, manifestPath, ctx) {
   const {
     core: {
       LiveSkydiveHost,
@@ -264,6 +258,7 @@ async function runItemLiveUds(item, manifestPath, ctx) {
         mode: "drive",
         provider: "openai-compatible",
         modelName: endpoint.model,
+        coordinateSpace: endpoint.coordinateSpace,
         baseUrl: endpoint.safeEndpoint,
         supportsVision: true,
         spokenRepliesEnabled: false,
@@ -275,26 +270,24 @@ async function runItemLiveUds(item, manifestPath, ctx) {
         apiKey: endpoint.apiKey,
         supportsVision: true,
       }),
+      shellRunner: unavailableShell,
       params: {
-        maxStepsPerTask: 3,
-        fastMaxTokens: 256,
-        postActionSettleMs: 20,
-        postActionFreshTimeoutMs: 250,
+        executionStepLimit: 3,
         ...(frameMaxEdge > 0 ? { frameMaxEdge } : {}),
       },
     });
     await host.start();
+    assertDesktopSystemPrompt(host, ctx.profile);
 
     companion = new SkydiveControlClient({
       socketPath: host.socketPath,
       authToken: host.authToken,
       capabilities: [
         "vision",
-        "ax",
         "ink",
         "settings",
         "permissions",
-        ...DEFAULT_HOST_CAPABILITIES,
+        ...DEFAULT_HOST_CAPABILITIES.filter((cap) => !cap.startsWith("ax")),
       ],
     });
 
@@ -497,7 +490,7 @@ async function runItemLiveUds(item, manifestPath, ctx) {
     pushFrame();
     await Promise.race([frameOnce, new Promise((r) => setTimeout(r, 400))]);
 
-    const turnRes = await host.runTurn(buildTaskPrompt(item.instruction), {
+    const turnRes = await host.runTurn(item.instruction, {
       mode: "drive",
     });
     const parseErrors = turnRes?.parseErrors?.length ?? 0;
@@ -602,8 +595,10 @@ async function main() {
   }
 
   const core = await import(pathToFileURL(path.resolve(opts.coreDist)).href);
+  const profile = desktopPromptProfile(core, opts.targetOs, endpoint);
   const ctx = {
     core,
+    profile,
     endpoint,
     frameMaxEdge: opts.frameMaxEdge,
     targetOs: opts.targetOs,
@@ -629,7 +624,12 @@ async function main() {
     const item = items[i];
     let res = await runItemLiveUds(item, manifest.manifestPath, ctx);
     // Label-blind transient retry: retry once only on transport/turn errors with 0 clicks.
-    if (!res.turn_ok && res.clicks === 0 && Boolean(res.error)) {
+    if (
+      !res.turn_ok &&
+      res.clicks === 0 &&
+      Boolean(res.error) &&
+      res.error !== "empty_request"
+    ) {
       await new Promise((r) => setTimeout(r, 1500));
       res = await runItemLiveUds(item, manifest.manifestPath, ctx);
     }
@@ -725,6 +725,7 @@ async function main() {
 
   const overall = bucketsSummary.overall;
   const report = {
+    ...profile,
     suite: opts.suiteName || manifest.suite,
     backend: "linger-uds",
     host_machine: hostDescriptor(),

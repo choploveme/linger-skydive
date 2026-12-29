@@ -4,6 +4,7 @@
  * authoritative `linger-skydive` benchmark suites.
  */
 
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdtempSync,
@@ -36,6 +37,74 @@ export const DEFAULT_BYOK_PATH = path.join(
 const MAX_UNIX_SOCKET_PATH_BYTES = 103;
 const VALID_TARGET_OS = new Set(["macos", "windows", "linux"]);
 const VALID_ARENA_LANGS = new Set(["zh", "en"]);
+
+// The simulated desktop has no shell or access to the operator's files.
+export async function unavailableShell() {
+  return {
+    ok: false,
+    summary: "Shell unavailable on this desktop.",
+    reason: "unavailable",
+  };
+}
+
+export function configuredModel(config) {
+  const id = typeof config?.model_id === "string" ? config.model_id.trim() : "";
+  return id || (typeof config?.model === "string" ? config.model.trim() : "");
+}
+
+// Fingerprint the default desktop system instruction for this exact core and
+// configuration. This is not a hash of dynamic frames, history or task text.
+export function desktopPromptProfile(core, targetOs, endpoint) {
+  if (core.LIVE_PARAMS?.executionStepLimit !== null) {
+    throw new Error(
+      "Core build lacks the external step cutoff. Rebuild this checkout before evaluating.",
+    );
+  }
+  const coordinateSpace = core.resolveEffectiveCoordinateSpace(
+    endpoint.coordinateSpace ?? "auto",
+    "openai-compatible",
+    endpoint.model,
+  );
+  const system = core.buildLiveSystemPrompt({ os: targetOs, coordinateSpace });
+  return {
+    promptPolicy: "desktop-raw-v2",
+    fastMaxTokens: core.LIVE_PARAMS.fastMaxTokens,
+    postActionSettleMs: core.LIVE_PARAMS.postActionSettleMs,
+    postActionFreshTimeoutMs: core.LIVE_PARAMS.postActionFreshTimeoutMs,
+    desktopMaxSteps: core.LIVE_PARAMS.maxStepsPerTask,
+    systemPromptSha256: createHash("sha256").update(system).digest("hex"),
+    targetOs,
+    coordinateSpace,
+  };
+}
+
+// A misconfigured harness invalidates the whole report, even in runners
+// that normally catch per-task failures and continue.
+export class DesktopPromptMismatchError extends Error {}
+
+export function assertDesktopSystemPrompt(host, profile) {
+  const actual = createHash("sha256")
+    .update(host.loop.ledger.systemPrompt)
+    .digest("hex");
+  if (actual !== profile.systemPromptSha256) {
+    throw new DesktopPromptMismatchError(
+      "Benchmark system prompt differs from the default desktop host",
+    );
+  }
+}
+
+export function matchesPromptProfile(report, expected) {
+  return (
+    report?.promptPolicy === expected.promptPolicy &&
+    report?.desktopMaxSteps === expected.desktopMaxSteps &&
+    report?.fastMaxTokens === expected.fastMaxTokens &&
+    report?.postActionSettleMs === expected.postActionSettleMs &&
+    report?.postActionFreshTimeoutMs === expected.postActionFreshTimeoutMs &&
+    report?.systemPromptSha256 === expected.systemPromptSha256 &&
+    report?.targetOs === expected.targetOs &&
+    report?.coordinateSpace === expected.coordinateSpace
+  );
+}
 
 export function clamp(value, lo, hi) {
   return Math.max(lo, Math.min(hi, value));
@@ -241,13 +310,7 @@ export function resolveVlmEndpoint(options = {}, env = process.env) {
   const byokBaseUrl = byokData?.base_url
     ? normalizeBaseUrl(byokData.base_url, byokData.path || "/v1")
     : "";
-  const rawByokModel =
-    typeof byokData?.model_id === "string"
-      ? byokData.model_id
-      : typeof byokData?.model === "string"
-        ? byokData.model
-        : "";
-  const byokModel = rawByokModel.trim();
+  const byokModel = configuredModel(byokData);
   const byokApiKey =
     typeof byokData?.api_key === "string" ? byokData.api_key.trim() : "";
 
@@ -269,7 +332,20 @@ export function resolveVlmEndpoint(options = {}, env = process.env) {
     );
   }
 
+  // A coordinate override belongs to its configured endpoint/model only.
+  const coord =
+    typeof byokData?.coordinate_space === "string"
+      ? byokData.coordinate_space.trim().toLowerCase()
+      : "";
+  const coordinateSpace =
+    !explicitBaseUrl &&
+    model === byokModel &&
+    (coord === "norm1000" || coord === "pixels")
+      ? coord
+      : "auto";
+
   return {
+    coordinateSpace,
     baseUrl,
     safeEndpoint: sanitizeUrlForReport(baseUrl),
     model,
@@ -428,7 +504,10 @@ export function loadGroundingManifest(manifestPath) {
           jpeg_path: row.jpeg_path ?? row.image_path ?? row.image,
           origW: Number(row.origW ?? row.width ?? row.shotW),
           origH: Number(row.origH ?? row.height ?? row.shotH),
-          instruction: String(row.instruction ?? row.prompt ?? ""),
+          instruction:
+            typeof (row.instruction ?? row.prompt) === "string"
+              ? (row.instruction ?? row.prompt)
+              : "",
           box_type: String(row.box_type ?? (isRefusal ? "refusal" : "bbox")),
           box_coordinates: coords,
           buckets: Array.isArray(row.buckets) ? row.buckets : [],
@@ -450,7 +529,11 @@ export function loadGroundingManifest(manifestPath) {
     manifestPath: resolved,
     suite: String(parsed.suite || path.basename(path.dirname(resolved))),
     seed: parsed.seed ?? null,
-    items: parsed.items,
+    items: parsed.items.map((item) => ({
+      ...item,
+      instruction:
+        typeof item?.instruction === "string" ? item.instruction : "",
+    })),
   };
 }
 

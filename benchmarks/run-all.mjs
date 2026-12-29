@@ -17,9 +17,11 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DEFAULT_CORE_DIST,
+  desktopPromptProfile,
+  matchesPromptProfile,
   REPO_ROOT,
   defaultTargetOs,
   hostDescriptor,
@@ -378,10 +380,17 @@ function extractReportModel(report) {
   return "";
 }
 
-function assertCachedModelMatches(filePath, expectedModel) {
+function assertReportMatches(filePath, expectedModel, profile) {
   const existing = readJsonIfExists(filePath);
+  if (!matchesPromptProfile(existing, profile)) {
+    throw new Error(
+      "Missing or mismatched desktop prompt profile in " +
+        filePath +
+        ". Use a distinct --tag or pass --force to overwrite.",
+    );
+  }
   const existingModel = extractReportModel(existing);
-  if (existingModel && existingModel !== expectedModel) {
+  if (existingModel !== expectedModel) {
     throw new Error(
       `Existing cached result ${filePath} was recorded for model "${existingModel}", not "${expectedModel}". Use a distinct --tag or pass --force to overwrite.`,
     );
@@ -420,6 +429,11 @@ export function formatSummaryMarkdown(summary) {
     "",
     `- **Generated At**: ${summary.generated_at}`,
     `- **Host**: ${summary.host_machine}`,
+    ...(summary.promptPolicy
+      ? [
+          `- **Prompt**: ${summary.promptPolicy} / ${summary.targetOs} / ${summary.coordinateSpace} / ${summary.systemPromptSha256}`,
+        ]
+      : []),
     `- **Model**: \`${summary.model}\` @ \`${summary.endpoint}\``,
     "",
     "| Suite | Score / Pass | Wilson 95% CI | Key Latency / Telemetry | Paired McNemar vs Baseline |",
@@ -434,7 +448,7 @@ export function formatSummaryMarkdown(summary) {
   return lines.join("\n");
 }
 
-function summarizeResults(opts, endpoint, outFiles) {
+function summarizeResults(opts, endpoint, outFiles, profile) {
   const selected = new Set(opts.suites);
   const cb = selected.has("capbench")
     ? readJsonIfExists(outFiles.capbench)
@@ -471,6 +485,8 @@ function summarizeResults(opts, endpoint, outFiles) {
 
   const fmtMc = (ref, cur, type) => {
     if (!ref || !cur) return "—";
+    if (!matchesPromptProfile(ref, profile))
+      return "Skipped (different or unknown prompt)";
     const m = pairedMcNemarExact(
       buildRecordMap(ref, type),
       buildRecordMap(cur, type),
@@ -546,6 +562,7 @@ function summarizeResults(opts, endpoint, outFiles) {
   }
 
   return {
+    ...profile,
     tag: opts.tag,
     generated_at: new Date().toISOString(),
     host_machine: hostDescriptor(),
@@ -585,7 +602,7 @@ function buildChildEnv(endpoint, pwEntry, chromeBin) {
   return childEnv;
 }
 
-function main() {
+async function main() {
   const opts = parseBenchArgs(process.argv.slice(2));
   if (opts.help) {
     printHelp();
@@ -737,6 +754,8 @@ function main() {
         args: [
           "--mode",
           "live-eval",
+          "--audio-mode",
+          "acoustic-live",
           ...arenaEndpointArgs,
           "--arena-root",
           datasets.arenaRoot,
@@ -792,6 +811,25 @@ function main() {
     return;
   }
 
+  // Arena imports the repository build and uses the local platform. Do not
+  // silently combine that with a different core/OS selected for other suites.
+  if (
+    plan.some((step) => step.suite === "arena") &&
+    (path.resolve(opts.coreDist) !== path.resolve(DEFAULT_CORE_DIST) ||
+      opts.targetOs !== defaultTargetOs())
+  ) {
+    throw new Error(
+      "Arena requires the local platform and repository core build. Use the same checkout and target OS for all suites.",
+    );
+  }
+  const core = await import(pathToFileURL(path.resolve(opts.coreDist)).href);
+  const profile = desktopPromptProfile(core, opts.targetOs, endpoint);
+  if (!opts.force) {
+    for (const step of plan) {
+      if (existsSync(step.outFile))
+        assertReportMatches(step.outFile, endpoint.model, profile);
+    }
+  }
   mkdirSync(outDir, { recursive: true });
 
   for (let i = 0; i < plan.length; i += 1) {
@@ -800,14 +838,19 @@ function main() {
       `\n=== [${i + 1}/${plan.length}] ${step.suite} — ${opts.tag} ===`,
     );
     if (!opts.force && existsSync(step.outFile)) {
-      assertCachedModelMatches(step.outFile, endpoint.model);
       console.log(`Skip existing ${step.outFile} (pass --force to re-run)`);
       continue;
     }
     runNodeChild(step.script, step.args, childEnv);
+    assertReportMatches(step.outFile, endpoint.model, profile);
   }
 
-  const summary = summarizeResults(opts, endpoint, outFiles);
+  const summary = summarizeResults(
+    { ...opts, suites: plan.map((step) => step.suite) },
+    endpoint,
+    outFiles,
+    profile,
+  );
   const summaryJsonPath = path.join(outDir, `summary-${opts.tag}.json`);
   const summaryMdPath = path.join(outDir, `summary-${opts.tag}.md`);
   const md = formatSummaryMarkdown(summary);
@@ -825,7 +868,7 @@ const isDirectRun =
 
 if (isDirectRun) {
   try {
-    main();
+    await main();
   } catch (err) {
     console.error(
       `[bench] ${err instanceof Error ? err.message : String(err)}`,

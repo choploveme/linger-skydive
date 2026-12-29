@@ -17,6 +17,8 @@ export interface LiveParams {
   readonly slowReasoningEffort: "low";
   readonly reflectMode: "smart" | "always";
   readonly maxStepsPerTask: number;
+  /** Optional external cutoff for a bounded observation. Never raises the task budget. */
+  readonly executionStepLimit?: number | null;
   readonly fastBurstMaxSteps: number;
   /** Max executable action lines dispatched within a single Fast turn. */
   readonly fastTurnMaxActions: number;
@@ -136,6 +138,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   slowReasoningEffort: "low",
   reflectMode: "smart",
   maxStepsPerTask: T.maxStepsPerTask,
+  executionStepLimit: null,
   fastBurstMaxSteps: T.fastBurstMaxSteps,
   fastTurnMaxActions: 1,
   fastMaxCoalescedClicks: 6,
@@ -218,8 +221,15 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   receiptTimeoutMs: T.receiptTimeoutMs,
 });
 
+export function validateExecutionLimit(limit: number | null | undefined): void {
+  if (limit != null && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw new RangeError("executionStepLimit must be a positive integer");
+  }
+}
+
 /** Read rollout flags at construction. Existing sessions keep their policy. */
 export function resolveLiveParams(overrides?: Partial<LiveParams>): LiveParams {
+  validateExecutionLimit(overrides?.executionStepLimit);
   const defined = Object.entries(overrides ?? {}).filter(
     ([, v]) => v !== undefined,
   );

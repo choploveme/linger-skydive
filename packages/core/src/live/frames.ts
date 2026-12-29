@@ -613,32 +613,11 @@ export function selectRoiZoomProfile(frame: LiveFrame): RoiZoomProfile {
   };
 }
 
-const EXPLICIT_ROI_TARGET_LINE_RE =
-  /^\s*(?:target\s+request|target|locate|objective)\s*:\s*(.+?)\s*$/i;
-const STRICT_SINGLE_TARGET_LABEL_RE =
-  /^\s*(?:target\s+request|target|locate)\s*:\s*(.+?)\s*$/i;
-
-/**
- * Returns `true` when `rawGoal` explicitly wraps a single grounding target
- * (e.g. `Target request: ...` / `Target: ...` / `Locate: ...`).
- */
-export function hasExplicitRoiTargetLabel(rawGoal: string): boolean {
-  const trimmed = rawGoal.trim();
-  if (!trimmed) return false;
-  const updateSep = trimmed.indexOf(" | Live user updates:");
-  const body = updateSep >= 0 ? trimmed.slice(0, updateSep) : trimmed;
-  for (const line of body.split(/\r?\n/)) {
-    const m = STRICT_SINGLE_TARGET_LABEL_RE.exec(line);
-    if (m && m[1]?.trim()) return true;
-  }
-  return false;
-}
-
 const MULTI_STEP_WORKFLOW_RE =
   /\b(?:then|after\s+that|finally)\b|\bnext\s*[,:]|\bnext\s+(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|search|send|select|open|close|save|submit|delete|go)\b|\band\s+(?:then\s+)?(?:click|double[\s-]?click|right[\s-]?click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit|delete|run|calculate|compute|check|verify|disable|enable)\b|,\s*(?:then\s+)?(?:click|tap|type|enter|write|fill|search|send|press|select|open|close|save|submit)\b|;\s*\S+|\b1[.)]\s+.+\b2[.)]|(?:然后|接着|之后再?|并且|先.+再|第一步|1[.)、]\s*.+2[.)、]|后(?:点击|输入|搜索|发送|关闭|开启|打开|再|按|选)|并(?:输入|点击|发送|保存|删除|关闭|打开|按)|(?:点击|双击|右键|选中).+(?:输入|填写|发送|搜索|提交)|(?:打开|进入|切换到?|前往).+(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
 
 const SINGLE_CLICK_INTENT_RE =
-  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate|point\s+to|check\s+(?:the\s+|this\s+|that\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|check\s*box|box|option|toggle))\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|关闭|最小化|最大化|选中|聚焦|定位)/iu;
+  /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate(?=\s+[\p{L}\p{N}])|point\s+to|turn\s+(?:on|off)|enable|disable|check\s+(?:the\s+|this\s+|that\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|check\s*box|box|option|toggle))\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|开启|启用|停用|关闭|最小化|最大化|选中|聚焦|定位)/iu;
 
 const SINGLE_DRAG_INTENT_RE = /\bdrag\b|(?:拖动|拖拽)/iu;
 
@@ -977,7 +956,13 @@ export function isSingleTargetSlowGroundingPlan(
   activePlan: string | undefined,
   targetGoal: string | undefined,
 ): boolean {
-  if (!isSingleTargetClickGoal(targetGoal, { allowDrag: true })) return false;
+  if (
+    !isSingleTargetClickGoal(targetGoal, {
+      allowDrag: true,
+      hasPointProposal: true,
+    })
+  )
+    return false;
   const trimmed = activePlan?.trim() ?? "";
   if (!trimmed) return true;
   if (trimmed.length > 2_000) return false;
@@ -1052,58 +1037,71 @@ export function isSingleTargetSlowGroundingPlan(
   return true;
 }
 
-/**
- * Returns `true` when `rawGoal` describes a single UI control click/grounding
- * target rather than a free-form multi-step task (e.g. `"计算 12×12"` or
- * `"Open Settings and disable Bluetooth"`). Stateless global-goal 4K ROI crop
- * refinement and 4K quadrant rescue must ONLY run on single-target goals.
- */
-export function isSingleTargetClickGoal(
-  rawGoal: string | undefined,
-  options?: { readonly allowDrag?: boolean },
-): boolean {
-  if (rawGoal === undefined) return true;
-  const trimmed = rawGoal.trim();
-  if (!trimmed) return false;
-  const hasGroundingWrapper = GROUNDING_WRAPPER_PREAMBLE_RE.test(trimmed);
-  const inspectGoal = trimmed.replace(GROUNDING_WRAPPER_PREAMBLE_RE, "").trim();
-  if (!inspectGoal) return false;
-  if (NEGATIVE_CLICK_INTENT_RE.test(inspectGoal)) return false;
-  if (READ_ONLY_QUERY_INTENT_RE.test(inspectGoal)) return false;
-  const core = extractRoiTargetObjective(inspectGoal)
-    .split(" | Live user updates:")[0]!
-    .trim();
-  if (!core) return false;
-  if (NEGATIVE_CLICK_INTENT_RE.test(core)) return false;
-  if (!hasGroundingWrapper && READ_ONLY_QUERY_INTENT_RE.test(core)) {
+// Only a point already proposed by Fast may use an affirmative request with
+// a trailing exclusion. The full restriction remains in the crop prompt.
+function guardedClickProposal(goal: string): boolean {
+  if (goal.includes(" | Live user updates:") || /[\r\n?？]/u.test(goal))
     return false;
-  }
-  if (hasExplicitRoiTargetLabel(inspectGoal)) return true;
-  if (MULTI_STEP_WORKFLOW_RE.test(core)) return false;
-  if (SINGLE_CLICK_INTENT_RE.test(core)) return true;
-  return options?.allowDrag === true && SINGLE_DRAG_INTENT_RE.test(core);
+  const match =
+    /(?:^|[:：]\s*)(?:please\s+)?(?:click|tap)\s+([^.,;—]+?)\s*[.,;—]\s*(?:if\s+[^,]+,\s*)?(?:do\s+not|don't|never)\s+(?:click|tap)\s+([^.,;—]+)[.]?$/iu.exec(
+      goal,
+    );
+  if (!match || !match[1] || !match[2]) return false;
+  if (NEGATIVE_CLICK_INTENT_RE.test(goal.slice(0, match.index))) return false;
+  const requested = match[1].trim().toLowerCase();
+  const excluded = match[2].trim().toLowerCase();
+  return (
+    requested !== excluded &&
+    (!/^(?:it|anything|anywhere|any button)$/iu.test(excluded) ||
+      /\bif\b/iu.test(match[0]))
+  );
 }
 
 /**
- * Extracts a concise single-line target objective from multi-line task wrappers
- * (e.g. trailing `Target request: ...` / `Target: ...` / `Objective: ...`).
+ * Global-goal refinement needs a single click request. A heading cannot
+ * establish intent or discard instructions elsewhere in the user's text.
  */
-export function extractRoiTargetObjective(rawGoal: string): string {
-  const trimmed = rawGoal.trim();
-  if (!trimmed) return "";
-  const updateSep = trimmed.indexOf(" | Live user updates:");
-  const updateSuffix = updateSep >= 0 ? trimmed.slice(updateSep) : "";
-  const body = updateSep >= 0 ? trimmed.slice(0, updateSep) : trimmed;
-  const lines = body.split(/\r?\n/);
-  let matched: string | undefined;
-  for (const line of lines) {
-    const m = EXPLICIT_ROI_TARGET_LINE_RE.exec(line);
-    if (m && m[1]) {
-      matched = m[1].trim();
-    }
+export function isSingleTargetClickGoal(
+  rawGoal: string | undefined,
+  options?: {
+    readonly allowDrag?: boolean;
+    readonly hasPointProposal?: boolean;
+  },
+): boolean {
+  if (!rawGoal?.trim()) return false;
+  const goal = rawGoal.trim().replaceAll("’", "'");
+  if (
+    goal
+      .split(/[\r\n:：]/u)
+      .some((part) => READ_ONLY_QUERY_INTENT_RE.test(part)) ||
+    MULTI_STEP_WORKFLOW_RE.test(goal.replace(/\s+/gu, " "))
+  )
+    return false;
+  if (NEGATIVE_CLICK_INTENT_RE.test(goal)) {
+    return options?.hasPointProposal === true && guardedClickProposal(goal);
   }
-  const core = matched && matched.length > 0 ? matched : body.trim();
-  return `${core}${updateSuffix}`.trim();
+  if (
+    /[?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch|twice|hover)\b|(?:等待|等到|如果|出现时|以后|悬停)/iu.test(
+      goal,
+    )
+  )
+    return false;
+  const [initial] = goal.split(" | Live user updates:", 1);
+  if (!initial?.trim()) return false;
+  if (SINGLE_DRAG_INTENT_RE.test(initial)) return options?.allowDrag === true;
+  if (SINGLE_CLICK_INTENT_RE.test(initial)) return true;
+
+  // A noun phrase or a goal that may require navigation can describe an
+  // existing point proposal. It cannot by itself justify a recovery click.
+  return (
+    options?.hasPointProposal === true &&
+    !/[\r\n]|\b(?:type|scroll|write|enter|input|send|delete|run|search|explain|describe|tell|inspect|show|check|read|report)\b|(?:输入|滚动|发送|删除|搜索|解释|告诉|检查|查看)/iu.test(
+      initial,
+    ) &&
+    /(?:\b(?:button|icon|tab|menu item|checkbox|slider|switch|toolbar|link|control|option|field|dropdown|save file|zoom (?:in|out))\b|(?:按钮|图标|选项卡|复选框|开关|输入框|菜单项)|(?:^|[:：]\s*)(?:(?:please\s+)?(?:open|change)\s+\S|(?:请)?(?:帮我)?打开\S))/iu.test(
+      initial,
+    )
+  );
 }
 
 const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)$/i;
@@ -1178,41 +1176,23 @@ export function isAbsentClaimText(text: string | undefined): boolean {
   return ABSENT_CLAIM_RE.test(text);
 }
 const NEGATIVE_CLICK_INTENT_RE =
-  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:click|clicking|tap|tapping|press|pressing|interact|operate)\b|(?:不要|别|请勿|切勿|禁止|不用|无需|不准|不可|不能)(?:去|再)?(?:点击|单击|双击|右键|点一下|点按|点选|按下|按|点|操作|执行)|(?:不点击|别点|勿点)/iu;
+  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:(?:double|right|left)[ -])?(?:click|clicking|tap|tapping|press|pressing|interact|operate|turn|toggle|enable|disable|select|choose|open|close|check|uncheck|tick|untick|hit|drag|dismiss|focus|minimize|maximize)\b|(?:不要|别|请勿|切勿|禁止|不用|无需|不准|不可|不能)(?:去|再)?(?:点击|单击|双击|右键|点一下|点按|点选|按下|按|点|操作|执行|开启|打开|启用|停用|关闭|切换|选中|勾选|拖动|拖拽)|(?:不点击|别点|勿点)/iu;
 // A focused review is narrower than ROI eligibility. A named target must
 // not override a workflow, a timing condition or a read-only instruction.
 export function isSingleTargetReviewGoal(goal: string): boolean {
-  const body = goal.trim().replace(GROUNDING_WRAPPER_PREAMBLE_RE, "").trim();
+  const body = goal.trim();
   if (
-    !body ||
+    !isSingleTargetClickGoal(body) ||
     body.includes(" | Live user updates:") ||
-    MULTI_STEP_WORKFLOW_RE.test(body) ||
-    NEGATIVE_CLICK_INTENT_RE.test(body) ||
-    /[\r\n?？]|\b(?:when|until|wait|whenever|after|before|while|if|unless|watch)\b|(?:不要|别点|禁止|等待|等到|如果|出现时|以后)/iu.test(
-      body,
-    )
+    /[\r\n]/u.test(body)
   )
     return false;
-  const objective = extractRoiTargetObjective(body);
-  return (
-    hasExplicitRoiTargetLabel(body) ||
-    /^(?:please\s+)?(?:(?:left|right|double)[ -]?)?(?:click|tap|select|choose|toggle|tick|untick)\b|^(?:请)?(?:帮我)?(?:点击|单击|双击|右键|点一下|点选|勾选|选中)/iu.test(
-      objective,
-    )
+  return /(?:^|[:：]\s*)(?:please\s+)?(?:(?:left|right|double)[ -]?)?(?:click|tap|select|choose|toggle|tick|untick|turn\s+(?:on|off)|enable|disable)\b|(?:^|[:：]\s*)(?:请)?(?:帮我)?(?:点击|单击|双击|右键|点一下|点选|勾选|选中|开启|启用|停用)/iu.test(
+    body,
   );
 }
 
-// Only the fixed grounding instructions may contain a conditional refusal
-// that is boilerplate. Preserve any user-written restrictions in this line.
-const GROUNDING_WRAPPER_PREAMBLE_RE =
-  /^\s*Single-screen desktop grounding check: click (?:once\.(?: If absent, do NOT click anything\.)?|the exact UI target requested below once, then stop with done\. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent"\.)\r?\n(?=Target request:)/i;
-
-/**
- * Returns `true` ONLY when a drive-mode click task ended with an "absent /
- * not found" claim without clicking on a heavily downscaled >=2x
- * high-resolution (>=2560px) screenshot (never fires on 1280x720 CapBench/Arena,
- * 1920x1080 OSWorld-G, guide mode, or read-only "do not click" checks).
- */
+/** Recheck a missing target on a heavily downscaled display in drive mode. */
 export function shouldTriggerHighResQuadrantRescue(
   frame: LiveFrame | undefined,
   doneSummary?: string,
@@ -1224,18 +1204,7 @@ export function shouldTriggerHighResQuadrantRescue(
 ): boolean {
   if (!frame || frame.secureInput === true) return false;
   if (options?.mode !== undefined && options.mode !== "drive") return false;
-  if (options?.taskGoal !== undefined) {
-    const inspectGoal = options.taskGoal.replace(
-      GROUNDING_WRAPPER_PREAMBLE_RE,
-      "",
-    );
-    if (
-      NEGATIVE_CLICK_INTENT_RE.test(inspectGoal) ||
-      !isSingleTargetClickGoal(options.taskGoal)
-    ) {
-      return false;
-    }
-  }
+  if (!isSingleTargetClickGoal(options?.taskGoal)) return false;
   const srcW = Math.max(1, frame.sourceWidth ?? frame.width);
   const srcH = Math.max(1, frame.sourceHeight ?? frame.height);
   if (Math.max(srcW, srcH) < DEFAULT_4K_ROI_MIN_SOURCE_EDGE) return false;
@@ -1286,7 +1255,7 @@ export function isRoiPointClick(command: LiveCommand): boolean {
  * Strictly gated ROI zoom trigger: returns `true` ONLY when ALL conditions hold:
  * (1) frame lost native resolution via downscaling (`downscaleRatio > 1.15`, e.g.
  *     1920x1080/2560x1440/4K/5K/6K -> 1280px) OR `max(sourceWidth, sourceHeight) > 2560`
- *     (so non-downscaled 1280x720 CapBench/Arena frames pay zero latency cost),
+ *     (so small, unscaled frames incur no additional latency),
  * (2) no high-confidence AX/UIA control hit at the coarse coordinate,
  * (3) non-motion / non-continuous drag/game turn on a single-action task step, AND
  * (4) not a multi-step sub-action (`!hasPriorTaskActions`, `!hasActivePlan`, and
@@ -1303,7 +1272,10 @@ export function shouldTriggerConditional4KRoiZoom(
   const isDrag = input.command.verb === "drag";
   if (
     input.targetGoal !== undefined &&
-    !isSingleTargetClickGoal(input.targetGoal, { allowDrag: isDrag })
+    !isSingleTargetClickGoal(input.targetGoal, {
+      allowDrag: isDrag,
+      hasPointProposal: !isDrag,
+    })
   ) {
     return false;
   }

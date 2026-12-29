@@ -3212,11 +3212,10 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
         async execute(cmd) {
           executedCommands.push(cmd.raw);
           if (cmd.raw.startsWith("click 320 200")) {
-            // Passive ambient/Arena audio cue must NOT preempt the second queued click!
-            hostRef.current?.pushLiveSpeech(
-              "[Arena spoken audio cue]: 上一张，帮我留下来。",
-              { preempt: false },
-            );
+            // Passive ambient audio cue must NOT preempt the second queued click!
+            hostRef.current?.pushLiveSpeech("上一张，帮我留下来。", {
+              preempt: false,
+            });
           }
           const now = Date.now();
           return {

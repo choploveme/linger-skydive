@@ -96,7 +96,9 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     quadrant: string,
     crop: string | readonly string[] | (() => AsyncIterable<string>),
     space: "norm1000" | "pixels" = "norm1000",
+    goal = "Click the tiny Extensions icon.",
   ) {
+    const cropPrompts: string[] = [];
     const frame: LiveFrame = {
       seq: 1,
       companionSeq: 1,
@@ -128,6 +130,17 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
           yield overview + "\n";
           return;
         }
+        if (
+          sys.includes("quadrant") ||
+          sys.includes("zoomed screenshot crop")
+        ) {
+          const content = messages[1]?.content;
+          if (Array.isArray(content)) {
+            for (const part of content) {
+              if (part.type === "text") cropPrompts.push(part.text);
+            }
+          }
+        }
         if (sys.includes("quadrant")) {
           yield fastCalls === 2 ? quadrant + "\n" : "noop\n";
           return;
@@ -144,7 +157,7 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
       async completeSlow() {
         return {
           content:
-            '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":"absent"}',
+            '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":"not found"}',
           elapsedMs: 12,
         };
       },
@@ -185,10 +198,9 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     });
 
     try {
-      const groundingPrompt =
-        'Single-screen desktop grounding check: click the exact UI target requested below once, then stop with done. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent".\nTarget request: click the tiny Extensions icon';
-      await loop.submitTask(groundingPrompt);
+      await loop.submitTask(goal);
       return {
+        cropPrompts,
         inspectCalls,
         clicks: dispatched.filter((c) => c.verb === "click"),
       };
@@ -197,12 +209,18 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     }
   }
 
-  it("triggers 4K quadrant rescue end-to-end when taskGoal uses the grounding wrapper prompt", async () => {
+  it.each([
+    "Click the tiny Extensions icon in the top toolbar.",
+    "Click the tiny Extensions icon.\nTarget: the one in the top toolbar.",
+  ])("keeps the full request in quadrant and zoom prompts for %s", async (goal) => {
     const result = await runGrounding(
-      'done "absent"',
+      'done "not found"',
       "click 500 500",
       "click 505 495",
+      "norm1000",
+      goal,
     );
+    expect(result.cropPrompts).toEqual(Array(5).fill("Locate: " + goal));
     expect(result.inspectCalls).toBe(5);
     expect(result.clicks).toHaveLength(1);
   });

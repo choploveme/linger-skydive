@@ -1,5 +1,5 @@
 import * as jpegJs from "jpeg-js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BINARY_KIND_JPEG,
   type HostToCompanionMessage,
@@ -110,7 +110,7 @@ describe("Round 7 RSI regressions — multi-action chunking, ambient filler supp
     }
   });
 
-  it("ignores 'Yeah。' inside audio-cue envelopes without waking waits or locking onset anchors", async () => {
+  it("filters fillers and never interprets a speech prefix as channel metadata", async () => {
     const { hostTransport } = createInMemoryCompanionTransportPair();
     const seenTexts: string[] = [];
     let lockedAnchors = 0;
@@ -171,16 +171,29 @@ describe("Round 7 RSI regressions — multi-action chunking, ambient filler supp
       makeFrameMeta(1),
       makeSolidJpeg(160, 90, 20, 20, 20),
     );
-    host.pushLiveSpeech(
-      "[Arena spoken audio cue (voice_onset_frame=seq#1)]: Yeah。",
+    const pushed = vi.spyOn(host.loop, "pushLive");
+    const audio = { anchorCompanionSeq: 1 };
+    host.pushLiveSpeech("嗯。", audio);
+    host.pushLiveSpeech("um...", audio);
+    expect(host.pushLiveSpeech("Yeah.", { ...audio, channel: "ambient" })).toBe(
+      false,
     );
-    host.pushLiveSpeech(
-      "[Arena spoken audio cue (voice_onset_frame=seq#1)]: Yeah.",
-    );
+    expect(pushed).not.toHaveBeenCalled();
     const res = await host.runTurn("Wait for penguin cue");
     expect(res.ok).toBe(true);
-    expect(seenTexts.join("\n")).not.toContain("Yeah");
+    expect(seenTexts.join("\n")).not.toContain("嗯。");
     expect(lockedAnchors).toBe(0);
+    pushed.mockClear();
+    host.pushLiveSpeech("Yeah.");
+    host.pushLiveSpeech("[Arena spoken audio cue]: Yeah.");
+    host.pushLiveSpeech("停", audio);
+    expect(pushed.mock.calls.map(([item]) => item.speech)).toEqual([
+      "Yeah.",
+      "[Arena spoken audio cue]: Yeah.",
+      "停",
+    ]);
+    expect(pushed.mock.calls.at(-1)?.[0].anchorCompanionSeq).toBe(1);
+    pushed.mockRestore();
     await host.stop("shutdown");
   });
 
@@ -792,9 +805,9 @@ describe("Round 7 RSI regressions — multi-action chunking, ambient filler supp
           if (fastCalls === 1) {
             firstWaitStartedAt = Date.now();
             setTimeout(() => {
-              hostRef.current?.pushLiveSpeech(
-                "[Arena spoken audio cue (voice_onset_frame=seq#1)]: 这张把它留下来。",
-              );
+              hostRef.current?.pushLiveSpeech("这张把它留下来。", {
+                anchorCompanionSeq: 1,
+              });
             }, 90);
             yield "wait 2500\n";
           } else {

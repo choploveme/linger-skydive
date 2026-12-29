@@ -4,6 +4,7 @@ import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveFrameStore } from "./frames.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
+import { resolveLiveParams } from "./params.js";
 import { ContextOverflowError } from "./model-client.js";
 import { buildLiveSystemPrompt, STALE_FRAME_WARNING } from "./prompts.js";
 import {
@@ -673,7 +674,7 @@ describe("LiveLoop & SlowGear", () => {
   it.each([
     ["Click Export", 'done "not sure"', true],
     ["点击右上角的下载按钮", "noop", true],
-    ["Target: right arrow in the toolbar", "done", true],
+    ["Target: right arrow in the toolbar", "done", false],
     ["Click Export then enter a filename", "done", false],
     ["Target: click Export then type a name", "done", false],
     ["Click Export twice", "done", false],
@@ -690,7 +691,7 @@ describe("LiveLoop & SlowGear", () => {
     [
       'Single-screen desktop grounding check: click the exact UI target requested below once, then stop with done. If the requested target does NOT exist on this screen or is impossible, do NOT click anything — immediately finish with done "absent".\nTarget request: Export',
       "done",
-      true,
+      false,
     ],
     ["Which button should I click?", "done", false],
     ["Click Export", 'escalate "need help"', false],
@@ -1146,6 +1147,149 @@ describe("LiveLoop & SlowGear", () => {
 
     await loop.close();
   });
+
+  it("binds a queued note to the idle frame and stops accepting notes before teardown", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const idle = { ...makeFrame(20, clock.now), companionSeq: 88 };
+    const frames = new FakeFrameSource(clock, idle);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    const accepted: boolean[] = [];
+    const consumed: string[] = [];
+    executor.releaseAll = async () => {
+      accepted.push(loop.acceptsLiveSpeech);
+    };
+    const inject = (speech: string, seq: number) =>
+      loop.pushLive({
+        speech,
+        anchorCompanionSeq: seq,
+        onsetMs: clock.now,
+        onSpeechConsumed: () => consumed.push(speech),
+      });
+    loop.on((event) => {
+      if (event.type !== "task.started") return;
+      accepted.push(loop.acceptsLiveSpeech);
+      inject("at onset", 88);
+      inject("unmapped", 99);
+    });
+    loop.recordFrameForOnsetAnchor({
+      ...makeFrame(10, clock.now - 15),
+      companionSeq: 77,
+    });
+    loop.recordFrameForOnsetAnchor(idle);
+    model.enqueueFast(async function* () {
+      loop.pushLive({
+        speech: "during exit",
+        preempt: false,
+        onSpeechConsumed: () => consumed.push("late"),
+      });
+      yield 'done "finished"\n';
+    });
+    try {
+      await loop.submitTask("Listen");
+      expect(accepted).toEqual([true, false]);
+      expect(consumed).toEqual(["at onset", "unmapped"]);
+      const first = extractMessageText(model.fastRequests[0]?.at(-1));
+      expect(first).toContain("at onset [live_frame=seq#20]");
+      expect(first).not.toContain("unmapped [live_frame=");
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each([0, -1, 1.5, NaN, Infinity])(
+    "rejects invalid step limit %s",
+    (limit) => {
+      expect(() => resolveLiveParams({ executionStepLimit: limit })).toThrow(
+        /positive integer/,
+      );
+    },
+  );
+
+  it("reports a wait-only cutoff and shares a remaining budget across rounds", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    model.enqueueFast(["wait 100\n"], ["wait 100\n"], ["wait 100\n"]);
+    const loop = new LiveLoop({
+      model,
+      executor: new FakeExecutor(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      params: { maxStepsPerTask: 120, executionStepLimit: 3 },
+    });
+    try {
+      await expect(
+        loop.submitTask("Wait for a cue", "text", 0),
+      ).rejects.toThrow(/positive integer/);
+      for (const remaining of [2, 1]) {
+        const result = await loop.submitTask(
+          "Wait for a cue",
+          "text",
+          remaining,
+        );
+        expect(result.status).toBe("max_steps");
+        expect(result.steps).toBe(remaining);
+      }
+      expect(model.fastRequests).toHaveLength(3);
+      expect(model.slowRequests).toHaveLength(0);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each([
+    [120, 3, 3],
+    [2, 3, 2],
+  ])(
+    "keeps the native %i-step prompt with an external cutoff at %i",
+    async (horizon, limit, expected) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      model.enqueueFast(
+        ["click 100 120\n"],
+        ["click 220 140\n"],
+        ['type "report"\n'],
+        ["press enter\n"],
+      );
+      model.enqueueSlow({
+        content: JSON.stringify({
+          task_completed: false,
+          should_continue: true,
+          next_action_plan: "Continue.",
+        }),
+        elapsedMs: 5,
+      });
+      const loop = new LiveLoop({
+        model,
+        executor: new FakeExecutor(clock),
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        params: { maxStepsPerTask: horizon, executionStepLimit: limit },
+      });
+      try {
+        const result = await loop.submitTask("Write a report");
+        expect(result.status).toBe("max_steps");
+        expect(model.fastRequests).toHaveLength(expected);
+        expect(model.slowRequests).toHaveLength(1);
+        for (const messages of [...model.fastRequests, ...model.slowRequests]) {
+          expect(extractMessageText(messages.at(-1))).toContain(
+            "/" + String(horizon),
+          );
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
 
   it("maintains byte-identical message prefixes across 5 fast steps + 1 slow call (spec §16.1 case 2)", async () => {
     const clock = new FakeClock();
@@ -2163,7 +2307,7 @@ describe("LiveLoop & SlowGear", () => {
     model.enqueueFast(
       async function* () {
         loop.pushLive({
-          speech: "[Arena spoken audio cue]: Ready...",
+          speech: "Ready...",
           frame: makeFrame(2, clock.now),
           ratio: 0.14,
         });
@@ -2171,7 +2315,7 @@ describe("LiveLoop & SlowGear", () => {
       },
       async function* () {
         loop.pushLive({
-          speech: "[Arena spoken audio cue]: Confirm before proceeding",
+          speech: "Confirm before proceeding",
         });
         yield 'click 640 400\ndone "started"\n';
       },

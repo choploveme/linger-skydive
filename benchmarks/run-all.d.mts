@@ -1,6 +1,7 @@
 import type {
   BenchmarkArenaLang,
   BenchmarkTargetOs,
+  DesktopPromptProfile,
 } from "./shared/runtime-config.d.mts";
 
 export interface BenchCliOptions {
@@ -42,7 +43,7 @@ export interface BenchSummaryRow {
   readonly mcnemar: string;
 }
 
-export interface BenchSummaryReport {
+export interface BenchSummaryReport extends Partial<DesktopPromptProfile> {
   readonly tag: string;
   readonly generated_at: string;
   readonly host_machine: string;

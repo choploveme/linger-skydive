@@ -212,10 +212,10 @@ import {
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type { LiveTargetOs } from "./prompts.js";
 import {
-  isAmbientAudioCueFiller,
-  isBackgroundMusicHallucinationPartial,
   LiveTriggerRouter,
   stripVoiceFillers,
+  isAmbientAudioCueFiller,
+  isBackgroundMusicHallucinationPartial,
 } from "./triggers.js";
 import type {
   ChatMessage,
@@ -3984,44 +3984,35 @@ export class LiveSkydiveHost extends EventEmitter {
   pushLiveSpeech(
     text: string,
     options?: {
+      readonly channel?: "user" | "ambient";
+      readonly onConsumed?: () => void;
       readonly preempt?: boolean;
       readonly onsetMs?: number;
       readonly anchorCompanionSeq?: number;
     },
-  ): void {
+  ): boolean {
     const trimmed = text.trim();
-    if (!trimmed) return;
-    // Strip optional "[Arena spoken audio cue ...]: " envelope so ambient SFX
-    // filler hallucinations ("嗯。", "啊。", etc.) never bump `#liveSpeechEpoch`
-    // or abort active `wait` / GUI turns into a Slow-gear storm. Scope the
-    // non-CJK/non-Latin music-hallucination filter strictly to audio-cue
-    // envelopes so short Kana/Hangul programmatic pushLiveSpeech calls survive.
-    const isAudioCueEnvelope = /^\[[^\]]*\baudio\s+cue\b[^\]]*\]:\s*/i.test(
-      trimmed,
-    );
-    const payload = isAudioCueEnvelope
-      ? trimmed.replace(/^\[[^\]]*\baudio\s+cue\b[^\]]*\]:\s*/i, "").trim()
-      : trimmed;
-    const cleaned = stripVoiceFillers(payload);
+    const cleaned = stripVoiceFillers(trimmed);
     if (
       !cleaned ||
-      (isAudioCueEnvelope &&
-        (isBackgroundMusicHallucinationPartial(cleaned) ||
-          isAmbientAudioCueFiller(cleaned)))
-    ) {
-      return;
-    }
+      (options?.channel === "ambient" &&
+        (isAmbientAudioCueFiller(cleaned) ||
+          isBackgroundMusicHallucinationPartial(cleaned)))
+    )
+      return false;
     if (options?.preempt !== false) {
       this.#liveSpeechEpoch += 1;
     }
     this.#loop.pushLive({
       speech: trimmed,
+      ...(options?.onConsumed ? { onSpeechConsumed: options.onConsumed } : {}),
       ...(options?.preempt !== undefined ? { preempt: options.preempt } : {}),
       ...(options?.onsetMs !== undefined ? { onsetMs: options.onsetMs } : {}),
       ...(options?.anchorCompanionSeq !== undefined
         ? { anchorCompanionSeq: options.anchorCompanionSeq }
         : {}),
     });
+    return true;
   }
 
   #flushFastStepIdleWaiters(): void {
@@ -5657,6 +5648,7 @@ export class LiveSkydiveHost extends EventEmitter {
     text: string,
     source: LiveTaskSource,
     options: {
+      readonly maxTurns?: number;
       readonly mode?: SkydiveMode;
       readonly fromEditor?: boolean;
       readonly fromSpeech?: boolean;
@@ -6003,12 +5995,15 @@ export class LiveSkydiveHost extends EventEmitter {
 
       let completedEvent;
       try {
+        const limits: [] | [number] =
+          options.maxTurns === undefined ? [] : [options.maxTurns];
         const maybeCompleted =
           source === "voice"
-            ? await this.#triggerRouter.onFinalTranscript(text)
-            : await this.#triggerRouter.onTypedText(text);
+            ? await this.#triggerRouter.onFinalTranscript(text, ...limits)
+            : await this.#triggerRouter.onTypedText(text, ...limits);
         completedEvent =
-          maybeCompleted ?? (await this.#loop.submitTask(text, source));
+          maybeCompleted ??
+          (await this.#loop.submitTask(text, source, ...limits));
       } finally {
         if (this.#pendingCollector === collector) {
           this.#pendingCollector = undefined;
@@ -7890,6 +7885,8 @@ export class LiveSkydiveHost extends EventEmitter {
     ) {
       const admission = this.#observations.record(ingested.frame, meta);
       if (admission === "stale" || admission === "blocked") return;
+      // Inter-turn speech can refer to a frame before any task is active.
+      this.#loop.recordFrameForOnsetAnchor(ingested.frame);
       this.#metrics.recordObservation("framesObserved");
       if (admission === "changed") {
         this.#loop.clearVisionFrames();
