@@ -92,6 +92,7 @@ export interface SkydiveHostProvisionPreferences {
   readonly pointerSpeedMode?: SkydivePointerSpeedMode;
   readonly customInstructions?: string;
   readonly sendSystemAudio?: boolean;
+  readonly spokenRepliesEnabled?: boolean;
   /**
    * Optional proactive idle screen watch toggle. Defaults to `false` so idle
    * desktop sessions do not run background VLM watch inferences unless opted in.
@@ -133,6 +134,7 @@ export interface HostIpcStatusSnapshot {
   };
   readonly speechEnabled: boolean;
   readonly speechReady: boolean;
+  readonly spokenRepliesEnabled?: boolean;
   readonly permissions: SkydivePermissionsStatus;
   readonly capabilities?: readonly string[];
   readonly backgroundState?: HostBackgroundStateUpdate;
@@ -370,6 +372,9 @@ export function parseHostProvisionPayload(
       ...(typeof rawPrefs.sendSystemAudio === "boolean"
         ? { sendSystemAudio: rawPrefs.sendSystemAudio }
         : {}),
+      ...(typeof rawPrefs.spokenRepliesEnabled === "boolean"
+        ? { spokenRepliesEnabled: rawPrefs.spokenRepliesEnabled }
+        : {}),
       ...(proactiveWatch !== undefined ? { proactiveWatch } : {}),
       idleCaptureHibernateMs,
     },
@@ -436,22 +441,6 @@ function isLoadableSileroExtraPath(candidate: string): boolean {
 export function buildProvisionVoiceConfig(
   payload: SkydiveHostProvisionPayload,
 ): SkydiveVoiceRuntimeConfig {
-  if (!payload.speech.enabled) {
-    return {
-      voiceMode: "off",
-      handsFree: false,
-    };
-  }
-  const stt = payload.speech.stt
-    ? new OpenAiCompatibleSttAdapter({
-        baseUrl: payload.speech.stt.baseUrl,
-        model: payload.speech.stt.model ?? "sensevoice-small",
-        ...(payload.speech.stt.apiKey
-          ? { apiKey: payload.speech.stt.apiKey }
-          : {}),
-        loopbackOnly: isLoopbackUrl(payload.speech.stt.baseUrl),
-      })
-    : undefined;
   const tts = payload.speech.tts
     ? new OpenAiCompatibleTtsAdapter({
         baseUrl: payload.speech.tts.baseUrl,
@@ -465,6 +454,23 @@ export function buildProvisionVoiceConfig(
           ? { apiKey: payload.speech.tts.apiKey }
           : {}),
         loopbackOnly: isLoopbackUrl(payload.speech.tts.baseUrl),
+      })
+    : undefined;
+  if (!payload.speech.enabled) {
+    return {
+      voiceMode: "off",
+      handsFree: false,
+      ...(tts ? { ttsAdapter: tts } : {}),
+    };
+  }
+  const stt = payload.speech.stt
+    ? new OpenAiCompatibleSttAdapter({
+        baseUrl: payload.speech.stt.baseUrl,
+        model: payload.speech.stt.model ?? "sensevoice-small",
+        ...(payload.speech.stt.apiKey
+          ? { apiKey: payload.speech.stt.apiKey }
+          : {}),
+        loopbackOnly: isLoopbackUrl(payload.speech.stt.baseUrl),
       })
     : undefined;
 
@@ -546,6 +552,12 @@ export async function applyHostProvisionPayload(
       payload.preferences.customInstructions,
     );
   }
+  if (payload.preferences.spokenRepliesEnabled !== undefined) {
+    engine.updateSetting(
+      "spokenRepliesEnabled",
+      String(payload.preferences.spokenRepliesEnabled),
+    );
+  }
   if (payload.preferences.idleCaptureHibernateMs !== undefined) {
     engine.setIdleCaptureHibernateMs(
       payload.preferences.idleCaptureHibernateMs,
@@ -609,6 +621,7 @@ export function buildHostIpcStatusSnapshot(
     speechReady:
       provision.speech.enabled &&
       Boolean(provision.speech.stt || provision.speech.realtime),
+    spokenRepliesEnabled: settings.spokenRepliesEnabled,
     permissions: engine.getPermissions(),
     capabilities: engine.getCompanionCapabilities(),
     backgroundState,

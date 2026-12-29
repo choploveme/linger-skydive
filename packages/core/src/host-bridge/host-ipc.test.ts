@@ -595,4 +595,71 @@ describe("thin-host provision, host-ipc, and latency tuning", () => {
       await engine.stop("shutdown");
     }
   });
+
+  it("provisions spokenRepliesEnabled and builds ttsAdapter even when STT speech is disabled", async () => {
+    const { hostTransport } = createInMemoryCompanionTransportPair();
+    const initialProvision = parseHostProvisionPayload({
+      schemaVersion: 1,
+      storageDir: ":memory:",
+      speech: {
+        enabled: false,
+        tts: {
+          baseUrl: "http://127.0.0.1:18102/v1",
+          model: "kokoro-v1.0-int8",
+          voice: "zm_yunxi",
+        },
+      },
+      preferences: {
+        mode: "drive",
+        launcherShortcut: "CommandOrControl+Shift+Space",
+        spokenRepliesEnabled: true,
+      },
+    });
+    expect(initialProvision.preferences.spokenRepliesEnabled).toBe(true);
+    const voiceCfg = buildProvisionVoiceConfig(initialProvision);
+    expect(voiceCfg.voiceMode).toBe("off");
+    expect(voiceCfg.ttsAdapter?.isLocalOnly).toBe(true);
+
+    const engine = new LiveSkydiveHost({
+      dbPath: ":memory:",
+      transport: hostTransport,
+      idleCaptureHibernateMs: 0,
+      settings: { mode: "drive", provider: "fake", modelName: "fake-v1" },
+    });
+    await engine.start();
+    const ipc = await startHostIpcServer(engine, { initialProvision });
+    try {
+      const { responses } = await sendHostRpc(ipc.socketPath, ipc.authToken, [
+        {
+          id: "t1",
+          method: "host.update_provision",
+          params: { provision: initialProvision },
+        },
+        {
+          id: "t2",
+          method: "host.update_provision",
+          params: {
+            provision: {
+              ...initialProvision,
+              preferences: {
+                ...initialProvision.preferences,
+                spokenRepliesEnabled: false,
+              },
+            },
+          },
+        },
+      ]);
+      expect(responses[0]?.ok).toBe(true);
+      expect(
+        (responses[0]?.result as HostIpcStatusSnapshot).spokenRepliesEnabled,
+      ).toBe(true);
+      expect(responses[1]?.ok).toBe(true);
+      expect(
+        (responses[1]?.result as HostIpcStatusSnapshot).spokenRepliesEnabled,
+      ).toBe(false);
+    } finally {
+      await ipc.close();
+      await engine.stop("shutdown");
+    }
+  });
 });

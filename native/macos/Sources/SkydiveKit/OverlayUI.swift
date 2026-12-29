@@ -159,7 +159,7 @@ public struct StreamingReplyRevealState: Equatable, Sendable {
     }
 
     var hasExplicitReply: Bool { lastSegment != nil }
-    var canAutoHide: Bool { !turnActive && !targetText.isEmpty && !hasMoreToReveal }
+    var canAutoHide: Bool { (isError || !turnActive) && !targetText.isEmpty && !hasMoreToReveal }
 
     func startsNewTurn(on state: BuddyState) -> Bool {
         state == .thinking && !turnActive
@@ -212,6 +212,9 @@ public struct StreamingReplyRevealState: Equatable, Sendable {
                 revealedUTF16Count = Self.nextChunkEnd(from: 0, in: trimmed)
             }
             return .extend(displayed: displayedText, hasMore: hasMoreToReveal)
+        }
+        if isError || self.isError != isError {
+            lastSegment = nil
         }
         targetText = trimmed
         self.isError = isError
@@ -1017,6 +1020,10 @@ private final class ComposerActionButton: NSButton {
 
     required init?(coder: NSCoder) { nil }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, frame.contains(point) else { return nil }
+        return self
+    }
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
     override func viewDidChangeEffectiveAppearance() {
@@ -1036,6 +1043,189 @@ private final class ComposerActionButton: NSButton {
         }
         path.fill()
         if glyph == .send { super.draw(dirtyRect) }
+    }
+}
+
+/// Interactive left-side recording indicator replacing the "Control computer"
+/// placeholder during live voice capture. Displays a subtle active-mic indicator
+/// + 3 placeholder-gray sequentially flashing dots while active, and freezes
+/// the dots with a `mic.slash` glyph when muted. Clicking toggles mute/unmute.
+private final class RecordingDotsButton: NSButton {
+    enum Mode: Equatable {
+        case active
+        case connecting
+        case muted
+    }
+
+    private let layerHostView = NSView()
+    private let liveHaloLayer = CALayer()
+    private let liveDotLayer = CALayer()
+    private let mutedIconView = NSImageView()
+    private var dotLayers: [CALayer] = []
+    private var currentMode: Mode = .muted
+    private var currentReducedMotion = true
+
+    private static let placeholderGray = NSColor(srgbRed: 0.44, green: 0.46, blue: 0.50, alpha: 1.0)
+    private static let liveGreen = NSColor(srgbRed: 0.13, green: 0.77, blue: 0.37, alpha: 1.0)
+    private static let connectingGray = NSColor(srgbRed: 0.55, green: 0.58, blue: 0.63, alpha: 0.85)
+    private static let activeWaveOpacities: [Float] = [0.95, 0.56, 0.28]
+
+    init(target: AnyObject, action: Selector) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 58, height: 28))
+        self.target = target
+        self.action = action
+        isBordered = false
+        title = ""
+        setAccessibilityIdentifier("skydive.recording.indicator")
+
+        // Use a dedicated layer-hosting child NSView so NSButtonCell never
+        // discards or delays creation of the dot/halo CALayers.
+        layerHostView.frame = bounds
+        layerHostView.autoresizingMask = [.width, .height]
+        let hostLayer = CALayer()
+        layerHostView.layer = hostLayer
+        layerHostView.wantsLayer = true
+        addSubview(layerHostView)
+
+        liveHaloLayer.bounds = CGRect(x: 0, y: 0, width: 12, height: 12)
+        liveHaloLayer.cornerRadius = 6
+        liveHaloLayer.backgroundColor = Self.liveGreen.withAlphaComponent(0.28).cgColor
+        liveHaloLayer.position = CGPoint(x: 6, y: 14)
+        hostLayer.addSublayer(liveHaloLayer)
+
+        liveDotLayer.bounds = CGRect(x: 0, y: 0, width: 6, height: 6)
+        liveDotLayer.cornerRadius = 3
+        liveDotLayer.backgroundColor = Self.liveGreen.cgColor
+        liveDotLayer.position = CGPoint(x: 6, y: 14)
+        hostLayer.addSublayer(liveDotLayer)
+
+        mutedIconView.frame = NSRect(x: 0, y: 7, width: 14, height: 14)
+        mutedIconView.imageScaling = .scaleProportionallyDown
+        mutedIconView.image = NSImage(systemSymbolName: "mic.slash", accessibilityDescription: "Microphone muted")?
+            .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
+        mutedIconView.contentTintColor = Self.placeholderGray
+        mutedIconView.isHidden = true
+        addSubview(mutedIconView)
+
+        for idx in 0..<3 {
+            let dot = CALayer()
+            dot.bounds = CGRect(x: 0, y: 0, width: 4.5, height: 4.5)
+            dot.cornerRadius = 2.25
+            dot.backgroundColor = Self.placeholderGray.cgColor
+            dot.position = CGPoint(x: 19.0 + CGFloat(idx) * 7.5, y: 14.0)
+            hostLayer.addSublayer(dot)
+            dotLayers.append(dot)
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, frame.contains(point) else { return nil }
+        return self
+    }
+
+    var isAnimatingDotsForTesting: Bool {
+        dotLayers.contains { $0.animation(forKey: "skydiveRecordingDotPulse") != nil }
+    }
+
+    var isMutedGlyphVisibleForTesting: Bool {
+        !mutedIconView.isHidden
+    }
+
+    var isLiveIndicatorVisibleForTesting: Bool {
+        !liveDotLayer.isHidden
+    }
+
+    func update(mode: Mode, audioLevel: CGFloat, reducedMotion: Bool) {
+        let modeChanged = (mode != currentMode) || (reducedMotion != currentReducedMotion)
+        currentMode = mode
+        currentReducedMotion = reducedMotion
+
+        let dotsOriginX: CGFloat = (mode == .muted) ? 21.0 : 18.5
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (idx, dot) in dotLayers.enumerated() {
+            dot.position = CGPoint(x: dotsOriginX + CGFloat(idx) * 7.5, y: 14.0)
+            dot.backgroundColor = Self.placeholderGray.cgColor
+        }
+
+        switch mode {
+        case .active:
+            mutedIconView.isHidden = true
+            liveDotLayer.isHidden = false
+            liveDotLayer.backgroundColor = Self.liveGreen.cgColor
+            liveHaloLayer.isHidden = false
+            let clamped = max(0, min(1, audioLevel))
+            let haloScale = 1.0 + clamped * 0.72
+            liveHaloLayer.transform = CATransform3DMakeScale(haloScale, haloScale, 1.0)
+            liveHaloLayer.opacity = Float(0.30 + clamped * 0.45)
+        case .connecting:
+            mutedIconView.isHidden = true
+            liveDotLayer.isHidden = false
+            liveDotLayer.backgroundColor = Self.connectingGray.cgColor
+            liveHaloLayer.isHidden = true
+        case .muted:
+            mutedIconView.isHidden = false
+            liveDotLayer.isHidden = true
+            liveHaloLayer.isHidden = true
+        }
+        CATransaction.commit()
+
+        if mode == .muted {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for dot in dotLayers {
+                dot.removeAnimation(forKey: "skydiveRecordingDotPulse")
+                dot.removeAnimation(forKey: "skydiveRecordingDotScale")
+                dot.transform = CATransform3DIdentity
+                dot.opacity = 0.36
+            }
+            CATransaction.commit()
+            return
+        }
+
+        // Active / connecting: sequential flashing wave across the 3 dots.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (idx, dot) in dotLayers.enumerated() {
+            dot.opacity = Self.activeWaveOpacities[min(idx, Self.activeWaveOpacities.count - 1)]
+            if reducedMotion {
+                dot.removeAnimation(forKey: "skydiveRecordingDotPulse")
+                dot.removeAnimation(forKey: "skydiveRecordingDotScale")
+                dot.transform = CATransform3DIdentity
+            }
+        }
+        CATransaction.commit()
+
+        guard !reducedMotion else { return }
+        if modeChanged || dotLayers.first?.animation(forKey: "skydiveRecordingDotPulse") == nil {
+            let now = CACurrentMediaTime()
+            for (idx, dot) in dotLayers.enumerated() {
+                dot.removeAnimation(forKey: "skydiveRecordingDotPulse")
+                dot.removeAnimation(forKey: "skydiveRecordingDotScale")
+
+                let pulse = CAKeyframeAnimation(keyPath: "opacity")
+                pulse.values = [0.24, 1.0, 0.46, 0.24]
+                pulse.keyTimes = [0.0, 0.26, 0.56, 1.0]
+                pulse.duration = 0.96
+                pulse.beginTime = now + Double(idx) * 0.20
+                pulse.repeatCount = .infinity
+                pulse.isRemovedOnCompletion = false
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                dot.add(pulse, forKey: "skydiveRecordingDotPulse")
+
+                let scale = CAKeyframeAnimation(keyPath: "transform.scale")
+                scale.values = [0.88, 1.16, 0.94, 0.88]
+                scale.keyTimes = [0.0, 0.26, 0.56, 1.0]
+                scale.duration = 0.96
+                scale.beginTime = now + Double(idx) * 0.20
+                scale.repeatCount = .infinity
+                scale.isRemovedOnCompletion = false
+                scale.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                dot.add(scale, forKey: "skydiveRecordingDotScale")
+            }
+        }
     }
 }
 
@@ -1139,8 +1329,6 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     private var dotContainerView: NSView?
     private var statusDot: NSView?
     private var audioRingLayer: CAShapeLayer?
-    private var activityDotsView: NSView?
-    private var activityDotLayers: [CALayer] = []
     private var stateLabel: NSTextField?
     private var composerField: ComposerEditor?
     private var composerViewport: NSScrollView?
@@ -1149,7 +1337,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     private var sendButton: NSButton?
     private var micButton: NSButton?
     private var stopButton: NSButton?
+    private var recordingStatusButton: RecordingDotsButton?
     private var isComposerOpen = false
+    private var userOpenedComposerDuringActiveState = false
     private var editorFocused = false
     private var awaitingFirstAction = false
     var inputForVoice: LauncherInput { isComposerOpen ? .voiceWithEditor : .voice }
@@ -1211,6 +1401,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     // Floating Reply Bubble (rendered OUTSIDE the capsule, Codex-style)
     private var replyShadowView: NSView?
     private var replyBubbleView: NSView?
+    private var replyIconView: NSImageView?
     private var replyLabel: NSTextField?
     private var replyReader: ReplyReader?
     private var replyHideWorkItem: DispatchWorkItem?
@@ -1218,6 +1409,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     private var replyRevealState = StreamingReplyRevealState()
     private var replyIsPresented = false
     private var currentReplyText: String?
+    private var currentErrorPresentation: ConciseErrorPresentation?
     private var completedReplyOwner: InkTracking?
 
     private let overlayRectsLock = NSLock()
@@ -1346,10 +1538,131 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     public static let capsuleHeight: CGFloat = 36
     public static let compactIdleWidth: CGFloat = 240
-    public static let compactActiveWidth: CGFloat = compactIdleWidth
+    public static let compactActiveWidth: CGFloat = 114
+    public static let compactRecordingWidth: CGFloat = 94
+    public static let compactMutedWidth: CGFloat = 102
     public static let expandedComposerWidth: CGFloat = 429
     public static let showsModeChip: Bool = false
     public static let dragThresholdPt: CGFloat = 3.5
+
+    public struct ConciseErrorPresentation: Equatable, Sendable {
+        public let symbolName: String
+        public let message: String
+
+        public init(symbolName: String, message: String) {
+            self.symbolName = symbolName
+            self.message = message
+        }
+    }
+
+    /// Maps raw internal provider/runtime/network exceptions to a concise
+    /// 2–5 word plain-language pill message plus an appropriate SF Symbol.
+    public static func conciseErrorDisplay(for rawText: String) -> ConciseErrorPresentation {
+        let cleaned = rawText
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "^error:\\s*", with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            return ConciseErrorPresentation(symbolName: "exclamationmark.circle", message: "Action failed")
+        }
+        let lower = cleaned.lowercased()
+        func hasWordToken(_ pattern: String) -> Bool {
+            lower.range(of: pattern, options: .regularExpression) != nil
+        }
+
+        // Check OS permissions before voice keywords so "Microphone permission denied"
+        // points to permissions rather than generic "Voice unavailable".
+        if lower.contains("permission") || lower.contains("accessibility") || lower.contains("screen recording") ||
+            cleaned.contains("权限") || cleaned.contains("需要授权") {
+            let msg = cleaned.count <= 24 ? cleaned : "Permissions needed"
+            return ConciseErrorPresentation(symbolName: "lock.shield", message: msg)
+        }
+        if lower.contains("no baseurl configured") ||
+            lower.contains("model_not_configured") ||
+            lower.contains("no model configured") ||
+            lower.contains("model not configured") ||
+            lower.contains("missing api key") ||
+            lower.contains("no api key") ||
+            lower.contains("api key not configured") ||
+            lower.contains("provider not configured") {
+            return ConciseErrorPresentation(symbolName: "exclamationmark.circle", message: "No model configured")
+        }
+        if lower.contains("invalid voice key") ||
+            (lower.contains("voice") && (hasWordToken("\\b(401|403)\\b") || lower.contains("rejected") || lower.contains("invalid"))) {
+            return ConciseErrorPresentation(symbolName: "exclamationmark.circle", message: "Invalid voice key")
+        }
+        if hasWordToken("\\b(401|403)\\b") ||
+            lower.contains("unauthorized") ||
+            lower.contains("invalid api key") ||
+            lower.contains("invalid_api_key") ||
+            lower.contains("key was rejected") ||
+            lower.contains("authentication failed") {
+            return ConciseErrorPresentation(symbolName: "exclamationmark.circle", message: "Invalid API key")
+        }
+        if hasWordToken("\\b429\\b") ||
+            lower.contains("rate limit") ||
+            lower.contains("rate_limit") ||
+            lower.contains("too many requests") ||
+            lower.contains("insufficient_quota") ||
+            lower.contains("quota") {
+            return ConciseErrorPresentation(symbolName: "exclamationmark.circle", message: "Rate limit reached")
+        }
+        if lower.contains("timed out") ||
+            lower.contains("timeout") ||
+            lower.contains("etimedout") ||
+            lower.contains("slow connection") ||
+            lower.contains("deadline exceeded") {
+            return ConciseErrorPresentation(symbolName: "wifi.exclamationmark", message: "Slow connection")
+        }
+        if lower.contains("econnrefused") ||
+            lower.contains("enotfound") ||
+            lower.contains("econnreset") ||
+            lower.contains("fetch failed") ||
+            lower.contains("network error") ||
+            lower.contains("could not reach") ||
+            lower.contains("connection failed") ||
+            lower.contains("socket hang up") ||
+            lower.contains("offline") {
+            return ConciseErrorPresentation(symbolName: "wifi.exclamationmark", message: "Connection failed")
+        }
+        if hasWordToken("\\b(500|502|503|504)\\b") ||
+            lower.contains("overloaded") ||
+            lower.contains("service unavailable") ||
+            lower.contains("model unavailable") ||
+            lower.contains("bad gateway") ||
+            lower.contains("internal server error") {
+            return ConciseErrorPresentation(symbolName: "exclamationmark.circle", message: "Model unavailable")
+        }
+        if hasWordToken("\\b404\\b") || lower.contains("model not found") {
+            return ConciseErrorPresentation(symbolName: "exclamationmark.circle", message: "Model not found")
+        }
+        if lower.contains("recording too long") ||
+            lower.contains("recording cancelled") ||
+            lower.contains("request too long") ||
+            lower.contains("voice_hold_too_long") ||
+            lower.contains("voice_request_too_long") {
+            return ConciseErrorPresentation(symbolName: "mic.slash", message: "Recording too long")
+        }
+        if lower.contains("voice not configured") ||
+            lower.contains("ptt_stt_unconfigured") ||
+            lower.contains("speech provider") {
+            return ConciseErrorPresentation(symbolName: "mic.slash", message: "Voice not configured")
+        }
+        if lower.contains("voice") || lower.contains("speech") || lower.contains("transcription") || lower.contains("microphone") {
+            return ConciseErrorPresentation(symbolName: "mic.slash", message: "Voice unavailable")
+        }
+
+        let looksTechnical =
+            cleaned.contains("\"") ||
+            cleaned.contains("{") ||
+            cleaned.contains("http://") ||
+            cleaned.contains("https://") ||
+            hasWordToken("\\b(baseurl|apikey|statuscode|provider|http|stack|trace|econn|etimedout)\\b")
+        if !looksTechnical && cleaned.count <= 32 {
+            return ConciseErrorPresentation(symbolName: "exclamationmark.circle", message: cleaned)
+        }
+        return ConciseErrorPresentation(symbolName: "exclamationmark.circle", message: "Action failed")
+    }
 
     public static func resolveSharingType(allowDemoCapture: Bool) -> NSWindow.SharingType {
         allowDemoCapture ? .readOnly : .none
@@ -1414,11 +1727,86 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         }
     }
 
+    public static func shouldShowStopButton(for state: BuddyState, micStatus: MicAudioState) -> Bool {
+        if shouldShowStopButton(for: state) { return true }
+        switch micStatus {
+        case .starting, .listening, .muted, .paused:
+            return true
+        case .off, .unavailable:
+            return false
+        }
+    }
+
     public static func capsuleWidth(isComposerOpen: Bool, state: BuddyState) -> CGFloat {
         if isComposerOpen {
             return expandedComposerWidth
         }
+        if state == .listening {
+            return compactRecordingWidth
+        }
         return shouldShowStopButton(for: state) ? compactActiveWidth : compactIdleWidth
+    }
+
+    private var isRecordingMicState: Bool {
+        switch micStatus {
+        case .starting, .listening, .muted, .paused:
+            return true
+        case .off, .unavailable:
+            return currentState == .listening
+        }
+    }
+
+    private var isWorkingTaskState: Bool {
+        switch currentState {
+        case .thinking, .working, .waiting, .paused:
+            return true
+        case .idle, .listening, .done, .error:
+            return false
+        }
+    }
+
+    private var hasTypedDraft: Bool {
+        !(composerField?.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || (composerField?.hasMarkedText() == true)
+    }
+
+    private var isCompactRecordingMode: Bool {
+        isRecordingMicState && !isWorkingTaskState && !hasTypedDraft && !userOpenedComposerDuringActiveState
+    }
+
+    private var isCompactWorkingMode: Bool {
+        isWorkingTaskState && !hasTypedDraft && !userOpenedComposerDuringActiveState
+    }
+
+    private var isEditorEffectivelyVisible: Bool {
+        isComposerOpen && !isCompactRecordingMode && !isCompactWorkingMode
+    }
+
+    private func recordingIndicatorMode() -> RecordingDotsButton.Mode {
+        switch micStatus {
+        case .listening:
+            return .active
+        case .starting, .off, .unavailable:
+            return .connecting
+        case .muted, .paused:
+            return .muted
+        }
+    }
+
+    /// Releases virtual/native composer focus whenever the capsule collapses into
+    /// a compact non-editor pill (recording/working), preventing invisible
+    /// keystroke swallowing or stale blue focus rings.
+    private func releaseEditorFocusForCompactMode() {
+        guard editorFocused || isComposerVirtualMode else { return }
+        focusGeneration &+= 1
+        isComposerVirtualMode = false
+        panel?.virtualFocus = false
+        onComposerCaptureStateChanged?(false)
+        setEditorFocused(false)
+        let confirmVisible = (confirmShadowView?.isHidden == false)
+        panel?.allowsKeyWindow = confirmVisible
+        panel?.makeFirstResponder(nil)
+        if !confirmVisible { panel?.resignKey() }
     }
 
     /// Computes a clamped panel-local origin for the Confirm Pill so it never clips
@@ -1778,6 +2166,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
                 ) {
                     self.setComposerOpen(true, focus: focusComposer)
                 } else {
+                    self.refreshStatusAppearance()
                     self.layoutCapsuleContents(animated: false)
                 }
                 self.panel?.orderFrontRegardless()
@@ -1970,7 +2359,13 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         let label = snap.label
         let detail = state == snap.state ? snap.detail : nil
         self.currentState = state
-        if SkydiveCoordinator.isTerminalTurnState(state) { awaitingFirstAction = false }
+        if SkydiveCoordinator.isTerminalTurnState(state) {
+            awaitingFirstAction = false
+            userOpenedComposerDuringActiveState = false
+        }
+        if isCompactWorkingMode || isCompactRecordingMode {
+            releaseEditorFocusForCompactMode()
+        }
         syncInkCloseButtonSuppressionOnMain()
         if micStatus != .listening && (state == .idle || state == .error || state == .done) {
             self.smoothedAudioLevel = 0.0
@@ -2149,12 +2544,18 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.micStatus = state
+            if state == .starting || state == .listening || state == .muted || state == .paused {
+                self.userOpenedComposerDuringActiveState = false
+            }
+            if self.isCompactRecordingMode {
+                self.releaseEditorFocusForCompactMode()
+            }
             if !self.isMicActive {
                 self.smoothedAudioLevel = 0
                 self.audioRingLayer?.opacity = 0
             }
             self.refreshStatusAppearance()
-            self.layoutCapsuleContents(animated: false)
+            self.layoutCapsuleContents(animated: self.isVisible)
         }
     }
 
@@ -2187,24 +2588,23 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }()
 
     private func updateButtonLabels() {
-        let showStop = Self.shouldShowStopButton(for: currentState)
+        let showStop = Self.shouldShowStopButton(for: currentState, micStatus: micStatus)
         displayedMicAction = micStatus.buttonAction(showsStop: showStop)
         let action = displayedMicAction.rawValue
         if let button = micButton {
             button.toolTip = action
             button.setAccessibilityLabel(action)
             button.setAccessibilityValue(micStatus.accessibilityValue)
-            if micStatus == .muted || micStatus == .starting {
-                let symbol = micStatus == .muted ? "mic.slash" : "ellipsis"
-                button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: action)?
-                    .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
-            } else {
-                button.image = Self.restingMicrophone
-            }
-            button.contentTintColor = isMicActive
-                ? .systemRed
-                : NSColor(srgbRed: 0.14, green: 0.15, blue: 0.18, alpha: 0.92)
-            button.layer?.backgroundColor = isMicActive ? NSColor.systemRed.withAlphaComponent(0.16).cgColor : NSColor.clear.cgColor
+            // Keep resting microphone glyph clean; never show ellipsis or mic.slash inside the idle mic slot.
+            button.image = Self.restingMicrophone
+            button.contentTintColor = NSColor(srgbRed: 0.14, green: 0.15, blue: 0.18, alpha: 0.92)
+            button.layer?.backgroundColor = NSColor.clear.cgColor
+        }
+        if let recBtn = recordingStatusButton {
+            let recAction = micStatus.buttonAction(showsStop: true).rawValue
+            recBtn.toolTip = recAction
+            recBtn.setAccessibilityLabel(recAction)
+            recBtn.setAccessibilityValue(micStatus.accessibilityValue)
         }
         stopButton?.toolTip = stopShortcutAvailable ? "Command Shift Period to stop" : "Press Escape twice to stop"
     }
@@ -2228,10 +2628,15 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             self.audioRingLayer?.strokeColor = (micActive ? NSColor.systemRed : self.colorForState(self.currentState)).cgColor
             self.audioRingLayer?.transform = CATransform3DMakeScale(1.0 + clamped * 0.65, 1.0 + clamped * 0.65, 1.0)
             self.audioRingLayer?.opacity = micActive ? Float(0.35 + clamped * 0.65) : 0.0
-            if micActive {
-                self.applyLiveWaveformBars(level: self.smoothedAudioLevel)
-            }
             CATransaction.commit()
+
+            if self.isVisible && self.isCompactRecordingMode {
+                self.recordingStatusButton?.update(
+                    mode: self.recordingIndicatorMode(),
+                    audioLevel: self.smoothedAudioLevel,
+                    reducedMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                )
+            }
 
             self.workingPill?.soundLevel(self.smoothedAudioLevel)
         }
@@ -2684,12 +3089,13 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     // loses focus, a native menu opens or another input session replaces it.
     func receiveEditorKey(_ key: ComposerKey) -> Bool {
         guard Thread.isMainThread, isComposerVirtualMode, editorFocused, isVisible,
-              isComposerOpen, panel?.isVisible == true, menuPauses.isEmpty,
+              isEditorEffectivelyVisible, panel?.isVisible == true, menuPauses.isEmpty,
               canUseVirtualComposerInput?() == true else { return false }
         let generation = focusGeneration
         DispatchQueue.main.async { [weak self] in
             guard let self, self.focusGeneration == generation, self.isComposerVirtualMode,
-                  self.editorFocused, self.isVisible, self.panel?.isVisible == true,
+                  self.editorFocused, self.isVisible, self.isEditorEffectivelyVisible,
+                  self.panel?.isVisible == true,
                   self.menuPauses.isEmpty, self.canUseVirtualComposerInput?() == true else { return }
             let flags = CGEventFlags(rawValue: UInt64(key.flags))
             if flags.contains(.maskCommand), key.plain.lowercased() == "v",
@@ -2881,20 +3287,6 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         dot.layer?.backgroundColor = colorForState(.idle).cgColor
         dotContainer.addSubview(dot)
 
-        // Subtle 4-bar horizontal activity/waveform indicator (`····`, Codex-style)
-        let activityView = NSView(frame: NSRect(x: 0, y: 13, width: 22, height: 16))
-        activityView.wantsLayer = true
-        var dotLayers: [CALayer] = []
-        for idx in 0..<4 {
-            let l = CALayer()
-            l.bounds = CGRect(x: 0, y: 0, width: 3.0, height: 3.0)
-            l.position = CGPoint(x: CGFloat(idx) * 6.0 + 1.5, y: 8.0)
-            l.cornerRadius = 1.5
-            l.backgroundColor = NSColor(calibratedWhite: 0.18, alpha: 0.78).cgColor
-            activityView.layer?.addSublayer(l)
-            dotLayers.append(l)
-        }
-
         // Compact center status slot (tap opens inline composer; drag moves capsule anywhere on screen)
         let label = NSTextField(labelWithString: "Talk or type")
         label.font = NSFont.systemFont(ofSize: 13, weight: .regular)
@@ -2921,11 +3313,13 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         }
         field.resized = { [weak self] in
             self?.updateComposition()
+            self?.refreshStatusAppearance()
             self?.layoutCapsuleContents(animated: false)
         }
         field.dismiss = { [weak self] in
             guard let self else { return }
-            if !Self.shouldShowStopButton(for: self.currentState), let dismiss = self.onRequestDismissCapsule {
+            if !Self.shouldShowStopButton(for: self.currentState, micStatus: self.micStatus),
+               let dismiss = self.onRequestDismissCapsule {
                 dismiss()
             } else {
                 self.setComposerOpen(false)
@@ -2947,6 +3341,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         let stopBtn = ComposerActionButton(.stop, target: self, action: #selector(onStopClicked))
         stopBtn.isHidden = true
 
+        let recBtn = RecordingDotsButton(target: self, action: #selector(onRecordingToggleMuteClicked))
+        recBtn.isHidden = true
+
         let close = makeSymbolIconButton(symbolName: "xmark", accessibilityTitle: "Stop and hide composer",
                                           pointSize: 10, weight: .medium, tint: .secondaryLabelColor,
                                           action: #selector(onCloseClicked))
@@ -2958,7 +3355,8 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         close.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.96).cgColor
         capsule.isInteractiveSubview = { [weak self] view in
             guard let self else { return false }
-            if view === self.micButton || view === self.stopButton || view === self.sendButton || view === self.closeButton {
+            if view === self.micButton || view === self.stopButton || view === self.sendButton ||
+                view === self.closeButton || view === self.recordingStatusButton {
                 return !view.isHidden
             }
             if view === self.composerField || view === self.composerViewport {
@@ -3016,7 +3414,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
                 self.customCapsuleScreenOrigin = snapped
                 self.customCapsuleAnchorMidX = snapped.x + frame.width / 2
                 if ComposerMotion.dockSwipe(start: start, end: end, screen: screen.frame, visible: screen.visibleFrame),
-                   !Self.shouldShowStopButton(for: self.currentState) {
+                   !Self.shouldShowStopButton(for: self.currentState, micStatus: self.micStatus) {
                     self.onRequestDismissCapsule?()
                 } else {
                     self.layoutCapsuleContents(animated: true)
@@ -3024,14 +3422,14 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             }
             self.dragStartCapsuleScreenOrigin = nil
             self.dragStartMouseScreenPoint = nil
-            if !didDrag && !self.isComposerOpen {
+            if !didDrag && !self.isEditorEffectivelyVisible {
                 self.setComposerOpen(true)
             }
             self.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
         }
 
         capsule.addSubview(dotContainer)
-        capsule.addSubview(activityView)
+        capsule.addSubview(recBtn)
         capsule.addSubview(label)
         capsule.addSubview(viewport)
         capsule.addSubview(sendBtn)
@@ -3044,8 +3442,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         self.dotContainerView = dotContainer
         self.statusDot = dot
         self.audioRingLayer = ring
-        self.activityDotsView = activityView
-        self.activityDotLayers = dotLayers
+        self.recordingStatusButton = recBtn
         self.stateLabel = label
         self.composerField = field
         self.composerViewport = viewport
@@ -3107,6 +3504,11 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         // A single tint tracks the container even as streaming text retargets the resize.
         bubble.layer?.backgroundColor = NSColor.black.cgColor
 
+        let iconView = NSImageView(frame: NSRect(x: 14, y: 10, width: 16, height: 16))
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.isHidden = true
+        bubble.addSubview(iconView)
+
         let label = NSTextField(wrappingLabelWithString: "")
         label.setAccessibilityIdentifier("skydive.reply.bubble")
         label.font = NSFont.systemFont(ofSize: 14.5, weight: .regular)
@@ -3133,6 +3535,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         shadowWrapper.addSubview(bubble)
 
         self.replyBubbleView = bubble
+        self.replyIconView = iconView
         self.replyLabel = label
         return shadowWrapper
     }
@@ -3143,7 +3546,11 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         guard confirmShadowView?.isHidden != false else { return }
         guard let shadow = replyShadowView, let bubble = replyBubbleView, replyLabel != nil else { return }
 
-        let action = segment ? replyRevealState.updateSegment(text) : replyRevealState.updateTarget(text, isError: isError)
+        let resolvedError = isError ? Self.conciseErrorDisplay(for: text) : nil
+        let displayInput = resolvedError?.message ?? text
+        let action = segment
+            ? replyRevealState.updateSegment(displayInput)
+            : replyRevealState.updateTarget(displayInput, isError: isError)
         let trimmed = replyRevealState.targetText
         switch action {
         case .clear:
@@ -3159,19 +3566,35 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             break
         }
 
+        currentErrorPresentation = resolvedError
         replyHideWorkItem?.cancel()
         currentReplyText = trimmed
         let wasHidden = shadow.isHidden || !replyIsPresented
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
-        bubble.layer?.borderColor = (isError
-            ? NSColor.systemOrange.withAlphaComponent(0.55)
-            : NSColor.white.withAlphaComponent(0.10)).cgColor
+        if isError {
+            // Concise light-frosted error pill appears crisp and immediately (no typewriter stutter).
+            cancelReplyRevealTimer()
+            let full = replyRevealState.revealAllImmediately()
+            applyReplyDisplayedText(full, newlyRevealedRange: nil, isError: true, animatedResize: false)
+            shadow.isHidden = false
+            replyIsPresented = true
+            updateWorkingPill()
+            panel?.orderFrontRegardless()
+            if wasHidden {
+                animateReplyPlatterEntrance()
+            }
+            refreshCachedOverlayRectsOnMain()
+            scheduleReplyAutoHide(forLength: full.count)
+            return
+        }
+
+        bubble.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
 
         if reduceMotion || replyReader?.expanded == true || trimmed.utf16.count > 1200 {
             cancelReplyRevealTimer()
             let full = replyRevealState.revealAllImmediately()
-            applyReplyDisplayedText(full, newlyRevealedRange: nil, isError: isError, animatedResize: !wasHidden)
+            applyReplyDisplayedText(full, newlyRevealedRange: nil, isError: false, animatedResize: !wasHidden)
             shadow.isHidden = false
             replyIsPresented = true
             updateWorkingPill()
@@ -3186,7 +3609,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         applyReplyDisplayedText(
             initialText,
             newlyRevealedRange: wasHidden ? nil : initialRange,
-            isError: isError,
+            isError: false,
             animatedResize: !wasHidden
         )
         shadow.isHidden = false
@@ -3248,19 +3671,91 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         animatedResize: Bool
     ) {
         guard let shadow = replyShadowView, let bubble = replyBubbleView, let label = replyLabel else { return }
+        if isError {
+            let presentation = currentErrorPresentation ?? Self.conciseErrorDisplay(for: displayed)
+            let dark = bubble.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let pillHeight: CGFloat = Self.capsuleHeight
+            bubble.layer?.backgroundColor = (dark
+                ? NSColor(srgbRed: 0.16, green: 0.17, blue: 0.20, alpha: 0.94)
+                : NSColor(srgbRed: 0.985, green: 0.985, blue: 0.992, alpha: 0.96)).cgColor
+            bubble.layer?.cornerRadius = pillHeight / 2.0
+            bubble.layer?.borderWidth = 1.0
+            bubble.layer?.borderColor = (dark
+                ? NSColor.white.withAlphaComponent(0.14)
+                : NSColor.black.withAlphaComponent(0.08)).cgColor
+            shadow.layer?.shadowOpacity = 0.14
+            shadow.layer?.shadowRadius = 12
+            shadow.layer?.shadowOffset = CGSize(width: 0, height: -3)
+
+            let textColor: NSColor = dark
+                ? NSColor.white.withAlphaComponent(0.94)
+                : NSColor(srgbRed: 0.14, green: 0.15, blue: 0.18, alpha: 0.95)
+            let iconTint: NSColor = dark
+                ? NSColor.white.withAlphaComponent(0.75)
+                : NSColor(srgbRed: 0.34, green: 0.36, blue: 0.40, alpha: 0.92)
+            let font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+            let style = NSMutableParagraphStyle()
+            style.alignment = .left
+            style.lineBreakMode = .byTruncatingTail
+            label.font = font
+            label.usesSingleLineMode = true
+            label.maximumNumberOfLines = 1
+            label.lineBreakMode = .byTruncatingTail
+            label.isHidden = false
+            label.attributedStringValue = NSAttributedString(
+                string: presentation.message,
+                attributes: [.font: font, .foregroundColor: textColor, .paragraphStyle: style]
+            )
+            if replyReader?.isHidden == false { replyReader?.reset() }
+
+            // Use AppKit's intrinsic width (which includes NSTextFieldCell internal
+            // padding) plus safety headroom so short phrases never truncate with "...".
+            let measuredAttrW = ceil((presentation.message as NSString).size(withAttributes: [.font: font]).width)
+            let textWidth = max(measuredAttrW + 8, ceil(label.intrinsicContentSize.width) + 4)
+            let leftPad: CGFloat = 14
+            let iconSize: CGFloat = 16
+            let iconGap: CGFloat = 7
+            let rightPad: CGFloat = 16
+            let targetWidth = max(124, min(340, leftPad + iconSize + iconGap + textWidth + rightPad))
+            let targetSize = CGSize(width: targetWidth, height: pillHeight)
+            let targetOrigin = computeReplyOrigin(forSize: targetSize, preferBelow: true) ?? shadow.frame.origin
+            shadow.frame = NSRect(origin: targetOrigin, size: targetSize)
+            bubble.frame = NSRect(origin: .zero, size: targetSize)
+
+            if let iconView = replyIconView {
+                iconView.image = NSImage(systemSymbolName: presentation.symbolName, accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(pointSize: 13.5, weight: .medium))
+                iconView.contentTintColor = iconTint
+                iconView.frame = NSRect(x: leftPad, y: floor((pillHeight - iconSize) / 2.0), width: iconSize, height: iconSize)
+                iconView.isHidden = false
+            }
+            let labelHeight = max(
+                ceil(font.ascender - font.descender + font.leading),
+                ceil(label.intrinsicContentSize.height)
+            )
+            label.frame = NSRect(
+                x: leftPad + iconSize + iconGap,
+                y: floor((pillHeight - labelHeight) / 2.0),
+                width: max(20, targetWidth - leftPad - iconSize - iconGap - rightPad),
+                height: labelHeight
+            )
+            repositionUserCaptionBar()
+            refreshCachedOverlayRectsOnMain()
+            return
+        }
+
+        replyIconView?.isHidden = true
         let single = Self.compactReply(displayed)
-        let light = !isError && single && bubble.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
+        let light = single && bubble.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
         bubble.layer?.backgroundColor = (light ? NSColor.white : .black).cgColor
         shadow.layer?.shadowOpacity = single ? 0.14 : 0.24
         shadow.layer?.shadowRadius = single ? 8 : 18
         shadow.layer?.shadowOffset = CGSize(width: 0, height: single ? -2 : -5)
-        let baseColor: NSColor = isError
-            ? NSColor(calibratedRed: 1.0, green: 0.80, blue: 0.52, alpha: 1.0)
-            : (light ? .black : .white)
+        let baseColor: NSColor = light ? .black : .white
         let font = NSFont.systemFont(ofSize: single ? 20 : 14.5, weight: single ? .medium : .regular)
         label.font = font
         bubble.layer?.cornerRadius = single ? 21 : 18
-        bubble.layer?.borderWidth = isError ? 1 : 0
+        bubble.layer?.borderWidth = 0
         // A wrapping NSTextField reserves extra horizontal space. For short
         // replies this could put the last glyph on an invisible second line.
         label.usesSingleLineMode = single
@@ -3369,6 +3864,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         replyLabel?.stringValue = ""
         replyIsPresented = false
         currentReplyText = nil
+        currentErrorPresentation = nil
         repositionUserCaptionBar()
         replyShadowView?.layer?.removeAllAnimations()
         replyShadowView?.isHidden = true
@@ -3500,7 +3996,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         guard let shadowLayer = capsuleShadowView?.layer,
               let capsuleLayer = capsuleView?.layer else { return }
         let (opacity, radius, borderAlpha): (Float, CGFloat, CGFloat)
-        if isComposerOpen {
+        if isEditorEffectivelyVisible {
             (opacity, radius, borderAlpha) = (0.34, 15.0, 0.22)
         } else if isCapsuleHovered {
             (opacity, radius, borderAlpha) = (0.21, 21.0, 0.14)
@@ -3511,7 +4007,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         CATransaction.setAnimationDuration(0.18)
         shadowLayer.shadowOpacity = opacity
         shadowLayer.shadowRadius = radius
-        let accent = editorFocused
+        let accent = editorFocused && isEditorEffectivelyVisible
         capsuleOutline?.layer?.opacity = accent ? 1 : 0
         capsuleLayer.borderColor = (accent
             ? NSColor.white.withAlphaComponent(0.28)
@@ -3520,34 +4016,8 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         CATransaction.commit()
     }
 
-    private func applyLiveWaveformBars(level: CGFloat) {
-        let weights: [CGFloat] = [0.58, 1.0, 0.86, 0.64]
-        let tint = NSColor.systemRed.withAlphaComponent(0.86).cgColor
-        for (idx, bar) in activityDotLayers.enumerated() {
-            bar.removeAnimation(forKey: "skydiveDotWave")
-            bar.removeAnimation(forKey: "skydiveBarWave")
-            let w = idx < weights.count ? weights[idx] : 0.7
-            let h = max(3.0, min(14.0, 3.0 + level * 11.0 * w))
-            bar.bounds = CGRect(x: 0, y: 0, width: 3.0, height: h)
-            bar.cornerRadius = 1.5
-            bar.opacity = 0.95
-            bar.backgroundColor = tint
-        }
-    }
-
     private func stopActivityAnimations() {
-        let defaultColor = NSColor(calibratedWhite: 0.18, alpha: 0.78).cgColor
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for bar in activityDotLayers {
-            bar.removeAnimation(forKey: "skydiveDotWave")
-            bar.removeAnimation(forKey: "skydiveBarWave")
-            bar.bounds = CGRect(x: 0, y: 0, width: 3.0, height: 3.0)
-            bar.cornerRadius = 1.5
-            bar.opacity = 0.72
-            bar.backgroundColor = defaultColor
-        }
-        CATransaction.commit()
+        recordingStatusButton?.update(mode: .muted, audioLevel: 0, reducedMotion: true)
     }
 
     private func buildBannerView() -> NSVisualEffectView {
@@ -3616,6 +4086,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         }
         let wasOpen = isComposerOpen
         isComposerOpen = open
+        userOpenedComposerDuringActiveState = open && focus && (isWorkingTaskState || isRecordingMicState)
         let canRouteVirtual = open && focus && isVisible && menuPauses.isEmpty && canUseVirtualComposerInput?() == true
         let usingIME = open && focus && needsInputMethod()
 
@@ -3690,81 +4161,56 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             }
         }
         updateSendButtonVisibility()
-        updateWorkingPill()
+        refreshStatusAppearance()
         layoutCapsuleContents(animated: isVisible)
         refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
     }
 
+    private func compactWorkingCapsuleTitle() -> String {
+        switch currentState {
+        case .thinking: return "Thinking"
+        case .working: return "Working"
+        case .waiting: return "Waiting"
+        case .paused: return "Paused"
+        default: return "Control computer"
+        }
+    }
+
     private func refreshStatusAppearance() {
         updateButtonLabels()
-        let display = Self.compactStatusDisplay(for: currentState, label: lastRawLabel, detail: lastRawDetail)
-        let status = display.isPlaceholder || Self.shouldShowStopButton(for: currentState) ? "Control computer" : display.text
-        switch micStatus {
-        case .starting: stateLabel?.stringValue = "Connecting…"
-        case .listening:
-            stateLabel?.stringValue = (currentState == .idle || currentState == .done || currentState == .listening) ? "Listening…" : status
-        case .muted, .paused, .unavailable: stateLabel?.stringValue = micStatus.accessibilityValue
-        default: stateLabel?.stringValue = status
+        let showStop = Self.shouldShowStopButton(for: currentState, micStatus: micStatus)
+        if isCompactWorkingMode {
+            stateLabel?.stringValue = compactWorkingCapsuleTitle()
+            stateLabel?.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+            stateLabel?.textColor = NSColor(srgbRed: 0.14, green: 0.15, blue: 0.18, alpha: 0.95)
+        } else {
+            let display = Self.compactStatusDisplay(for: currentState, label: lastRawLabel, detail: lastRawDetail)
+            let status = display.isPlaceholder || Self.shouldShowStopButton(for: currentState) ? "Control computer" : display.text
+            stateLabel?.stringValue = status
+            stateLabel?.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+            stateLabel?.textColor = NSColor(srgbRed: 0.44, green: 0.46, blue: 0.50, alpha: 1.0)
         }
-        stateLabel?.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-        stateLabel?.textColor = NSColor(srgbRed: 0.12, green: 0.13, blue: 0.16, alpha: 0.95)
         updateWorkingPill()
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let isHiddenOrIdle = !isVisible || (currentState == .idle && !isMicActive && !isSpeaking)
-        if isHiddenOrIdle || reduceMotion {
-            stopActivityAnimations()
-        } else if isMicActive {
-            applyLiveWaveformBars(level: max(0.14, smoothedAudioLevel))
-        } else if isSpeaking {
-            // Organic multi-bar breathing wave while TTS is speaking.
-            let peaks: [CGFloat] = [8.0, 13.0, 10.5, 8.5]
-            let speakColor = NSColor.systemPurple.withAlphaComponent(0.82).cgColor
-            for (idx, bar) in activityDotLayers.enumerated() {
-                bar.removeAnimation(forKey: "skydiveDotWave")
-                bar.backgroundColor = speakColor
-                bar.opacity = 0.92
-                if bar.animation(forKey: "skydiveBarWave") == nil {
-                    let peak = idx < peaks.count ? peaks[idx] : 10.0
-                    let anim = CAKeyframeAnimation(keyPath: "bounds.size.height")
-                    anim.values = [3.5, peak, 4.5, peak * 0.72, 3.5]
-                    anim.duration = 0.88
-                    anim.beginTime = CACurrentMediaTime() + Double(idx) * 0.12
-                    anim.repeatCount = .infinity
-                    anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                    bar.add(anim, forKey: "skydiveBarWave")
-                }
-            }
-        } else if currentState == .thinking || currentState == .working || currentState == .waiting {
-            // Calm staggered 4-dot breathing pulse while thinking/acting.
-            let neutralColor = NSColor(calibratedWhite: 0.18, alpha: 0.78).cgColor
-            for (idx, dotLayer) in activityDotLayers.enumerated() {
-                dotLayer.removeAnimation(forKey: "skydiveBarWave")
-                dotLayer.bounds = CGRect(x: 0, y: 0, width: 3.0, height: 3.0)
-                dotLayer.backgroundColor = neutralColor
-                if dotLayer.animation(forKey: "skydiveDotWave") == nil {
-                    let anim = CABasicAnimation(keyPath: "opacity")
-                    anim.fromValue = 0.28
-                    anim.toValue = 1.0
-                    anim.duration = 0.55
-                    anim.beginTime = CACurrentMediaTime() + Double(idx) * 0.11
-                    anim.autoreverses = true
-                    anim.repeatCount = .infinity
-                    anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                    dotLayer.add(anim, forKey: "skydiveDotWave")
-                }
-            }
+        if isVisible && isCompactRecordingMode {
+            recordingStatusButton?.update(
+                mode: recordingIndicatorMode(),
+                audioLevel: smoothedAudioLevel,
+                reducedMotion: reduceMotion
+            )
         } else {
-            stopActivityAnimations()
+            recordingStatusButton?.update(mode: .muted, audioLevel: 0, reducedMotion: true)
         }
 
-        let showStop = Self.shouldShowStopButton(for: currentState)
         stopButton?.isHidden = !showStop
+        micButton?.isHidden = showStop
     }
 
     private var showsMouseSubmit: Bool {
-        Self.shouldShowSendButton(composerOpen: isComposerOpen, text: composerField?.string ?? "",
-                                  state: currentState, hasMarkedText: composerField?.hasMarkedText() == true)
+        !Self.shouldShowStopButton(for: currentState, micStatus: micStatus) &&
+            Self.shouldShowSendButton(composerOpen: isComposerOpen, text: composerField?.string ?? "",
+                                      state: currentState, hasMarkedText: composerField?.hasMarkedText() == true)
     }
 
     private func updateSendButtonVisibility() {
@@ -3796,24 +4242,39 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         guard let panel, let shadowWrapper = capsuleShadowView else { return }
         updateCapsuleElevation()
 
-        let showStop = Self.shouldShowStopButton(for: currentState)
+        let showStop = Self.shouldShowStopButton(for: currentState, micStatus: micStatus)
         let showSend = showsMouseSubmit
-        let showDots = isMicActive || isSpeaking
+        let compactRecording = isCompactRecordingMode
+        let compactWorking = isCompactWorkingMode
+        let showEditor = isEditorEffectivelyVisible
         let showClose = isCapsuleHovered
-        let centerX: CGFloat = 13
+        let centerX: CGFloat = (compactRecording || compactWorking) ? 16 : 13
         let limit = max(1, screenVisibleFrame(for: customCapsuleScreenOrigin).width - 104)
         let compact = min(Self.compactIdleWidth, limit)
-        let lineSpace = compact - centerX - 68 - (showDots ? 30 : 0)
-        let expanded = isComposerOpen && composerField?.needsExpansion(available: lineSpace) == true
-        let targetWidth = min(limit, Self.capsuleWidth(isComposerOpen: expanded, state: currentState))
-        let trailing: CGFloat = 38 + ((showStop || showSend) ? 30 : 0) + (showDots ? 30 : 0)
-        // Width expansion alone does not put the microphone on a new row.
-        // Reserve enough room for hover controls while measuring so that
-        // moving the mouse cannot turn a line into a scrolling draft.
+        let lineSpace = compact - centerX - 68
+        let expanded = showEditor && composerField?.needsExpansion(available: lineSpace) == true
+
+        let targetWidth: CGFloat
+        if compactRecording {
+            let isMuted = (micStatus == .muted || micStatus == .paused)
+            targetWidth = min(limit, isMuted ? Self.compactMutedWidth : Self.compactRecordingWidth)
+        } else if compactWorking {
+            let font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+            let textW = ceil((compactWorkingCapsuleTitle() as NSString).size(withAttributes: [.font: font]).width)
+            let fitWidth = max(Self.compactActiveWidth, min(188, 16 + textW + 14 + 24 + 6))
+            targetWidth = min(limit, fitWidth)
+        } else if expanded {
+            targetWidth = min(limit, Self.expandedComposerWidth)
+        } else {
+            targetWidth = compact
+        }
+
+        // Single fixed right-side action slot: Mic (idle) OR Stop (recording/working) — never both.
+        let trailing: CGFloat = 38 + (showSend ? 30 : 0)
         let singleLineWidth = max(1, targetWidth - centerX - trailing)
         let multiline = expanded && (composerField?.visibleHeight(width: singleLineWidth) ?? 20) > 20
         let centerWidth = multiline ? max(1, targetWidth - centerX * 2) : singleLineWidth
-        let inputHeight = isComposerOpen ? composerField?.visibleHeight(width: centerWidth) ?? 20 : 20
+        let inputHeight = showEditor ? composerField?.visibleHeight(width: centerWidth) ?? 20 : 20
         let height = Self.capsuleHeight + (multiline ? inputHeight + 6 : max(0, inputHeight - 20))
         let capsuleSize = CGSize(width: targetWidth, height: height)
 
@@ -3868,34 +4329,33 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
                 self.capsuleView?.frame = shadowWrapper.bounds
             }
 
-            var rightCursor = targetWidth - 6
             let iconY: CGFloat = 6
             self.closeButton?.isHidden = !showClose
             self.closeButton?.frame = NSRect(x: -4, y: height - 15, width: 20, height: 20)
+
+            // Fixed right-side action slot centered at (targetWidth - 18, 18):
+            // Stop (■) when recording/working, Mic (🎤) when idle — strictly mutually exclusive.
             self.stopButton?.isHidden = !showStop
-            if showStop {
-                rightCursor -= 24
-                self.stopButton?.frame = NSRect(x: rightCursor, y: iconY, width: 24, height: 24)
-                rightCursor -= 6
-            }
-            rightCursor -= 24
-            self.micButton?.frame = NSRect(x: rightCursor - 2, y: 4, width: 28, height: 28)
-            rightCursor -= 6
+            self.stopButton?.frame = NSRect(x: targetWidth - 30, y: iconY, width: 24, height: 24)
+            self.micButton?.isHidden = showStop
+            self.micButton?.frame = NSRect(x: targetWidth - 32, y: 4, width: 28, height: 28)
+
             self.sendButton?.isHidden = !showSend
             if showSend {
-                rightCursor -= 24
-                self.sendButton?.frame = NSRect(x: rightCursor, y: iconY, width: 24, height: 24)
-                rightCursor -= 6
+                self.sendButton?.frame = NSRect(x: targetWidth - 60, y: iconY, width: 24, height: 24)
             }
 
-            self.activityDotsView?.isHidden = !showDots
-            if showDots {
-                rightCursor -= 22.0
-                self.activityDotsView?.frame = NSRect(x: rightCursor, y: 10, width: 22, height: 16)
-                rightCursor -= 8.0
+            self.recordingStatusButton?.isHidden = !compactRecording
+            if compactRecording {
+                let recW = max(44, targetWidth - 30 - 14 - 8)
+                self.recordingStatusButton?.frame = NSRect(x: 14, y: 4, width: recW, height: 28)
             }
 
-            self.stateLabel?.frame = NSRect(x: centerX, y: 9, width: centerWidth, height: 18)
+            self.composerViewport?.isHidden = !showEditor
+            self.stateLabel?.isHidden = showEditor || compactRecording
+            let labelHeight: CGFloat = compactWorking ? 19 : 18
+            let labelY: CGFloat = floor((Self.capsuleHeight - labelHeight) / 2.0)
+            self.stateLabel?.frame = NSRect(x: centerX, y: labelY, width: centerWidth, height: labelHeight)
         }
 
         if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -3911,7 +4371,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
         // The editor and its clip view must agree on the text width immediately.
         // Animating the scroll view independently also breaks marked-text ranges.
-        if isComposerOpen {
+        if showEditor {
             let editorFrame = NSRect(x: centerX, y: height - inputHeight - 8,
                                      width: centerWidth, height: inputHeight)
             if composerViewport?.frame != editorFrame { composerViewport?.frame = editorFrame }
@@ -3933,13 +4393,28 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             detail: lastRawDetail,
             suppressNonTerminalReplyBubble: self.suppressNonTerminalReplyBubble
         )
+        let genericCompactLabels: Set<String> = [
+            "working", "working…", "working...",
+            "thinking", "thinking…", "thinking...",
+            "waiting", "waiting…", "waiting...",
+            "paused",
+        ]
+        let isGenericWorkingText = status.isPlaceholder || genericCompactLabels.contains(status.text.lowercased())
+        // Avoid repeating generic "Working"/"Thinking" underneath the compact
+        // "Working [■]" capsule; only show WorkingPill for specific step details,
+        // safety checks, or when the composer editor is open during a task.
         let caption: String
         switch currentState {
-        case .thinking: caption = status.isPlaceholder ? "Thinking" : status.text
-        case .working: caption = status.isPlaceholder ? "Working" : status.text
-        case .waiting: caption = status.isPlaceholder ? "Waiting" : status.text
-        case .paused: caption = status.isPlaceholder ? "Paused" : status.text
-        default: caption = ""
+        case .thinking:
+            caption = isGenericWorkingText ? (isCompactWorkingMode ? "" : "Thinking") : status.text
+        case .working:
+            caption = isGenericWorkingText ? (isCompactWorkingMode ? "" : "Working") : status.text
+        case .waiting:
+            caption = isGenericWorkingText ? (isCompactWorkingMode ? "" : "Waiting") : status.text
+        case .paused:
+            caption = isGenericWorkingText ? (isCompactWorkingMode ? "" : "Paused") : status.text
+        default:
+            caption = ""
         }
         let available = isVisible && !replyIsPresented && confirmShadowView?.isHidden != false
         // Always keep the main capsule HUD visible (do not swap to the blue blossom orb).
@@ -4037,7 +4512,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         if isVisible { panel.fitControls(target) }
     }
 
-    private func computeReplyOrigin(forSize replySize: CGSize) -> CGPoint? {
+    private func computeReplyOrigin(forSize replySize: CGSize, preferBelow: Bool = false) -> CGPoint? {
         guard let panel, let capsule = capsuleShadowView else { return nil }
         let capsuleMidScreen = CGPoint(
             x: panel.canvas.frame.origin.x + capsule.frame.midX,
@@ -4050,13 +4525,27 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             width: screenVisible.width,
             height: screenVisible.height
         )
-        let base = Self.clampedReplyOrigin(
-            capsuleFrame: capsule.frame,
-            replySize: replySize,
-            visibleBounds: localVisible,
-            gap: replySize.height <= 44 && customCapsuleScreenOrigin == nil && currentAnchor == nil
-                ? 43 : 10
-        )
+        let base: CGPoint
+        if preferBelow {
+            let gap: CGFloat = 8
+            let margin: CGFloat = 16
+            let minX = localVisible.minX + margin
+            let maxX = max(minX, localVisible.maxX - replySize.width - margin)
+            let clampedX = max(minX, min(maxX, capsule.frame.midX - replySize.width / 2.0))
+            let belowY = capsule.frame.minY - replySize.height - gap
+            let chosenY = belowY >= localVisible.minY + margin
+                ? belowY
+                : min(localVisible.maxY - replySize.height - margin, capsule.frame.maxY + gap)
+            base = CGPoint(x: clampedX, y: max(localVisible.minY + margin, chosenY))
+        } else {
+            base = Self.clampedReplyOrigin(
+                capsuleFrame: capsule.frame,
+                replySize: replySize,
+                visibleBounds: localVisible,
+                gap: replySize.height <= 44 && customCapsuleScreenOrigin == nil && currentAnchor == nil
+                    ? 43 : 10
+            )
+        }
         var rect = CGRect(origin: base, size: replySize)
         for other in (inkView?.replyFrames ?? []).sorted(by: { $0.maxY > $1.maxY }) {
             guard rect.insetBy(dx: -5, dy: -10).intersects(other) else { continue }
@@ -4069,7 +4558,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     private func repositionReplyBubble() {
         guard let reply = replyShadowView,
-              let origin = computeReplyOrigin(forSize: reply.frame.size) else { return }
+              let origin = computeReplyOrigin(forSize: reply.frame.size, preferBelow: replyRevealState.isError) else { return }
         reply.setFrameOrigin(origin)
     }
 
@@ -4275,6 +4764,12 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         else { onToggleMic?() }
     }
 
+    @objc private func onRecordingToggleMuteClicked() {
+        let action = micStatus.buttonAction(showsStop: true)
+        if let onMicrophoneAction { onMicrophoneAction(action) }
+        else { onToggleMic?() }
+    }
+
     @objc private func onStopClicked() {
         onStop?()
     }
@@ -4369,6 +4864,77 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         clickReviewPill != nil && clickReviewPill?.window?.isVisible == true
     }
 
+    // MARK: - UX Polish Test Inspection Helpers
+
+    public var capsuleFrameForTesting: CGRect {
+        capsuleShadowView?.frame ?? .zero
+    }
+
+    public var isMicButtonVisibleForTesting: Bool {
+        micButton.map { !$0.isHidden } ?? false
+    }
+
+    public var isStopButtonVisibleForTesting: Bool {
+        stopButton.map { !$0.isHidden } ?? false
+    }
+
+    public var micButtonCenterInCapsuleForTesting: CGPoint {
+        guard let f = micButton?.frame else { return .zero }
+        return CGPoint(x: f.midX, y: f.midY)
+    }
+
+    public var stopButtonCenterInCapsuleForTesting: CGPoint {
+        guard let f = stopButton?.frame else { return .zero }
+        return CGPoint(x: f.midX, y: f.midY)
+    }
+
+    public var isRecordingIndicatorVisibleForTesting: Bool {
+        recordingStatusButton.map { !$0.isHidden } ?? false
+    }
+
+    public var isRecordingDotsAnimatingForTesting: Bool {
+        recordingStatusButton?.isAnimatingDotsForTesting ?? false
+    }
+
+    public var isRecordingMutedGlyphVisibleForTesting: Bool {
+        recordingStatusButton?.isMutedGlyphVisibleForTesting ?? false
+    }
+
+    public var isRecordingLiveIndicatorVisibleForTesting: Bool {
+        recordingStatusButton?.isLiveIndicatorVisibleForTesting ?? false
+    }
+
+    public var isEditorVisibleForTesting: Bool {
+        composerViewport.map { !$0.isHidden } ?? false
+    }
+
+    func clickRecordingIndicatorForTesting() {
+        guard let recBtn = recordingStatusButton, let capsule = capsuleView else { return }
+        let midInCapsule = NSPoint(x: recBtn.frame.midX, y: recBtn.frame.midY)
+        let hit = capsule.hitTest(midInCapsule)
+        if hit === recBtn && recBtn.acceptsFirstMouse(for: nil) {
+            recBtn.performClick(nil)
+        }
+    }
+
+    func recordingIndicatorHitTargetsSelfForTesting() -> Bool {
+        guard let recBtn = recordingStatusButton, let capsule = capsuleView, !recBtn.isHidden else { return false }
+        let leftInCapsule = NSPoint(x: recBtn.frame.minX + 6, y: recBtn.frame.midY)
+        let midInCapsule = NSPoint(x: recBtn.frame.midX, y: recBtn.frame.midY)
+        return capsule.hitTest(leftInCapsule) === recBtn &&
+            capsule.hitTest(midInCapsule) === recBtn &&
+            recBtn.acceptsFirstMouse(for: nil)
+    }
+
+    public var isReplyErrorIconVisibleForTesting: Bool {
+        replyIconView.map { !$0.isHidden } ?? false
+    }
+
+    public var displayedCapsuleStateTextForTesting: String? {
+        guard let label = stateLabel, !label.isHidden else { return nil }
+        return label.stringValue
+    }
+
     var isInkCloseButtonVisibleForTesting: Bool {
         if inkView?.isCloseButtonVisibleForTesting == true { return true }
         return secondaryCanvases.values.contains { $0.inkView.isCloseButtonVisibleForTesting }
@@ -4399,7 +4965,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     /// Captures a cropped AppKit PNG of the active HUD region (capsule, working pill,
     /// reply bubble, confirm card, and active canvas annotations) for §02A-C screenshot retention.
     @MainActor
-    public func captureHUDRegionSnapshotPNG(padding: CGFloat = 28) -> Data? {
+    public func captureHUDRegionSnapshotPNG(padding: CGFloat = 28, minimumScale: CGFloat = 1.0) -> Data? {
         guard let root = rootView, root.bounds.width > 0, root.bounds.height > 0 else { return nil }
         root.layoutSubtreeIfNeeded()
         panel?.canvas.contentView?.layoutSubtreeIfNeeded()
@@ -4424,23 +4990,46 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         } else {
             targetRect = union.insetBy(dx: -padding, dy: -padding).intersection(root.bounds)
         }
-        guard !targetRect.isEmpty,
-              let rootRep = root.bitmapImageRepForCachingDisplay(in: targetRect) else { return nil }
+        guard !targetRect.isEmpty else { return nil }
+        let backingScale = max(minimumScale, panel?.backingScaleFactor ?? 1.0)
+        func makeScaledRep() -> NSBitmapImageRep? {
+            if backingScale <= 1.01 {
+                return root.bitmapImageRepForCachingDisplay(in: targetRect)
+            }
+            let pw = max(1, Int(ceil(targetRect.width * backingScale)))
+            let ph = max(1, Int(ceil(targetRect.height * backingScale)))
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pw,
+                pixelsHigh: ph,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .calibratedRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ) else { return nil }
+            rep.size = targetRect.size
+            return rep
+        }
+        guard let rootRep = makeScaledRep() else { return nil }
         root.cacheDisplay(in: targetRect, to: rootRep)
         guard let canvasView = panel?.canvas.contentView,
-              let canvasRep = canvasView.bitmapImageRepForCachingDisplay(in: targetRect) else {
+              let canvasRep = makeScaledRep() else {
             return rootRep.representation(using: .png, properties: [:])
         }
         canvasView.cacheDisplay(in: targetRect, to: canvasRep)
-        let composite = NSImage(size: targetRect.size)
-        composite.lockFocus()
-        canvasRep.draw(in: CGRect(origin: .zero, size: targetRect.size))
-        rootRep.draw(in: CGRect(origin: .zero, size: targetRect.size))
-        composite.unlockFocus()
-        guard let tiff = composite.tiffRepresentation,
-              let outRep = NSBitmapImageRep(data: tiff) else {
+        guard let outRep = makeScaledRep() else {
             return rootRep.representation(using: .png, properties: [:])
         }
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: outRep) {
+            NSGraphicsContext.current = ctx
+            canvasRep.draw(in: CGRect(origin: .zero, size: targetRect.size))
+            rootRep.draw(in: CGRect(origin: .zero, size: targetRect.size))
+        }
+        NSGraphicsContext.restoreGraphicsState()
         return outRep.representation(using: .png, properties: [:])
     }
 }
