@@ -640,13 +640,417 @@ const MULTI_STEP_WORKFLOW_RE =
 const SINGLE_CLICK_INTENT_RE =
   /\b(?:click|double[\s-]?click|right[\s-]?click|tap|press|hit|select|choose|toggle|check|uncheck|tick|untick|focus|close|dismiss|minimize|maximize|locate|point\s+to)\b|(?:点击|双击|右键|点一下|点开|点选|按下|按一下|勾选|取消勾选|切换|关闭|最小化|最大化|选中|聚焦|定位)/iu;
 
+const SINGLE_DRAG_INTENT_RE = /\bdrag\b|(?:拖动|拖拽)/iu;
+
+const SLOW_PLAN_STEP_MARKER_RE =
+  /(?:^|(?<=[\s.;!?—–。！？]))(?:step\s+\d+\s*:|[1-9][)）、]\s+|[1-9]\.\s+(?=[A-Za-z"'`\u4e00-\u9fff]))/giu;
+
+const SLOW_PLAN_LEADING_BULLET_RE = /^(?:[-*•]\s+)/;
+
+const SLOW_PLAN_PROBE_ONLY_RE =
+  /^(?:(?:first\s+|then\s+)?(?:(?:probe|zoom|re-zoom|inspect|check|run)\b[^.!?;]{0,50}?)?roi_zoom\b|re-zoom\b)/iu;
+
+const SLOW_PLAN_TERMINAL_OR_VERIFY_LEAD_RE =
+  /^(?:(?:and\s+)?(?:then\s+)?|(?:after|once)\s+[^,;:.!?。！？]{1,90}[,;，；]\s*(?:then\s+)?)?(?:(?:emit|call|output|return)\s+)?(?:done\b|stop\b|finish\b|complete\b|inspect\b|verify\b|confirm\b|check\b|observe\b|ensure\b|re-?check\b|re-?zoom\b|结束|完成|停止|检查|确认|验证|观察)/iu;
+
+const SLOW_PLAN_CONDITIONAL_LEAD_RE =
+  /^(?:if|otherwise|else)\b|(?:如果|否则|若)/iu;
+
+const SLOW_PLAN_CLICK_FAILURE_CONDITION_RE =
+  /\b(?:intercept\w*|miss\w*|fail\w*|unchanged|absent|not\s+where\s+expected|not\s+visible|not\s+found|not\s+present|no\s+(?:\w+\s+){0,2}(?:control|button|icon|target|dialog|menu|share)\s+(?:exists|appears|is\s+visible)|didn't|did\s+not\s+(?:open|change|work|respond|trigger)|unsuccessful|wrong)\b|(?:被拦截|未生效|没生效|没有变化|不存在|找不到|失败)/iu;
+
+const SLOW_PLAN_INTERACTIVE_CHECK_CONFIRM_RE =
+  /^(?:(?:and\s+)?(?:then\s+)?|(?:after|once)\s+[^,;:.!?。！？]{1,90}[,;，；]\s*(?:then\s+)?)?(?:check|confirm)\b/iu;
+
+const SLOW_PLAN_OBSERVATIONAL_FRAMING_RE =
+  /\b(?:that|whether|if|appears?|opened|is\s+gone|is\s+visible|is\s+highlighted|reads?|shows?|increased|decreased|changed|collapsed|expanded|applied|selected|activated|present(?:ed)?)\b/iu;
+
+const SLOW_PLAN_INTERACTIVE_TARGET_RE =
+  /\bat\s+(?:normalized\s+)?(?:x\s*)?\d+\s+(?:y\s*)?\d+\b|\(\s*\d+\s*,\s*\d+\s*\)|\b(?:checkbox|check\s*box|toggle|option|box|button|dialog|popup|deletion|modal|prompt)\b/iu;
+
+const SLOW_PLAN_PREAMBLE_LEAD_RE =
+  /^(?:(?:the\s+)?target\s+(?:exists|is\b)|(?:the\s+)?[^.!?;]{1,80}\b(?:(?:is|are)\s+(?:open|visible|shown|present|frontmost|active|already|located\s+at|at\b)|(?:appears|sits)\s+(?:at|near)\b)|no\s+[^.!?;]{1,60}\bis\s+visible\b)/iu;
+
+const SLOW_PLAN_LEADING_PREREQ_DSL_RE =
+  /^(?:open_app|open_url|switch_display|window|scroll|type|hotkey|hold_key|key_down|wait|escalate|滚动|切换窗口|输入|等待|press\s+(?:enter|return|tab|escape|esc|space|backspace|delete|up|down|left|right|key|[a-z0-9]+\+[a-z0-9+]+))\b/iu;
+
+const SLOW_PLAN_PREREQ_CHAIN_RE =
+  /`(?:open_app|open_url|switch_display|scroll|type|hotkey|press|hold_key|wait)\b|\b(?:open_app|open_url|switch_display|escalate)\b|\buse\s+hotkey\b|\bhotkey\s+[a-z0-9]+\+[a-z0-9+]+\b|(?:->|→)\s*(?:click|open|select|press|type|scroll|drag|tap|toggle|check|close|save|submit|点击|打开|输入)|\bbefore\s+(?:clicking|opening|selecting|typing|pressing|dragging|scrolling|toggling|submitting|saving|sending|closing)\b|^\s*first\b\s*,?\s*(?:open|click|expand|reveal|scroll|switch|navigate|select|close|dismiss|press|type|drag)\b|(?:先[^，。；\n先]{1,40}(?:再|后)|打开[^，。；\n打]{1,40}(?:后|再))/iu;
+
+const SLOW_PLAN_LEADING_FIND_AND_ACTION_RE =
+  /^(?:locate|find)\s+and\s+(?=(?:click|double[\s-]?click|right[\s-]?click|tap|press|drag)\b)/iu;
+
+const SLOW_PLAN_VERIFY_TAIL_SPLIT_RE =
+  /(?:[,;，；]\s*(?:(?:and\s+)?then\s+|然后\s*|再\s*|并\s*)?|\s+(?:and\s+then|and|then)\s+|(?:然后|并)\s*)(?=(?:(?:emit|call|output|return)\s+)?(?:inspect|verify|confirm|check|re-?zoom|re-?check|observe|done\b|stop\b|finish\b|complete\b|结束|完成|停止|检查|确认|验证|观察))/iu;
+
+const SLOW_PLAN_IMPERATIVE_GUI_CLAUSE_RE =
+  /(?:^|[,;，；:：—–]\s*(?:(?:(?:and\s+)?then|next|after\s+that)\b\s*,?\s*|然后\s*|接着\s*|再\s*)?|\b(?:and\s+then|and|then|next|after\s+that)\s+|(?:然后|接着|之后再?|并|后|再)\s*)(?:(?:immediately|directly|now)\s+)?(?:(?:emit|execute|run|perform)\s+(?:exactly\s+one\s+|a\s+|one\s+|the\s+)?)?(?:`?(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|scroll|drag|open_app|open_url|open|switch_display|hotkey|hold_key|key_down|select|choose|toggle|submit|send|save|delete|close|dismiss|uncheck|untick|search|minimize|maximize|focus|go|wait\s+\d+)\b|(?:点击|双击|右键|输入|填写|滚动|拖动|拖拽|打开|关闭|按下|选择|勾选|取消勾选|提交|发送|保存|删除))/iu;
+
+const SLOW_PLAN_SECOND_ACTION_IN_STEP_RE =
+  /(?:[,;，；]\s*(?:(?:(?:and\s+)?then|next|after\s+that)\b\s*,?\s*)?|\b(?:and\s+then|and|then|next|after\s+that)\s+)(?:(?:immediately|directly|now)\s+)?(?:(?:emit|execute|run|perform)\s+(?:exactly\s+one\s+|a\s+|one\s+|the\s+)?)?(?:`?(?:click|double[\s-]?click|right[\s-]?click|tap|press|type|enter|write|fill|scroll|drag|open_app|open_url|open|switch_display|hotkey|hold_key|key_down|select|choose|toggle|submit|send|save|delete|close|dismiss|uncheck|untick|search|minimize|maximize|focus|go|run|calculate|compute|disable|enable|wait\s+\d+)\b|(?:点击|双击|右键|输入|填写|滚动|拖动|拖拽|打开|关闭|按下|选择|勾选|取消勾选|提交|发送|保存|删除))|(?:然后|接着|之后再?|后(?:点击|输入|搜索|发送|关闭|开启|打开|再|按|选)|并(?:输入|点击|发送|保存|删除|关闭|打开|按)|(?:点击|双击|右键|选中)[^。；\n]{1,30}(?:输入|填写|发送|搜索|提交)|(?:打开|进入|切换到?|前往)[^。；\n]{1,30}(?:关闭|开启|点击|输入|搜索|发送|删除|修改|设置|计算|算|选择|勾选))/iu;
+
+const SLOW_PLAN_SENTENCE_ABBREV_RE =
+  /(?:\b(?:no|e\.g|i\.e|vs|etc|approx|dr|mr|ms|fig|col|row)|\.\.)$/i;
+
+/**
+ * Splits a single SlowGear line into sentence-level units in linear time,
+ * avoiding splits inside abbreviations (`No. 9`, `approx.`), ellipses
+ * (`Commit...`), quotes (`'New...'`), or decimal numbers (`2.5`).
+ */
+function splitSlowPlanSentences(line: string): string[] {
+  const units: string[] = [];
+  let start = 0;
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  let parenDepth = 0;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === "'" && !inDoubleQuote) {
+      const prev = i > 0 ? line[i - 1]! : " ";
+      const next = i + 1 < line.length ? line[i + 1]! : " ";
+      if (!(/[A-Za-z]/.test(prev) && /[A-Za-z]/.test(next))) {
+        inSingleQuote = !inSingleQuote;
+      }
+      continue;
+    }
+    if (ch === '"' && !inSingleQuote) {
+      inDoubleQuote = !inDoubleQuote;
+      continue;
+    }
+    if (!inSingleQuote && !inDoubleQuote) {
+      if (ch === "(") parenDepth += 1;
+      else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+    }
+    if (inSingleQuote || inDoubleQuote || parenDepth > 0) continue;
+
+    const isCjkEnd = ch === "。" || ch === "！" || ch === "？";
+    const isAsciiEnd = ch === "." || ch === "!" || ch === "?";
+    if (!isCjkEnd && !isAsciiEnd) continue;
+
+    if (isAsciiEnd) {
+      if (i + 1 >= line.length || !/\s/.test(line[i + 1]!)) continue;
+      const prefix = line.slice(start, i);
+      if (ch === "." && SLOW_PLAN_SENTENCE_ABBREV_RE.test(prefix)) continue;
+    }
+
+    const piece = line.slice(start, i + 1).trim();
+    if (piece) units.push(piece);
+    start = i + 1;
+  }
+
+  const tail = line.slice(start).trim();
+  if (tail) units.push(tail);
+  return units;
+}
+
+/**
+ * Splits a SlowGear `nextActionPlan` into ordered step/sentence units while
+ * preserving whether each segment began with an explicit step marker.
+ */
+function splitSlowPlanUnits(
+  plan: string,
+): Array<{ readonly text: string; readonly hasStepMarker: boolean }> {
+  const result: Array<{
+    readonly text: string;
+    readonly hasStepMarker: boolean;
+  }> = [];
+  for (const rawLine of plan.split(/\r?\n/)) {
+    const line = rawLine.trim().replace(SLOW_PLAN_LEADING_BULLET_RE, "").trim();
+    if (!line) continue;
+
+    const markerMatches: Array<{
+      readonly index: number;
+      readonly len: number;
+    }> = [];
+    SLOW_PLAN_STEP_MARKER_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    let scanPos = 0;
+    let parenDepth = 0;
+    let inSingleQuote = false;
+    let inDoubleQuote = false;
+    while ((m = SLOW_PLAN_STEP_MARKER_RE.exec(line)) !== null) {
+      while (scanPos < m.index) {
+        const ch = line[scanPos]!;
+        if (ch === "'" && !inDoubleQuote) {
+          const prev = scanPos > 0 ? line[scanPos - 1]! : " ";
+          const next = scanPos + 1 < line.length ? line[scanPos + 1]! : " ";
+          if (!(/[A-Za-z]/.test(prev) && /[A-Za-z]/.test(next))) {
+            inSingleQuote = !inSingleQuote;
+          }
+        } else if (ch === '"' && !inSingleQuote) {
+          inDoubleQuote = !inDoubleQuote;
+        } else if (!inSingleQuote && !inDoubleQuote) {
+          if (ch === "(") parenDepth += 1;
+          else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+        }
+        scanPos += 1;
+      }
+      if (parenDepth === 0 && !inSingleQuote && !inDoubleQuote) {
+        markerMatches.push({ index: m.index, len: m[0].length });
+      }
+      if (m[0].length === 0) SLOW_PLAN_STEP_MARKER_RE.lastIndex += 1;
+    }
+
+    if (markerMatches.length === 0) {
+      for (const sent of splitSlowPlanSentences(line)) {
+        result.push({ text: sent, hasStepMarker: false });
+      }
+      continue;
+    }
+
+    if (markerMatches[0]!.index > 0) {
+      const preamble = line.slice(0, markerMatches[0]!.index).trim();
+      if (preamble) {
+        for (const sent of splitSlowPlanSentences(preamble)) {
+          result.push({ text: sent, hasStepMarker: false });
+        }
+      }
+    }
+
+    for (let idx = 0; idx < markerMatches.length; idx += 1) {
+      const cur = markerMatches[idx]!;
+      const nextIdx =
+        idx + 1 < markerMatches.length
+          ? markerMatches[idx + 1]!.index
+          : line.length;
+      const stepBody = line.slice(cur.index + cur.len, nextIdx).trim();
+      if (!stepBody) continue;
+      const sentences = splitSlowPlanSentences(stepBody);
+      for (let s = 0; s < sentences.length; s += 1) {
+        result.push({
+          text: sentences[s]!,
+          hasStepMarker: s === 0,
+        });
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Returns `true` when `check`/`confirm` introduces an imperative Step-2 UI
+ * action (e.g. `"Check the Dark Mode checkbox at 500 300"`, `"Confirm the
+ * deletion dialog at 500 450"`) rather than passive post-click verification
+ * (e.g. `"confirm a share sheet/dialog appeared"`, `"check that it opened"`).
+ */
+function isInteractiveCheckOrConfirmClause(clause: string): boolean {
+  if (!SLOW_PLAN_INTERACTIVE_CHECK_CONFIRM_RE.test(clause)) return false;
+  const rest = clause
+    .replace(SLOW_PLAN_INTERACTIVE_CHECK_CONFIRM_RE, "")
+    .trim();
+  if (!rest) return false;
+  if (
+    /\bat\s+(?:normalized\s+)?(?:x\s*)?\d+\s+(?:y\s*)?\d+\b|\(\s*\d+\s*,\s*\d+\s*\)/i.test(
+      rest,
+    )
+  ) {
+    return true;
+  }
+  return (
+    SLOW_PLAN_INTERACTIVE_TARGET_RE.test(rest) &&
+    !SLOW_PLAN_OBSERVATIONAL_FRAMING_RE.test(rest)
+  );
+}
+
+/**
+ * Validates one conditional sub-clause (`if ...`, `otherwise ...`, `else ...`,
+ * `如果...`, `否则...`) inside a post-action step: rejects any imperative GUI
+ * action unless the condition itself explicitly describes a click failure,
+ * interception, or absent-target fallback.
+ */
+function isPurelyPostActionConditionalBranch(branch: string): boolean {
+  const trimmed = branch.trim();
+  if (!trimmed) return true;
+  if (SLOW_PLAN_PROBE_ONLY_RE.test(trimmed)) return true;
+
+  // Bare `otherwise ...` / `else ...` / `否则...` (without nested `if`):
+  // the entire remainder is the consequent action.
+  const bareElse = /^(?:(?:otherwise|else)\b\s*,?\s*|否则[，,\s]*)/iu.exec(
+    trimmed,
+  );
+  if (bareElse) {
+    const rest = trimmed.slice(bareElse[0].length).trim();
+    if (!rest) return true;
+    if (SLOW_PLAN_PROBE_ONLY_RE.test(rest)) return true;
+    if (isInteractiveCheckOrConfirmClause(rest)) return false;
+    return !SLOW_PLAN_IMPERATIVE_GUI_CLAUSE_RE.test(rest);
+  }
+
+  // `if <condition> [,|:|—|then] <consequent>` or `如果/若 <condition> [，|：|则|就] <consequent>`
+  const sepMatch =
+    /^(?:if\b|如果|若)([^,，:：—–]+?)(?:[,，:：—–]\s*|\s+\bthen\b\s+|(?:则|就)\s*)([\s\S]+)$/iu.exec(
+      trimmed,
+    );
+  if (!sepMatch) {
+    // No explicit separator (e.g. "if the label edit target was activated."):
+    // reject if an imperative GUI action appears after the condition subject.
+    const body = trimmed.replace(/^(?:if\b|如果|若)\s*/iu, "").trim();
+    if (SLOW_PLAN_CLICK_FAILURE_CONDITION_RE.test(body)) return true;
+    return !SLOW_PLAN_SECOND_ACTION_IN_STEP_RE.test(body);
+  }
+
+  const condition = sepMatch[1]!.trim();
+  const consequent = sepMatch[2]!.trim();
+  if (!consequent) return true;
+  if (SLOW_PLAN_PROBE_ONLY_RE.test(consequent)) return true;
+  // Exempt failure/interception/absence recovery branches based ONLY on the
+  // condition text (never the consequent or sibling branches).
+  if (SLOW_PLAN_CLICK_FAILURE_CONDITION_RE.test(condition)) {
+    return true;
+  }
+  if (isInteractiveCheckOrConfirmClause(consequent)) return false;
+  return !SLOW_PLAN_IMPERATIVE_GUI_CLAUSE_RE.test(consequent);
+}
+
+/**
+ * Returns `true` when a post-action verification/terminal/conditional clause
+ * stays purely observational (or recovery-only on click failure) without
+ * introducing an unconditional or positive-branch second GUI action.
+ */
+function isPurelyPostActionClause(clause: string): boolean {
+  const trimmed = clause.trim();
+  if (!trimmed) return true;
+
+  // Split out any embedded `if` / `otherwise` / `else` / `如果` / `否则` / `若` suffix.
+  const condMatch =
+    /(?:^|[\s;；—–,])((?:if|otherwise|else)\b[\s\S]*|(?:如果|否则|若)[\s\S]*)$/iu.exec(
+      trimmed,
+    );
+  const unconditionalPart = condMatch
+    ? trimmed.slice(0, condMatch.index).trim()
+    : trimmed;
+  const conditionalPart = condMatch ? condMatch[1]!.trim() : "";
+
+  if (unconditionalPart) {
+    if (isInteractiveCheckOrConfirmClause(unconditionalPart)) return false;
+    // Strip the leading `inspect/verify/confirm/after ...` introducer so we
+    // only check whether an unconditional follow-up GUI action was chained.
+    const afterIntro = unconditionalPart
+      .replace(SLOW_PLAN_TERMINAL_OR_VERIFY_LEAD_RE, "")
+      .trim();
+    if (afterIntro && SLOW_PLAN_IMPERATIVE_GUI_CLAUSE_RE.test(afterIntro)) {
+      return false;
+    }
+    if (
+      afterIntro &&
+      SLOW_PLAN_PREREQ_CHAIN_RE.test(afterIntro) &&
+      !SLOW_PLAN_PROBE_ONLY_RE.test(afterIntro)
+    ) {
+      return false;
+    }
+  }
+
+  if (conditionalPart) {
+    const branches = conditionalPart
+      .split(/[;；]\s*|\s+(?=(?:if|otherwise|else)\b)|(?=(?:如果|否则|若))/iu)
+      .map((b) => b.trim())
+      .filter((b) => b.length > 0);
+    for (const branch of branches) {
+      if (!isPurelyPostActionConditionalBranch(branch)) return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Returns `true` when SlowGear produced a direct single-target grounding plan
+ * (for example, locating a coarse coordinate on a downscaled frame without
+ * running `roi_zoom`, optionally followed by post-click inspection / `done`
+ * milestones) rather than a multi-step prerequisite plan. Preserves WHI-2014's
+ * multi-step protection while allowing Stage-2 1:1 ROI refinement on Turn 2
+ * for single-target grounding goals.
+ */
+export function isSingleTargetSlowGroundingPlan(
+  activePlan: string | undefined,
+  targetGoal: string | undefined,
+): boolean {
+  if (!isSingleTargetClickGoal(targetGoal, { allowDrag: true })) return false;
+  const trimmed = activePlan?.trim() ?? "";
+  if (!trimmed) return true;
+  if (trimmed.length > 2_000) return false;
+
+  const units = splitSlowPlanUnits(trimmed);
+  if (units.length === 0) return true;
+
+  let primaryActionCount = 0;
+
+  for (const unit of units) {
+    const text = unit.text;
+    if (!text) continue;
+
+    // 1. Read-only `roi_zoom` probe hints mistakenly written inside `next_plan`
+    //    do not execute a prerequisite GUI mutation.
+    if (
+      SLOW_PLAN_PROBE_ONLY_RE.test(text) &&
+      !SLOW_PLAN_IMPERATIVE_GUI_CLAUSE_RE.test(
+        text.replace(SLOW_PLAN_PROBE_ONLY_RE, ""),
+      )
+    ) {
+      continue;
+    }
+
+    // 2. Declarative preambles before Step 1 (e.g. "The target exists: ...").
+    if (
+      primaryActionCount === 0 &&
+      !unit.hasStepMarker &&
+      SLOW_PLAN_PREAMBLE_LEAD_RE.test(text) &&
+      !SLOW_PLAN_PREREQ_CHAIN_RE.test(text) &&
+      !SLOW_PLAN_IMPERATIVE_GUI_CLAUSE_RE.test(text)
+    ) {
+      continue;
+    }
+
+    // 3. Post-action terminal / verification / conditional fallback clauses
+    //    (only valid after the primary click or as a pure terminal notice).
+    if (
+      primaryActionCount >= 1 &&
+      (SLOW_PLAN_TERMINAL_OR_VERIFY_LEAD_RE.test(text) ||
+        SLOW_PLAN_CONDITIONAL_LEAD_RE.test(text))
+    ) {
+      if (!isPurelyPostActionClause(text)) return false;
+      continue;
+    }
+
+    // 4. Otherwise this unit is a primary action step: at most ONE direct
+    //    click/drag step is permitted in a single-target grounding plan.
+    primaryActionCount += 1;
+    if (primaryActionCount > 1) return false;
+
+    let actionHead = text;
+    const verifySplit = SLOW_PLAN_VERIFY_TAIL_SPLIT_RE.exec(text);
+    if (verifySplit) {
+      actionHead = text.slice(0, verifySplit.index).trim();
+      const verifyTail = text
+        .slice(verifySplit.index + verifySplit[0].length)
+        .trim();
+      if (!isPurelyPostActionClause(verifyTail)) return false;
+    }
+    if (!actionHead) continue;
+    if (SLOW_PLAN_LEADING_PREREQ_DSL_RE.test(actionHead)) return false;
+    if (SLOW_PLAN_PREREQ_CHAIN_RE.test(actionHead)) return false;
+
+    const normalizedHead = actionHead.replace(
+      SLOW_PLAN_LEADING_FIND_AND_ACTION_RE,
+      "",
+    );
+    if (SLOW_PLAN_SECOND_ACTION_IN_STEP_RE.test(normalizedHead)) return false;
+  }
+
+  return true;
+}
+
 /**
  * Returns `true` when `rawGoal` describes a single UI control click/grounding
  * target rather than a free-form multi-step task (e.g. `"计算 12×12"` or
  * `"Open Settings and disable Bluetooth"`). Stateless global-goal 4K ROI crop
  * refinement and 4K quadrant rescue must ONLY run on single-target goals.
  */
-export function isSingleTargetClickGoal(rawGoal: string | undefined): boolean {
+export function isSingleTargetClickGoal(
+  rawGoal: string | undefined,
+  options?: { readonly allowDrag?: boolean },
+): boolean {
   if (rawGoal === undefined) return true;
   const trimmed = rawGoal.trim();
   if (!trimmed) return false;
@@ -656,7 +1060,8 @@ export function isSingleTargetClickGoal(rawGoal: string | undefined): boolean {
     .trim();
   if (!core) return false;
   if (MULTI_STEP_WORKFLOW_RE.test(core)) return false;
-  return SINGLE_CLICK_INTENT_RE.test(core);
+  if (SINGLE_CLICK_INTENT_RE.test(core)) return true;
+  return options?.allowDrag === true && SINGLE_DRAG_INTENT_RE.test(core);
 }
 
 /**
@@ -742,7 +1147,16 @@ export function parseRoiRefinementFallback(
 }
 
 const ABSENT_CLAIM_RE =
-  /\b(?:absent|not\s+found|not\s+visible|not\s+present|missing|does\s+not\s+exist|doesn't\s+exist|cannot\s+find|can't\s+find|couldn't\s+find|no\s+such|unavailable|unable\s+to\s+locate|not\s+on\s+(?:this|the)\s+screen)\b/i;
+  /\b(?:absent|not\s+found|not\s+visible|not\s+present|missing|does\s+not\s+exist|doesn't\s+exist|cannot\s+(?:find|see)|can't\s+(?:find|see)|couldn't\s+(?:find|see)|no\s+such|unavailable|unable\s+to\s+locate|not\s+on\s+(?:this|the)\s+screen)\b|(?:找不到|没找到|看不见|看不到|不存在|未找到|无法找到)/iu;
+
+/**
+ * Returns `true` when a Fast `done` summary or `say` reply claims the requested
+ * UI target is absent / not visible on screen.
+ */
+export function isAbsentClaimText(text: string | undefined): boolean {
+  if (!text) return false;
+  return ABSENT_CLAIM_RE.test(text);
+}
 const NEGATIVE_CLICK_INTENT_RE = /\b(?:do\s+not|don't|never)\s+click\b/i;
 // A focused review is narrower than ROI eligibility. A named target must
 // not override a workflow, a timing condition or a read-only instruction.
@@ -831,7 +1245,17 @@ export interface Conditional4KRoiGateInput {
   readonly minDownscaleRatio?: number;
 }
 
-const ROI_POINT_CLICK_VERBS = new Set(["click", "double_click", "right_click"]);
+const ROI_POINT_CLICK_VERBS = new Set([
+  "click",
+  "double_click",
+  "right_click",
+]);
+const ROI_REFINABLE_VERBS = new Set([
+  "click",
+  "double_click",
+  "right_click",
+  "drag",
+]);
 
 export function isRoiPointClick(command: LiveCommand): boolean {
   return command.kind === "gui" && ROI_POINT_CLICK_VERBS.has(command.verb);
@@ -855,9 +1279,10 @@ export function shouldTriggerConditional4KRoiZoom(
   if (input.hasQueuedGuiFollowup) return false;
   if (input.hasPriorTaskActions) return false;
   if (input.hasActivePlan) return false;
+  const isDrag = input.command.verb === "drag";
   if (
     input.targetGoal !== undefined &&
-    !isSingleTargetClickGoal(input.targetGoal)
+    !isSingleTargetClickGoal(input.targetGoal, { allowDrag: isDrag })
   ) {
     return false;
   }
@@ -866,9 +1291,14 @@ export function shouldTriggerConditional4KRoiZoom(
 
   const frame = input.frame;
   if (!frame || frame.secureInput === true) return false;
-  if (!isRoiPointClick(input.command)) return false;
-  const rawX = input.command.args.x;
-  const rawY = input.command.args.y;
+  if (
+    input.command.kind !== "gui" ||
+    !ROI_REFINABLE_VERBS.has(input.command.verb)
+  ) {
+    return false;
+  }
+  const rawX = isDrag ? input.command.args.x1 : input.command.args.x;
+  const rawY = isDrag ? input.command.args.y1 : input.command.args.y;
   if (
     typeof rawX !== "number" ||
     typeof rawY !== "number" ||
@@ -876,6 +1306,19 @@ export function shouldTriggerConditional4KRoiZoom(
     !Number.isFinite(rawY)
   ) {
     return false;
+  }
+  if (isDrag) {
+    const rawX2 = input.command.args.x2;
+    const rawY2 = input.command.args.y2;
+    if (
+      typeof rawX2 !== "number" ||
+      typeof rawY2 !== "number" ||
+      !Number.isFinite(rawX2) ||
+      !Number.isFinite(rawY2) ||
+      Math.hypot(rawX2 - rawX, rawY2 - rawY) < 4
+    ) {
+      return false;
+    }
   }
 
   const minEdge = input.minSourceEdge ?? DEFAULT_4K_ROI_MIN_SOURCE_EDGE;
@@ -1996,7 +2439,10 @@ function extractChangedBlobs(
         if (yOverlap < 0.6 * Math.min(hA, hB)) continue;
         const hRatio = Math.min(hA, hB) / Math.max(hA, hB);
         if (hRatio < 0.6) continue;
-        const gap = Math.max(0, Math.max(a.minCol, b.minCol) - Math.min(a.maxCol, b.maxCol) - 1);
+        const gap = Math.max(
+          0,
+          Math.max(a.minCol, b.minCol) - Math.min(a.maxCol, b.maxCol) - 1,
+        );
         if (gap < bestGap) {
           bestGap = gap;
           bestPartner = j;
@@ -2066,7 +2512,8 @@ export function computeMotionKinematics(
   const scaleY = coordSpace === "norm1000" ? 1000 : safeH;
   const maxDim = Math.max(scaleX, scaleY);
   const rawLead =
-    typeof options.leadTimeMs === "number" && Number.isFinite(options.leadTimeMs)
+    typeof options.leadTimeMs === "number" &&
+    Number.isFinite(options.leadTimeMs)
       ? options.leadTimeMs
       : 500;
   const leadTimeMs = Math.max(150, Math.min(750, Math.round(rawLead)));
@@ -2214,8 +2661,7 @@ export function formatMotionKinematicsNote(
     for (const obj of summary.tracked.slice(0, 2)) {
       const vxStr = obj.vx >= 0 ? `+${String(obj.vx)}` : String(obj.vx);
       const vyStr = obj.vy >= 0 ? `+${String(obj.vy)}` : String(obj.vy);
-      const vel =
-        obj.vy !== 0 ? `v=(${vxStr},${vyStr})/s` : `vx=${vxStr}/s`;
+      const vel = obj.vy !== 0 ? `v=(${vxStr},${vyStr})/s` : `vx=${vxStr}/s`;
       trackEntries.push(
         `(${String(obj.cx)},${String(obj.cy)}) ${vel} lead@${String(summary.leadTimeMs)}ms=(${String(obj.leadX)},${String(obj.leadY)})`,
       );

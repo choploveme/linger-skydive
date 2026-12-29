@@ -706,13 +706,16 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
     expect(zoomOutTightNoop.dispatched[0]?.args.x).toBe(500);
     expect(zoomOutTightNoop.dispatched[0]?.args.y).toBe(500);
 
-    // 5) Persistent Stage-2 refusal (`noop` on both initial crop and zoom-out) -> falls back to coarse (500, 500).
+    // 5) Persistent explicit Stage-2 refusal (`noop` on both initial crop and zoom-out) ->
+    //    vetoes the unverified coarse click on Turn 1 and hands off to SlowGear (which concludes
+    //    absent cleanly with 0 clicks rather than blindly clicking an unverified coordinate).
     const refusedRun = await runWithStage2Lines(["noop\n", "noop\n"]);
     expect(refusedRun.fastCalls).toBe(3);
-    expect(refusedRun.dispatched[0]?.args.x).toBe(500);
-    expect(refusedRun.dispatched[0]?.args.y).toBe(500);
+    expect(refusedRun.dispatched).toHaveLength(0);
 
-    // 6) Step immediately after SlowGear actually ran `roi_zoom` skips redundant Stage-2 zoom.
+    // 6) Step immediately after SlowGear ran `roi_zoom` STILL chains into Stage-2
+    //    exact-float coordinate snapping (SlowGear does semantic region lookup via
+    //    LLM mental arithmetic; Stage-2 mathematically projects the 1:1 crop center).
     let afterSlowInspectCalls = 0;
     let afterSlowFastCalls = 0;
     let afterSlowRound = 0;
@@ -723,8 +726,11 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
           afterSlowFastCalls += 1;
           if (afterSlowFastCalls === 1) {
             yield 'escalate "need closer inspection"\n';
-          } else {
+          } else if (afterSlowFastCalls === 2) {
             yield 'click 420 310\ndone "clicked"\n';
+          } else {
+            // Stage-2 768->512 sniper refinement snaps SlowGear's coarse integer coordinate.
+            yield "click 525 500\n";
           }
         },
         async completeSlow(): Promise<LiveSlowCompletion> {
@@ -794,11 +800,11 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
       },
     });
     await afterSlowLoop.submitTask("Click tiny 4K canvas icon");
-    expect(afterSlowFastCalls).toBe(2);
-    // Only SlowGear's own roi_zoom inspection occurred; Fast step skipped redundant auto-zoom.
-    expect(afterSlowInspectCalls).toBe(1);
-    expect(afterSlowDispatched[0]?.args.x).toBe(420);
-    expect(afterSlowDispatched[0]?.args.y).toBe(310);
+    // SlowGear roi_zoom (1) + Stage-2 768->512 snapping (2) = 3 inspect calls.
+    expect(afterSlowFastCalls).toBe(4);
+    expect(afterSlowInspectCalls).toBe(3);
+    expect(afterSlowDispatched[0]?.args.x).toBeGreaterThan(420);
+    expect(afterSlowDispatched[0]?.args.y).toBeCloseTo(310, 0);
 
     // 7) 2x2 Quadrant Rescue gate & recovery on >=2x downscaled "absent" claims (never on 1080p/1280p).
     expect(shouldTriggerHighResQuadrantRescue(frame1280, "absent")).toBe(false);
@@ -834,7 +840,7 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
       shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
         mode: "drive",
         taskGoal:
-          'Single-screen desktop grounding check: click once.\nTarget request: Inspect status bar; do NOT click anything',
+          "Single-screen desktop grounding check: click once.\nTarget request: Inspect status bar; do NOT click anything",
       }),
     ).toBe(false);
     expect(
@@ -862,14 +868,14 @@ describe("Phase 1 M1-1: Gated Conditional 4K ROI Zoom, Clamp Writeback, Display 
       shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
         mode: "drive",
         taskGoal:
-          'Single-screen desktop grounding check: click once. If absent, do NOT click anything.\nTarget request: Inspect status bar\nDo NOT click anything',
+          "Single-screen desktop grounding check: click once. If absent, do NOT click anything.\nTarget request: Inspect status bar\nDo NOT click anything",
       }),
     ).toBe(false);
     expect(
       shouldTriggerHighResQuadrantRescue(frame4k, "absent", undefined, {
         mode: "drive",
         taskGoal:
-          'Single-screen desktop grounding check: click once.\nTarget request: click the Extensions icon | Live user updates: never click it',
+          "Single-screen desktop grounding check: click once.\nTarget request: click the Extensions icon | Live user updates: never click it",
       }),
     ).toBe(false);
     expect(
