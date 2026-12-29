@@ -163,6 +163,9 @@ import {
 } from "./companion-executor.js";
 import {
   captureMacLocalScreenFrame,
+  projectRoiRect,
+  localRoiRect,
+  type RoiRect,
   stampPointerCapture,
   LiveFrameStore,
   readJpegDimensions,
@@ -3694,6 +3697,7 @@ export class LiveSkydiveHost extends EventEmitter {
         readonly width: number;
         readonly height: number;
         readonly source: "companion_inspect" | "frame_crop";
+        readonly actualRect?: RoiRect;
       }
     | undefined
   > {
@@ -3756,12 +3760,41 @@ export class LiveSkydiveHost extends EventEmitter {
         });
         const roiFrame = await waitPromise;
         if (roiFrame && !roiFrame.meta.secure_input) {
+          const {
+            roi_rect: rect,
+            active_display_rect: viewport,
+            display_id: display,
+          } = roiFrame.meta;
+          // Ignore a delayed crop from a different surface or region. Older
+          // companions without a measured rect keep the legacy projection.
+          if (
+            rect &&
+            (rect[0] !== x0 ||
+              rect[1] !== y0 ||
+              rect[2] !== x1 - x0 ||
+              rect[3] !== y1 - y0 ||
+              (refFrame?.activeDisplayId !== undefined &&
+                refFrame.activeDisplayId !== display) ||
+              (viewport && !viewport.every((n, i) => n === displayRect[i])))
+          ) {
+            return undefined;
+          }
           const dims = readJpegDimensions(roiFrame.roiJpeg);
           return {
             jpeg: roiFrame.roiJpeg,
             width: dims?.width ?? Math.max(1, roiFrame.meta.width),
             height: dims?.height ?? Math.max(1, roiFrame.meta.height),
             source: "companion_inspect",
+            ...(rect && refFrame && roiFrame.meta.request_id === requestId
+              ? {
+                  actualRect: projectRoiRect(
+                    rect,
+                    displayRect,
+                    params.coordinateSpace,
+                    refFrame,
+                  ),
+                }
+              : {}),
           };
         }
       }
@@ -3778,6 +3811,11 @@ export class LiveSkydiveHost extends EventEmitter {
       width: cropped.width,
       height: cropped.height,
       source: "frame_crop",
+      ...(refFrame
+        ? {
+            actualRect: localRoiRect(cropped, params.coordinateSpace, refFrame),
+          }
+        : {}),
     };
   }
 

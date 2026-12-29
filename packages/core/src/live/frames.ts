@@ -413,6 +413,34 @@ function encodeRgbaToJpeg(
   );
 }
 
+export type RoiRect = readonly [number, number, number, number];
+
+/** Map the measured crop, including its origin, into the command's coordinate
+ * space. A display viewport is in global points, a local JPEG is in pixels. */
+export function projectRoiRect(
+  [x, y, w, h]: RoiRect,
+  [vx, vy, vw, vh]: RoiRect,
+  space: ResolvedCoordinateSpace,
+  frame: Pick<LiveFrame, "width" | "height">,
+): RoiRect {
+  const sx = (space === "norm1000" ? 1000 : frame.width) / vw;
+  const sy = (space === "norm1000" ? 1000 : frame.height) / vh;
+  return [(x - vx) * sx, (y - vy) * sy, w * sx, h * sy];
+}
+
+export function localRoiRect(
+  crop: CroppedJpegRegionResult,
+  space: ResolvedCoordinateSpace,
+  frame: LiveFrame,
+): RoiRect {
+  return projectRoiRect(
+    crop.pixelRect,
+    [0, 0, crop.sourceWidth, crop.sourceHeight],
+    space,
+    frame,
+  );
+}
+
 export interface CroppedJpegRegionResult {
   readonly jpeg: Uint8Array;
   readonly width: number;
@@ -653,58 +681,56 @@ export function extractRoiTargetObjective(rawGoal: string): string {
   return `${core}${updateSuffix}`.trim();
 }
 
-const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)\b/i;
+const ROI_NOOP_RE = /^(?:noop|none|absent|not\s+visible)$/i;
 const ROI_POINT_FALLBACK_RE =
-  /^(?:(?:click|double_click|right_click)\s+)?[[(]?\s*(?:x\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[,;\s]+\s*(?:y\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[\])]?$/i;
+  /^(?:x\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)\s*[,;\s]+\s*(?:y\s*[:=]?\s*)?(\d{1,4}(?:\.\d+)?)$/i;
 
 /**
- * Strictly anchored fallback parser for Stage-2 ROI crop replies when a VLM
- * emits bracketed/comma/bare coordinate pairs (e.g. `click [494, 341]`,
- * `464 466`, `X 566 Y 497`) or `noop`. Rejects arbitrary prose and ambiguous
- * `[0, 1]` fractional pairs in `norm1000` space.
+ * Validate the complete crop reply before the general GUI grammar can round
+ * decimals or reinterpret a 0..1 pair. A bare pair inherits the requested
+ * action. An explicit verb or button may only repeat it.
  */
 export function parseRoiRefinementFallback(
   raw: string,
   maxX: number,
   maxY: number,
+  expected?: LiveCommand,
 ):
   | { readonly kind: "point"; readonly x: number; readonly y: number }
   | { readonly kind: "noop" }
   | undefined {
-  const trimmed = raw
+  const line = raw
     .trim()
     .replace(/^`+|`+$/g, "")
     .trim();
-  if (!trimmed) return undefined;
-  if (ROI_NOOP_RE.test(trimmed)) {
-    return { kind: "noop" };
-  }
-  const m = ROI_POINT_FALLBACK_RE.exec(trimmed);
-  if (!m) return undefined;
-  const rawX = m[1]!;
-  const rawY = m[2]!;
-  const x = Number(rawX);
-  const y = Number(rawY);
-  if (
-    !Number.isFinite(x) ||
-    !Number.isFinite(y) ||
-    x < 0 ||
-    y < 0 ||
-    x > maxX ||
-    y > maxY
-  ) {
+  if (!line || /[\r\n]/.test(line)) return undefined;
+  if (ROI_NOOP_RE.test(line)) return { kind: "noop" };
+
+  const head = /^(click|double_click|right_click)\s+/i.exec(line);
+  if (head && expected && head[1]!.toLowerCase() !== expected.verb)
     return undefined;
+  const button = /\s+(left|right|middle)$/i.exec(line);
+  if (button) {
+    const wanted =
+      expected?.verb === "right_click"
+        ? "right"
+        : String(expected?.args.button ?? "left");
+    if (!head || button[1]!.toLowerCase() !== wanted.toLowerCase())
+      return undefined;
   }
+  let pair = line.slice(head?.[0].length ?? 0, button?.index).trim();
   if (
-    maxX === 1000 &&
-    maxY === 1000 &&
-    (rawX.includes(".") || rawY.includes(".")) &&
-    x <= 1 &&
-    y <= 1 &&
-    !(x === 0 && y === 0)
+    (pair.startsWith("[") && pair.endsWith("]")) ||
+    (pair.startsWith("(") && pair.endsWith(")"))
   ) {
-    return undefined;
+    pair = pair.slice(1, -1).trim();
   }
+  const match = ROI_POINT_FALLBACK_RE.exec(pair);
+  if (!match) return undefined;
+  if (maxX === 1000 && maxY === 1000 && pair.includes(".")) return undefined;
+  const x = Number(match[1]);
+  const y = Number(match[2]);
+  if (x > maxX || y > maxY) return undefined;
   return { kind: "point", x, y };
 }
 
@@ -945,7 +971,9 @@ export interface RoiConsistencyResult {
 export function resolveRoiConsistencyRefinement(input: {
   readonly coarseX: number;
   readonly coarseY: number;
-  readonly roiRectCoord: readonly [number, number, number, number];
+  readonly roiRectCoord: RoiRect;
+  /** Available only for crops with verified geometry. */
+  readonly actualRect?: RoiRect;
   readonly roiImageWidth: number;
   readonly roiImageHeight: number;
   readonly stage2X: number | undefined;
@@ -1002,7 +1030,7 @@ export function resolveRoiConsistencyRefinement(input: {
     };
   }
 
-  const [rx, ry, rw, rh] = roiRectCoord;
+  const [rx, ry, rw, rh] = input.actualRect ?? roiRectCoord;
   const uCoarse = Math.max(0, Math.min(1, (coarseX - rx) / Math.max(1e-6, rw)));
   const vCoarse = Math.max(0, Math.min(1, (coarseY - ry) / Math.max(1e-6, rh)));
 
@@ -1034,8 +1062,12 @@ export function resolveRoiConsistencyRefinement(input: {
       ? 1000
       : Math.max(1, input.frameHeight ?? roiImageHeight);
 
-  const refinedX = Math.max(0, Math.min(maxX, Math.round(rx + u2 * rw)));
-  const refinedY = Math.max(0, Math.min(maxY, Math.round(ry + v2 * rh)));
+  // Keep sub-grid precision up to the actuator. Legacy inspectors may only
+  // report the requested box, so preserve their existing quantization.
+  const project = (p: number, limit: number) =>
+    Math.max(0, Math.min(limit, input.actualRect ? p : Math.round(p)));
+  const refinedX = project(rx + u2 * rw, maxX);
+  const refinedY = project(ry + v2 * rh, maxY);
 
   return {
     accepted: true,

@@ -94,7 +94,7 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
   async function runGrounding(
     overview: string,
     quadrant: string,
-    crop: string,
+    crop: string | readonly string[],
   ) {
     const frame4k: LiveFrame = {
       seq: 1,
@@ -132,7 +132,8 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
           return;
         }
         if (sys.includes("zoomed screenshot crop")) {
-          yield crop + "\n";
+          if (typeof crop === "string") yield crop + "\n";
+          else for (const chunk of crop) yield chunk;
           return;
         }
         yield overview.startsWith("done")
@@ -225,6 +226,25 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     ]);
     expect(result.inspectCalls).toBe(1);
   });
+
+  it.each([
+    { reply: "right_click 540 580" },
+    { reply: "double_click 540 580" },
+    { reply: "click 540 580 right" },
+    { reply: "click 0.54 0.58" },
+    { reply: "right_click [540,580]" },
+    { reply: "click 540 580\nclick 300 400" },
+    { reply: ["click 540 580\n", "move 300 400"] },
+  ])(
+    "ignores incompatible or multiple crop commands without a retry: $reply",
+    async ({ reply }) => {
+      const result = await runGrounding("click 400 600", "noop", reply);
+      expect(result.clicks.map((c) => [c.args.x, c.args.y])).toEqual([
+        [400, 600],
+      ]);
+      expect(result.inspectCalls).toBe(1);
+    },
+  );
 
   it("records per-step Fast TTFT distribution and 7-stage profiling breakdown in LiveMetrics", async () => {
     let now = 10_000;
@@ -633,6 +653,8 @@ describe("WHI-2013: 4K quadrantRescue fix, Fast step profiling, and loopback vis
     };
 
     const loop = new LiveLoop({
+      // The synthetic 502/498 crop response uses thousandths, not pixels.
+      getCoordinateSpace: () => "norm1000",
       frames,
       model,
       metrics,

@@ -92,6 +92,8 @@ export interface LiveRoiZoomResult {
   readonly height: number;
   readonly source: "companion_inspect" | "frame_crop";
   readonly clampedRect?: readonly [number, number, number, number];
+  /** Measured crop in the caller's coordinate space, without grid rounding. */
+  readonly actualRect?: readonly [number, number, number, number];
 }
 
 export type LiveRoiInspector = (params: {

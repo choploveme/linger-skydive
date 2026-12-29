@@ -54,6 +54,8 @@ import {
   extractRoiTargetObjective,
   formatMotionKinematicsNote,
   isRoiPointClick,
+  localRoiRect,
+  type RoiRect,
   parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
   selectRoiZoomProfile,
@@ -6416,6 +6418,7 @@ export class LiveLoop {
     readonly maxImageEdge?: number;
     readonly systemPromptFactory?: (coordSpec: string) => string;
     readonly precropped?: {
+      readonly actualRect: RoiRect;
       readonly jpeg: Uint8Array;
       readonly width: number;
       readonly height: number;
@@ -6481,10 +6484,12 @@ export class LiveLoop {
     let roiJpeg: Uint8Array | undefined;
     let roiW = 0;
     let roiH = 0;
+    let actualRect: RoiRect | undefined;
     if (input.precropped) {
       roiJpeg = input.precropped.jpeg;
       roiW = input.precropped.width;
       roiH = input.precropped.height;
+      actualRect = input.precropped.actualRect;
     } else if (this.#inspectRoi) {
       try {
         const res = await this.#inspectRoi({
@@ -6497,6 +6502,7 @@ export class LiveLoop {
           roiJpeg = res.jpeg;
           roiW = res.width;
           roiH = res.height;
+          actualRect = res.actualRect;
         }
       } catch {
         roiJpeg = undefined;
@@ -6518,6 +6524,7 @@ export class LiveLoop {
         roiJpeg = cropped.jpeg;
         roiW = cropped.width;
         roiH = cropped.height;
+        actualRect = localRoiRect(cropped, coordSpace, frame);
       }
     }
     if (!roiJpeg || roiW <= 0 || roiH <= 0 || signal.aborted) {
@@ -6615,6 +6622,7 @@ export class LiveLoop {
             if (stage2Cmd !== undefined) {
               // Extra non-whitespace tokens arrived after line 1 -> abort immediately.
               if (next.value.trim().length > 0) {
+                stage2Raw += next.value;
                 stage2Ac.abort(new Error("roi_stage2_parsed"));
                 void iterator.return?.().catch(() => {});
                 break;
@@ -6696,45 +6704,29 @@ export class LiveLoop {
       }
     }
 
-    let stage2X: number | undefined;
-    let stage2Y: number | undefined;
-    let stage2Noop = false;
+    // The stream parser detects end-of-line. Only one complete, compatible
+    // reply may supply coordinates, even when two lines arrive in one chunk.
+    const reply = parseRoiRefinementFallback(
+      stage2Raw,
+      coordSpace === "norm1000" ? 1000 : roiW,
+      coordSpace === "norm1000" ? 1000 : roiH,
+      cmd,
+    );
     if (
-      stage2Cmd &&
-      stage2Cmd.kind === "gui" &&
-      typeof stage2Cmd.args.x === "number" &&
-      typeof stage2Cmd.args.y === "number"
+      (!reply && stage2Raw.trim()) ||
+      (stage2Cmd?.kind === "gui" && !isRoiPointClick(stage2Cmd))
     ) {
-      // A move or scroll also carries x/y. Those coordinates cannot refine
-      // a click or establish a new click target during quadrant rescue.
-      if (!isRoiPointClick(stage2Cmd)) {
-        return noopResult(
-          "unexpected_action",
-          true,
-          stage2BudgetExceeded,
-          true,
-        );
-      }
-      stage2X = Number(stage2Cmd.args.x);
-      stage2Y = Number(stage2Cmd.args.y);
-    } else if (stage2Cmd) {
-      stage2Noop = true;
-    } else {
-      const maxX = coordSpace === "norm1000" ? 1000 : roiW;
-      const maxY = coordSpace === "norm1000" ? 1000 : roiH;
-      const fallback = parseRoiRefinementFallback(stage2Raw, maxX, maxY);
-      if (fallback?.kind === "point") {
-        stage2X = fallback.x;
-        stage2Y = fallback.y;
-      } else {
-        stage2Noop = fallback?.kind === "noop" || stage2Raw.trim().length > 0;
-      }
+      return noopResult("unexpected_action", true, stage2BudgetExceeded, true);
     }
+    const stage2Noop = reply?.kind === "noop";
+    const stage2X = reply?.kind === "point" ? reply.x : undefined;
+    const stage2Y = reply?.kind === "point" ? reply.y : undefined;
 
     const consistency = resolveRoiConsistencyRefinement({
       coarseX: centerX,
       coarseY: centerY,
       roiRectCoord: roiRect,
+      actualRect,
       roiImageWidth: roiW,
       roiImageHeight: roiH,
       stage2X,
@@ -6852,6 +6844,7 @@ export class LiveLoop {
           return cropped
             ? {
                 jpeg: cropped.jpeg,
+                actualRect: localRoiRect(cropped, coordSpace, frame),
                 width: cropped.width,
                 height: cropped.height,
               }
