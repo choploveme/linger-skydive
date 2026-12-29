@@ -5994,16 +5994,15 @@ export class LiveSkydiveHost extends EventEmitter {
 
       let completedEvent;
       try {
+        const limits: [] | [number] =
+          options.maxTurns === undefined ? [] : [options.maxTurns];
         const maybeCompleted =
           source === "voice"
-            ? await this.#triggerRouter.onFinalTranscript(
-                text,
-                options.maxTurns,
-              )
-            : await this.#triggerRouter.onTypedText(text, options.maxTurns);
+            ? await this.#triggerRouter.onFinalTranscript(text, ...limits)
+            : await this.#triggerRouter.onTypedText(text, ...limits);
         completedEvent =
           maybeCompleted ??
-          (await this.#loop.submitTask(text, source, options.maxTurns));
+          (await this.#loop.submitTask(text, source, ...limits));
       } finally {
         if (this.#pendingCollector === collector) {
           this.#pendingCollector = undefined;

@@ -782,7 +782,9 @@ export class LiveTriggerRouter {
     this.onUtteranceStart();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
-    return this.#loop.submitTask(trimmed, "voice", maxTurns);
+    return maxTurns === undefined
+      ? this.#loop.submitTask(trimmed, "voice")
+      : this.#loop.submitTask(trimmed, "voice", maxTurns);
   }
 
   async onTypedText(
@@ -796,7 +798,9 @@ export class LiveTriggerRouter {
     this.onUtteranceStart();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
-    return this.#loop.submitTask(trimmed, "text", maxTurns);
+    return maxTurns === undefined
+      ? this.#loop.submitTask(trimmed, "text")
+      : this.#loop.submitTask(trimmed, "text", maxTurns);
   }
 
   #launchSpeculative(

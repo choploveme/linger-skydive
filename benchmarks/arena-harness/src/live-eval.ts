@@ -3138,7 +3138,7 @@ async function transcribePcm24kViaVoiceSession(
     minVoicedMs: 120,
     vadOptions: {
       sampleRate: 24_000,
-      energyThresholdDb: -45,
+      minDb: -45,
     },
     isAgentBusy: () => false,
     onSendAudioClear: () => {},
@@ -3693,7 +3693,7 @@ export async function runArenaLiveEval(
               return;
             }
             if (msg.type === "ui.excluded_windows") {
-              exclusionEpoch = msg.data.exclusion_epoch;
+              exclusionEpoch = msg.data.exclusion_epoch ?? exclusionEpoch;
               return;
             }
 
@@ -4542,6 +4542,7 @@ export async function createPlaywrightLiveEvalBrowser(
             createGain(): GainNodeLike;
           }
           interface AudioNodeProtoLike {
+            disconnect?(...args: unknown[]): unknown;
             readonly context?: AudioContextLike | null;
             connect(
               destination: unknown,
@@ -4760,22 +4761,12 @@ export async function createPlaywrightLiveEvalBrowser(
             typeof nodeProto.connect === "function"
           ) {
             const origConnect = nodeProto.connect;
-            const origDisconnect =
-              typeof (nodeProto as { disconnect?: unknown }).disconnect ===
-              "function"
-                ? (
-                    nodeProto as {
-                      disconnect: (...args: unknown[]) => unknown;
-                    }
-                  ).disconnect
-                : undefined;
+            const origDisconnect = nodeProto.disconnect;
             const tappedNodes = new WeakSet<object>();
             const pitchBusByCtx = new WeakMap<object, object>();
             let internalTapConnect = false;
             if (origDisconnect) {
-              (
-                nodeProto as { disconnect: (...args: unknown[]) => unknown }
-              ).disconnect = function (
+              nodeProto.disconnect = function (
                 this: object,
                 ...args: unknown[]
               ): unknown {

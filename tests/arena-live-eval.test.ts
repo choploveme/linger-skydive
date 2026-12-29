@@ -11,6 +11,8 @@ import { execFileSync } from "node:child_process";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { runInNewContext } from "node:vm";
+import { installRenderedAudioCapture } from "../benchmarks/arena-harness/src/rendered-audio.mjs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ARENA_PASS_SCORE_THRESHOLD,
@@ -174,6 +176,55 @@ async function startMockOpenAiServer(
 }
 
 describe("arena live-eval unit helpers", () => {
+  it("streams only rendered samples and disconnects the monitored destination", () => {
+    const destination = {};
+    const monitor = { onaudioprocess: (_event: unknown) => {} };
+    const context = {
+      sampleRate: 48_000,
+      destination,
+      createGain: () => new TestNode(),
+      createScriptProcessor: () => monitor,
+    };
+    class TestNode {
+      context = context;
+      output?: unknown;
+      connect(node: unknown) {
+        this.output = node;
+        return node;
+      }
+      disconnect(node: unknown) {
+        expect(node).toBe(this.output);
+        this.output = undefined;
+      }
+    }
+    const sandbox = { AudioNode: TestNode, btoa, performance };
+    const cues = runInNewContext(
+      `(${installRenderedAudioCapture.toString()})(); globalThis.__skydiveSpokenCues`,
+      sandbox,
+    ) as { text: string }[];
+    const source = new TestNode();
+    expect(source.connect(destination)).toBe(destination);
+    expect(source.output).not.toBe(destination);
+    const render = (level: number) =>
+      monitor.onaudioprocess({
+        inputBuffer: {
+          getChannelData: () => new Float32Array(2048).fill(level),
+        },
+      });
+    render(0);
+    expect(cues).toHaveLength(0);
+    render(0.05);
+    for (let i = 0; i < 5; ++i) render(0);
+    expect(cues).toHaveLength(1);
+    const prefix = "__pcm16_24k_b64__:";
+    expect(cues[0]!.text.startsWith(prefix)).toBe(true);
+    const pcm = Buffer.from(cues[0]!.text.slice(prefix.length), "base64");
+    expect(pcm.length).toBe(1024 * 2);
+    expect(pcm.readInt16LE()).toBe(Math.round(0.05 * 32767));
+    source.disconnect(destination);
+    expect(source.output).toBeUndefined();
+  });
+
   it("contains zero imports of Wave-3-deprecated planner/engine modules in arena-harness", () => {
     const srcDir = path.resolve(
       import.meta.dirname,
@@ -1652,7 +1703,8 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         endpointUrl: "http://192.168.10.118:18426/v1/chat/completions",
         model: "qwen4-35b",
         apiKey: "secret-token-leak",
-        source: "cli",
+        baseUrl: "http://192.168.10.118:18426/v1",
+        source: "explicit",
       },
       hostBaseUrl: "http://192.168.10.118:18426/v1",
       stepTimeoutMs: 5_000,

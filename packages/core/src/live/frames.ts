@@ -1047,6 +1047,7 @@ function guardedClickProposal(goal: string): boolean {
       goal,
     );
   if (!match || !match[1] || !match[2]) return false;
+  if (NEGATIVE_CLICK_INTENT_RE.test(goal.slice(0, match.index))) return false;
   const requested = match[1].trim().toLowerCase();
   const excluded = match[2].trim().toLowerCase();
   return (
@@ -1175,7 +1176,7 @@ export function isAbsentClaimText(text: string | undefined): boolean {
   return ABSENT_CLAIM_RE.test(text);
 }
 const NEGATIVE_CLICK_INTENT_RE =
-  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:(?:double|right|left)[ -])?(?:click|clicking|tap|tapping|press|pressing|interact|operate)\b|(?:不要|别|请勿|切勿|禁止|不用|无需|不准|不可|不能)(?:去|再)?(?:点击|单击|双击|右键|点一下|点按|点选|按下|按|点|操作|执行)|(?:不点击|别点|勿点)/iu;
+  /\b(?:do\s+not|don't|never|avoid|without)\s+(?:(?:double|right|left)[ -])?(?:click|clicking|tap|tapping|press|pressing|interact|operate|turn|toggle|enable|disable|select|choose|open|close|check|uncheck|tick|untick|hit|drag|dismiss|focus|minimize|maximize)\b|(?:不要|别|请勿|切勿|禁止|不用|无需|不准|不可|不能)(?:去|再)?(?:点击|单击|双击|右键|点一下|点按|点选|按下|按|点|操作|执行|开启|打开|启用|停用|关闭|切换|选中|勾选|拖动|拖拽)|(?:不点击|别点|勿点)/iu;
 // A focused review is narrower than ROI eligibility. A named target must
 // not override a workflow, a timing condition or a read-only instruction.
 export function isSingleTargetReviewGoal(goal: string): boolean {
