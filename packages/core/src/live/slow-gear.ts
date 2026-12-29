@@ -240,6 +240,11 @@ const EXPLICIT_CODE_DIRECTIVE_RE = /^run_code(?:\s+([\s\S]+))?$/i;
 const BARE_BASH_DIRECTIVE_RE = /^bash(?:\s+([\s\S]+))$/i;
 const ROI_ZOOM_DIRECTIVE_RE =
   /^roi_zoom\s+[([{\s]*([+-]?\d+(?:\.\d+)?)\s*[,;\s]+\s*([+-]?\d+(?:\.\d+)?)\s*[)\]}\s,]*[,;\s]*([+-]?\d+(?:\.\d+)?)\s*[,;\s]+\s*([+-]?\d+(?:\.\d+)?)\s*[)\]}\s]*$/i;
+const INLINE_ROI_ZOOM_RE =
+  /\broi_zoom\s+[([{\s]{0,4}([+-]?\d+(?:\.\d+)?)(?:\s*,\s*|\s+;\s*|\s+)([+-]?\d+(?:\.\d+)?)(?:\s*[)\]}]\s*,?\s*|\s*,\s*|\s+;\s*|\s+)([+-]?\d+(?:\.\d+)?)(?:\s*,\s*|\s+;\s*|\s+)([+-]?\d+(?:\.\d+)?)(?=$|[\s)\]}`.,;!?])/i;
+const INLINE_ROI_DISALLOWED_PREFIX_RE =
+  /\bstep\s+[2-9]\b|(?:^|[\s.;!?])[2-9][.)、]\s|\b(?:if|otherwise|else|fallback|do\s+not|don't|never|without|previous|after|once|when|unless|then|already\s+(?:ran|executed|zoomed|probed|checked|tried)|click|double[\s-]?click|right[\s-]?click|tap|press|type|scroll|drag|open_app|open_url|switch_display|hotkey|hold_key|key_down|close|dismiss|select|choose|focus|toggle|check|uncheck|move|wait|window|mouse_down|mouse_up|run_shell|run_bash|run_code|recall_history)\b|(?:^|[:.)、]\s*)open\b|(?:如果|否则|若|不要|别|已经|点击|双击|右键|输入|滚动|拖动|拖拽|打开|关闭|选择|等待)/iu;
+const MAX_INLINE_ROI_ROUNDS = 2;
 const PROSE_BASH_FOLLOWING_WORDS = new Set([
   "button",
   "tab",
@@ -579,25 +584,10 @@ export function parseCodeDirective(plan: string): string | undefined {
   return body;
 }
 
-/**
- * Parses `roi_zoom X Y W H` (supporting optional parentheses/commas or `0..1`
- * fractional coordinates scaled to `0..1000`).
- */
-export function parseRoiZoomDirective(
-  plan: string,
+function buildRoiZoomDirective(
+  raw: string,
+  rawNums: readonly [string, string, string, string],
 ): LiveRoiZoomDirective | undefined {
-  let trimmed = plan.trim();
-  if (
-    !trimmed.includes("\n") &&
-    ((trimmed.startsWith("`") && trimmed.endsWith("`")) ||
-      (trimmed.startsWith('"') && trimmed.endsWith('"')))
-  ) {
-    trimmed = trimmed.slice(1, -1).trim();
-  }
-  if (!trimmed || trimmed.includes("\n")) return undefined;
-  const match = ROI_ZOOM_DIRECTIVE_RE.exec(trimmed);
-  if (!match) return undefined;
-  const rawNums = [match[1]!, match[2]!, match[3]!, match[4]!];
   const parsed = rawNums.map((s) => Number(s));
   if (parsed.some((n) => !Number.isFinite(n))) return undefined;
   let [x, y, w, h] = parsed as [number, number, number, number];
@@ -619,12 +609,64 @@ export function parseRoiZoomDirective(
     h *= 1000;
   }
   return {
-    raw: trimmed,
+    raw,
     x: Math.max(0, Math.round(x)),
     y: Math.max(0, Math.round(y)),
     width: Math.max(1, Math.round(w)),
     height: Math.max(1, Math.round(h)),
   };
+}
+
+/**
+ * Parses `roi_zoom X Y W H` (supporting optional parentheses/commas or `0..1`
+ * fractional coordinates scaled to `0..1000`).
+ */
+export function parseRoiZoomDirective(
+  plan: string,
+): LiveRoiZoomDirective | undefined {
+  let trimmed = plan.trim();
+  if (
+    !trimmed.includes("\n") &&
+    ((trimmed.startsWith("`") && trimmed.endsWith("`")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"')))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed || trimmed.includes("\n")) return undefined;
+  const match = ROI_ZOOM_DIRECTIVE_RE.exec(trimmed);
+  if (!match) return undefined;
+  return buildRoiZoomDirective(trimmed, [
+    match[1]!,
+    match[2]!,
+    match[3]!,
+    match[4]!,
+  ]);
+}
+
+/**
+ * Extracts a leading Step-1 `roi_zoom X Y W H` probe embedded inside SlowGear
+ * prose plans (e.g. `"Step 1: roi_zoom 785 690 110 40 ... Step 2: click ..."`
+ * or `"1) Zoom to confirm...: roi_zoom 500 425 220 80 ... 2) click ..."`).
+ * Strictly ignores conditional fallbacks (`"If not found, roi_zoom ..."`) and
+ * post-click re-zooms so SlowGear only auto-executes genuine Step-1 zooms.
+ */
+export function extractLeadingInlineRoiZoomDirective(
+  plan: string,
+): LiveRoiZoomDirective | undefined {
+  const trimmed = plan.trim();
+  if (!trimmed || trimmed.length > 2_000) return undefined;
+  const match = INLINE_ROI_ZOOM_RE.exec(trimmed);
+  if (!match) return undefined;
+  const prefix = trimmed.slice(0, match.index);
+  if (INLINE_ROI_DISALLOWED_PREFIX_RE.test(prefix)) {
+    return undefined;
+  }
+  return buildRoiZoomDirective(match[0].trim(), [
+    match[1]!,
+    match[2]!,
+    match[3]!,
+    match[4]!,
+  ]);
 }
 
 const HEREDOC_START_RE = /<<-?\s*(?:(['"])([A-Za-z_]\w*)\1|([A-Za-z_]\w*))/;
@@ -873,6 +915,12 @@ export class SlowGear {
           seq: attachableFrame.seq,
           width: attachableFrame.width,
           height: attachableFrame.height,
+          ...(attachableFrame.sourceWidth !== undefined
+            ? { sourceWidth: attachableFrame.sourceWidth }
+            : {}),
+          ...(attachableFrame.sourceHeight !== undefined
+            ? { sourceHeight: attachableFrame.sourceHeight }
+            : {}),
           ts: attachableFrame.ts,
           ...(attachableFrame.activeDisplayId !== undefined
             ? { activeDisplayId: attachableFrame.activeDisplayId }
@@ -936,8 +984,10 @@ export class SlowGear {
       preserveFromTurnIndex,
     );
     let toolRounds = 0;
+    let inlineRoiRounds = 0;
     let usedRoiZoom = false;
     let repeatedRoi = false;
+    const executedRoiKeys = new Set<string>();
     const recalledSnippets: string[] = [];
     const maxRounds = Math.max(0, this.#params.slowMaxToolRounds) || 0;
 
@@ -973,6 +1023,9 @@ export class SlowGear {
       }
       if (toolRounds >= maxRounds) break;
       if (zoom) {
+        executedRoiKeys.add(
+          `${String(roiDirective.x)},${String(roiDirective.y)},${String(roiDirective.width)},${String(roiDirective.height)}`,
+        );
         toolRounds += 1;
         usedRoiZoom = true;
         this.#metrics?.increment("toolRounds");
@@ -1042,6 +1095,56 @@ export class SlowGear {
           preserveFromTurnIndex,
         );
         continue;
+      }
+
+      const inlineRoi =
+        inlineRoiRounds < MAX_INLINE_ROI_ROUNDS
+          ? extractLeadingInlineRoiZoomDirective(plan)
+          : undefined;
+      if (inlineRoi) {
+        const roiKey = `${String(inlineRoi.x)},${String(inlineRoi.y)},${String(inlineRoi.width)},${String(inlineRoi.height)}`;
+        if (!executedRoiKeys.has(roiKey)) {
+          if (
+            review &&
+            (review.epoch !== this.#ledger.prefixEpoch ||
+              !input.isTargetFrameCurrent?.())
+          ) {
+            review = undefined;
+          }
+          const inlineZoom = prepareRoiZoom(
+            inlineRoi,
+            this.#getCoordinateSpace(),
+            attachableFrame,
+            review,
+          );
+          if (inlineZoom.coveredBy !== undefined && review?.reminded) {
+            repeatedRoi = true;
+            decision = {
+              taskCompleted: false,
+              shouldContinue: false,
+              nextActionPlan: "",
+            };
+            break;
+          }
+          executedRoiKeys.add(roiKey);
+          inlineRoiRounds += 1;
+          toolRounds += 1;
+          usedRoiZoom = true;
+          this.#metrics?.increment("toolRounds");
+          await this.#executeRoiZoomTool(
+            inlineZoom,
+            attachableFrame,
+            toolRounds,
+            maxRounds,
+            input.signal,
+            review,
+          );
+          decision = await this.#completeAndCommitDecision(
+            input,
+            preserveFromTurnIndex,
+          );
+          continue;
+        }
       }
 
       break;
@@ -1563,10 +1666,18 @@ export class SlowGear {
     };
     const xEnd = cx + cw;
     const yEnd = cy + ch;
+    const fmt = (n: number): string => String(+n.toFixed(1));
+    const x25 = fmt(cx + cw * 0.25);
+    const x50 = fmt(cx + cw * 0.5);
+    const x75 = fmt(cx + cw * 0.75);
+    const y25 = fmt(cy + ch * 0.25);
+    const y50 = fmt(cy + ch * 0.5);
+    const y75 = fmt(cy + ch * 0.75);
     const resultText =
       `Attached ${native ? "1:1 high-resolution " : ""}crop (${String(roiRes.width)}x${String(roiRes.height)}, source=${roiRes.source}) covering full-screen ${coordSpace} box ` +
-      `x=${String(cx)}..${String(xEnd)}, y=${String(cy)}..${String(yEnd)}. ` +
-      `Map any target inside this crop back into full-screen ${coordSpace} coordinates when writing next_plan.`;
+      `x=${fmt(cx)}..${fmt(xEnd)}, y=${fmt(cy)}..${fmt(yEnd)} ` +
+      `(anchors X: 25%=${x25}, 50%=${x50}, 75%=${x75}; Y: 25%=${y25}, 50%=${y50}, 75%=${y75}). ` +
+      `Use those linear anchors to map any target inside this crop accurately back into full-screen ${coordSpace} coordinates when writing next_plan.`;
     const turnText = slowToolResultTurn({
       ts,
       directive: directive.raw,

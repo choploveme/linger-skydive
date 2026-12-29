@@ -792,6 +792,10 @@ function coordPairAt(
   if (fx === undefined) throw new ArgError(`invalid_${xName}`);
   const fy = parseNumberToken(yTok.text);
   if (fy === undefined) throw new ArgError(`invalid_${yName}`);
+  const round2NonNegZero = (n: number): number => {
+    const rounded = Number(n.toFixed(2));
+    return rounded === 0 ? 0 : rounded;
+  };
   if (
     xTok.text.includes(".") &&
     yTok.text.includes(".") &&
@@ -800,9 +804,9 @@ function coordPairAt(
     fy >= 0 &&
     fy <= 1
   ) {
-    return [Math.round(fx * 1000), Math.round(fy * 1000)];
+    return [round2NonNegZero(fx * 1000), round2NonNegZero(fy * 1000)];
   }
-  return [Math.round(fx), Math.round(fy)];
+  return [round2NonNegZero(fx), round2NonNegZero(fy)];
 }
 
 function pointNumberList(tokens: readonly Token[], from: number): number[] {
