@@ -4816,6 +4816,16 @@ export class LiveLoop {
       };
 
       if (reflectSignal.aborted) continue;
+      // Exhausting repeated probes is not a negative visual verdict. Do not
+      // launch quadrant rescue solely on the original unverified Fast summary.
+      if (slowRes.repeatedRoi) {
+        return {
+          steps: reportedSteps(),
+          ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+          status: "paused",
+          reason: "repeated_roi",
+        };
+      }
       if (slowRes.decision.taskCompleted || !slowRes.decision.shouldContinue) {
         if (
           !slowRes.decision.taskCompleted &&

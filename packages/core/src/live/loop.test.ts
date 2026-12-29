@@ -362,6 +362,182 @@ function countMessageImages(msg: ChatMessage | undefined): number {
 // Tests
 // ---------------------------------------------------------------------------
 
+describe("single-target ROI review", () => {
+  const plan = (next_plan: string): LiveSlowCompletion => ({
+    content: JSON.stringify({ goal_met: false, keep_running: true, next_plan }),
+    elapsedMs: 1,
+  });
+
+  function setup(
+    options: { norm?: boolean; lowRes?: boolean; fail?: boolean } = {},
+  ) {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const inspections: string[] = [];
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      getCoordinateSpace: () => (options.norm ? "norm1000" : "pixels"),
+      inspectRoi: async ({ rect, frame }) => {
+        inspections.push(rect.join(" "));
+        if (options.fail && inspections.length === 1) return undefined;
+        const [x, y, w, h] = rect;
+        const scale = options.lowRes && inspections.length === 1 ? 0.5 : 1;
+        const width = frame?.sourceWidth ?? frame!.width;
+        const height = frame?.sourceHeight ?? frame!.height;
+        return {
+          jpeg: makeFrame(inspections.length + 10, clock.now).jpeg,
+          width: Math.round(
+            scale * (options.norm ? (Math.min(w, 1000 - x) * width) / 1000 : w),
+          ),
+          height: Math.round(
+            scale *
+              (options.norm ? (Math.min(h, 1000 - y) * height) / 1000 : h),
+          ),
+          source: "companion_inspect",
+        };
+      },
+    });
+    model.enqueueFast(['done "not found"\n']);
+    return { loop, model, executor, frames, inspections, clock };
+  }
+
+  it("reuses a clamped native region and keeps the normal click path", async () => {
+    const { loop, model, executor, inspections } = setup({ norm: true });
+    model.enqueueSlow(
+      plan("roi_zoom 900 900 300 300"),
+      plan("roi_zoom 900 900 100 100"),
+      plan("click 921 930"),
+    );
+    model.enqueueFast(["click 921 930\ndone\n"]);
+    try {
+      const result = await loop.submitTask("Click the icon");
+      expect(inspections).toEqual(["900 900 300 300"]);
+      expect(result.status).toBe("completed");
+      expect(countMessageImages(model.slowRequests[1]?.at(-1))).toBe(1);
+      expect(countMessageImages(model.slowRequests[2]?.at(-1))).toBe(0);
+      expect(extractMessageText(model.slowRequests[2]?.at(-1))).toContain(
+        "already covered",
+      );
+      expect(executor.calls.map((c) => c.command.raw)).toEqual([
+        "click 921 930",
+      ]);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("keeps new context after reuse and does not merge separate images into one view", async () => {
+    const { loop, model, inspections } = setup();
+    model.enqueueSlow(
+      plan("roi_zoom 10 10 80 80"),
+      plan("roi_zoom 10 10 80 80"),
+      plan("roi_zoom 90 10 80 80"),
+      plan("roi_zoom 80 10 20 80"),
+    );
+    try {
+      await loop.submitTask("Click the arrow");
+      expect(inspections).toEqual([
+        "10 10 80 80",
+        "90 10 80 80",
+        "80 10 20 80",
+      ]);
+      expect(model.slowRequests).toHaveLength(5);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("does not interpret an exhausted review as a confirmed missing target on a 4K display", async () => {
+    const { loop, model, frames, inspections } = setup({ norm: true });
+    const frame = {
+      ...makeFrame(1, 0, { height: 720 }),
+      sourceWidth: 3840,
+      sourceHeight: 2160,
+    };
+    frames.setLatest(frame);
+    frames.capture = async () => frame;
+    const probe = plan("roi_zoom 10 20 30 40");
+    model.enqueueSlow(probe, probe, probe);
+    try {
+      const result = await loop.submitTask("Click the arrow");
+      expect(result).toMatchObject({
+        status: "paused",
+        reason: "repeated_roi",
+      });
+      expect(inspections).toHaveLength(1);
+      expect(model.fastRequests).toHaveLength(1);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it("bounds repeated subsets and never forwards an unresolved probe as a click", async () => {
+    const { loop, model, executor, inspections } = setup();
+    model.enqueueSlow(
+      plan("roi_zoom 10 20 300 200"),
+      plan("roi_zoom 20 40 40 40"),
+      plan("roi_zoom 30 50 30 20"),
+      plan("click 40 60"),
+    );
+    try {
+      const result = await loop.submitTask("Click the arrow");
+      expect(result.status).toBe("paused");
+      expect(inspections).toEqual(["10 20 300 200"]);
+      expect(model.slowRequests).toHaveLength(3);
+      expect(model.fastRequests).toHaveLength(1);
+      expect(executor.calls).toHaveLength(0);
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each([
+    "partial",
+    "new context",
+    "different frame",
+    "low resolution",
+    "failed",
+    "workflow",
+  ] as const)(
+    "allows new evidence or ordinary tool use (%s)",
+    async (scenario) => {
+      const { loop, model, frames, clock, inspections } = setup({
+        lowRes: scenario === "low resolution",
+        fail: scenario === "failed",
+      });
+      const first = "roi_zoom 20 40 200 80";
+      model.enqueueSlow(plan(first), async () => {
+        if (scenario === "different frame")
+          frames.setLatest(makeFrame(4, clock.now));
+        return plan(
+          scenario === "partial"
+            ? "roi_zoom 210 40 20 80"
+            : scenario === "new context"
+              ? "roi_zoom 0 0 300 300"
+              : first,
+        );
+      });
+      try {
+        await loop.submitTask(
+          scenario === "workflow"
+            ? "Click the icon then type a filename"
+            : "Click the icon",
+        );
+        expect(inspections).toHaveLength(2);
+        expect(countMessageImages(model.slowRequests[2]?.at(-1))).toBe(1);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+});
+
 describe("LiveLoop & SlowGear", () => {
   it.each([
     ["Click Export", 'done "not sure"', true],
