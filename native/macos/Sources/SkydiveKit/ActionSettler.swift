@@ -57,10 +57,25 @@ public final class AXObserverMonitor: @unchecked Sendable {
     public var onEvent: EventHandler?
     // Invalidation is independent of command-local settlement evidence.
     var onInvalidation: (@Sendable (pid_t, ObservedAXEventKind) -> Void)?
+    // Geometry changes invalidate privacy coverage, never trigger a semantic
+    // table scan or count as evidence of an action.
+    var onGeometryChange: (@Sendable (pid_t) -> Void)?
+    private static let geometryNotifications = [
+        kAXMovedNotification, kAXResizedNotification, kAXLayoutChangedNotification,
+        kAXCreatedNotification, kAXWindowMovedNotification, kAXWindowResizedNotification,
+    ]
     private var registered = 0
+    private var geometryRegistered = 0
 
     func coverageComplete(for pid: pid_t) -> Bool {
         lock.withLock { currentPID == pid && registered == Self.trackedNotifications.count }
+    }
+
+    func privacyCoverageComplete(for pid: pid_t) -> Bool {
+        lock.withLock {
+            currentPID == pid && registered == Self.trackedNotifications.count &&
+                geometryRegistered == Self.geometryNotifications.count
+        }
     }
 
     public static let trackedNotifications: [(CFString, ObservedAXEventKind)] = [
@@ -209,6 +224,9 @@ public final class AXObserverMonitor: @unchecked Sendable {
         let refcon = Unmanaged.passRetained(box).toOpaque()
         let appElement = AXUIElementCreateApplication(pid)
 
+        let geometryCount = Self.geometryNotifications.filter { name in
+            AXObserverAddNotification(obs, appElement, name as CFString, refcon) == .success
+        }.count
         let count = Self.trackedNotifications.filter { notification, _ in
             AXObserverAddNotification(obs, appElement, notification, refcon) == .success
         }.count
@@ -219,6 +237,7 @@ public final class AXObserverMonitor: @unchecked Sendable {
         lock.withLock {
             currentPID = pid
             registered = count
+            geometryRegistered = geometryCount
             observer = obs
             observerSource = source
             contextBox = box
@@ -233,6 +252,8 @@ public final class AXObserverMonitor: @unchecked Sendable {
             observerSource = nil
             contextBox = nil
             currentPID = 0
+            registered = 0
+            geometryRegistered = 0
             return tuple
         }
 
@@ -241,6 +262,9 @@ public final class AXObserverMonitor: @unchecked Sendable {
         }
         if let obs, pid > 0 {
             let appElement = AXUIElementCreateApplication(pid)
+            for name in Self.geometryNotifications {
+                _ = AXObserverRemoveNotification(obs, appElement, name as CFString)
+            }
             for (notif, _) in Self.trackedNotifications {
                 _ = AXObserverRemoveNotification(obs, appElement, notif)
             }
@@ -254,6 +278,10 @@ public final class AXObserverMonitor: @unchecked Sendable {
     }
 
     private func handleAXNotification(pid: pid_t, element: AXUIElement, notification: String) {
+        if Self.geometryNotifications.contains(notification) {
+            onGeometryChange?(pid)
+            return
+        }
         guard let kind = Self.trackedNotifications.first(where: { ($0.0 as String) == notification })?.1 else {
             return
         }

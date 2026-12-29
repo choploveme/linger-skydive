@@ -52,6 +52,7 @@ function harness(
     alsoAmend?: boolean;
     screen?: boolean;
     privacy?: boolean;
+    demand?: "full" | "no-post" | "smooth";
     beforeInput?:
       | "lease"
       | "mode"
@@ -69,6 +70,8 @@ function harness(
   const calls = { fast: 0, slow: 0 };
   const requests: string[] = [];
   const sent: ComputerCommandsData[] = [];
+  const lookups: number[] = [];
+  const events: string[] = [];
   let session = "scroll-test";
   let mode: "drive" | "guide" = "drive";
   let leaseTime = now;
@@ -81,6 +84,8 @@ function harness(
     leaseManager,
     targetOs: "macos",
     getCoordinateSpace: () => "norm1000",
+    onDemandAx: () => !!options.demand,
+    onAxObservation: (event) => events.push(event),
     getMode: () => mode,
     getSessionId: () => session,
     onBeforePhysicalInput: async () => {
@@ -103,6 +108,16 @@ function harness(
     transport: {
       isClientConnected: true,
       sendJson<T extends object>(type: string, data: T) {
+        if (type === "computer.inspect.request" && options.demand) {
+          const { ax_frame_seq: seq, request_id } = data as {
+            ax_frame_seq: number;
+            request_id: string;
+          };
+          lookups.push(seq);
+          if (seq > 1 && options.demand === "no-post") return false;
+          publishTable(seq, request_id);
+          return true;
+        }
         if (type !== "computer.commands") return true;
         const payload = data as unknown as ComputerCommandsData;
         const scroll = payload.cmds[0]?.verb === "scroll";
@@ -158,17 +173,7 @@ function harness(
       ...(seq > 1 ? options.after : {}),
     };
     executor.onFrameMeta(meta);
-    if (publish)
-      executor.onAxElements({
-        frame_seq: seq,
-        table_id: "t" + seq,
-        target_pid: 42,
-        target_bundle_id: bundle,
-        truncated: false,
-        elements,
-        ...options.ax,
-        ...(seq > 1 ? options.afterAx : {}),
-      });
+    if (publish && !options.demand) publishTable(seq);
     let image: Uint8Array = Uint8Array.of(1, seq, 3);
     if (options.textureShift !== undefined) {
       const width = meta.width,
@@ -185,7 +190,34 @@ function harness(
     }
     return frames.ingestCompanionFrame(meta, image).frame;
   }
+  function publishTable(seq: number, request_id?: string) {
+    executor.onAxElements({
+      request_id,
+      frame_seq: seq,
+      table_id: "t" + seq,
+      target_pid: 42,
+      target_bundle_id: bundle,
+      truncated: false,
+      elements,
+      ...options.ax,
+      ...(seq > 1 ? options.afterAx : {}),
+    });
+  }
   const first = present(1);
+  if (options.demand === "smooth") {
+    // The first settled frame already arrived with the command receipt,
+    // so the loop can skip waitFresh. Advance after reading that snapshot.
+    const latest = frames.latest.bind(frames);
+    frames.latest = () => {
+      const snapshot = latest();
+      if (snapshot?.companionSeq === 2) {
+        frames.latest = latest;
+        now += 8;
+        present(3);
+      }
+      return snapshot;
+    };
+  }
   const loop = new LiveLoop({
     os: "macos",
     frames,
@@ -229,6 +261,8 @@ function harness(
     calls,
     requests,
     sent,
+    events,
+    lookups,
     advance: (ms: number) => {
       now += ms;
     },
@@ -241,6 +275,36 @@ function harness(
 }
 
 describe("explicit wheel gesture", () => {
+  it("binds smooth scroll evidence to the newest post-action frame", async () => {
+    const h = harness({ demand: "smooth" });
+    try {
+      const result = await h.loop.submitTask("scroll down", "voice");
+      expect(h.lookups).toEqual([1, 3]);
+      expect(h.sent).toHaveLength(1);
+      expect(result.status).toBe("completed");
+    } finally {
+      await h.close();
+    }
+  });
+  it.each(["full", "no-post"] as const)(
+    "needs independent post-scroll evidence in demand mode (%s)",
+    async (demand) => {
+      const h = harness({ demand });
+      try {
+        const result = await h.loop.submitTask("scroll down", "voice");
+        expect(result.status).toBe(demand === "full" ? "completed" : "paused");
+        expect(h.lookups).toEqual([1, 2]);
+        expect(h.sent).toHaveLength(1);
+        expect(h.events.filter((e) => e === "axTablesEffective")).toHaveLength(
+          demand === "full" ? 2 : 0,
+        );
+        expect(h.events.includes("axLocalConfirmed")).toBe(demand === "full");
+      } finally {
+        await h.close();
+      }
+    },
+  );
+
   it.each(["denied", "secure", "session", "mode", "lease"] as const)(
     "does not resume on an amendment concurrent with %s",
     async (beforeInput) => {

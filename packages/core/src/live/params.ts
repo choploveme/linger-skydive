@@ -6,6 +6,10 @@
 import { DEFAULT_FULL_DUPLEX_TUNING as T } from "../engine/full-duplex-tuning.js";
 
 export interface LiveParams {
+  /** Optional fixed AX labels in the Fast prompt, independent of actuation. */
+  readonly fastAxHints: boolean;
+  /** Negotiate demand-driven tables with macOS drive companions. */
+  readonly macosAxOnDemand: boolean;
   readonly fastMaxTokens: number;
   readonly fastTemperature: number;
   readonly slowMaxTokens: number;
@@ -123,6 +127,9 @@ export interface LiveParams {
 }
 
 export const LIVE_PARAMS: LiveParams = Object.freeze({
+  fastAxHints: true,
+  // Roll out only to pilots until native redaction and IPC cost are verified.
+  macosAxOnDemand: false,
   fastMaxTokens: T.actionMaxTokens,
   fastTemperature: T.fastTemperature,
   slowMaxTokens: T.reflectMaxTokens,
@@ -212,12 +219,18 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   receiptTimeoutMs: T.receiptTimeoutMs,
 });
 
-/** Test-only helper: merge overrides onto the frozen constants. */
+/** Read rollout flags at construction. Existing sessions keep their policy. */
 export function resolveLiveParams(overrides?: Partial<LiveParams>): LiveParams {
-  if (!overrides) return LIVE_PARAMS;
-  const defined = Object.entries(overrides).filter(([, v]) => v !== undefined);
+  const defined = Object.entries(overrides ?? {}).filter(
+    ([, v]) => v !== undefined,
+  );
+  const macosAxOnDemand =
+    overrides?.macosAxOnDemand ?? process.env.SKYDIVE_AX_ON_DEMAND === "1";
+  const hints = process.env.SKYDIVE_FAST_AX_HINTS;
   return Object.freeze({
     ...LIVE_PARAMS,
+    macosAxOnDemand,
+    fastAxHints: hints === "1" || (hints !== "0" && !macosAxOnDemand),
     ...(Object.fromEntries(defined) as Partial<LiveParams>),
   });
 }

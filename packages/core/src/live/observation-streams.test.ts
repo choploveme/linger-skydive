@@ -1,3 +1,9 @@
+import {
+  DEFAULT_HOST_CAPABILITIES,
+  DEFAULT_COMPANION_CAPABILITIES,
+} from "../protocol/contracts.js";
+import { resolveLiveParams } from "./params.js";
+import { DemandAxCoordinator } from "./demand-ax.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { computeFrameBlobKey } from "../models/frame-dedup.js";
 import { validateCompanionMessage } from "../protocol/codec.js";
@@ -250,56 +256,60 @@ describe("admitted observations", () => {
     ).toBeUndefined();
     expect(original.frame_seq).toBe(1);
   });
-  it("freezes an admitted frame and bounded AX facts for a real Fast step, then runs without AX", async () => {
-    const store = new ObservationStore(() => 1100);
-    const first = frame(1),
-      second = frame(2);
-    store.record(first, meta(1));
-    store.recordAx(table(1));
-    const inputs: string[] = [];
-    let current = first;
-    const loop = new LiveLoop({
-      clock: () => 1100,
-      observations: store,
-      frames: {
-        latest: () => current,
-        capture: async () => current,
-        waitFresh: async () => ({ frame: current, fresh: true }),
-      },
-      executor: {
-        beginTask: () => {},
-        endTask: async () => {},
-        releaseAll: async () => {},
-        execute: async (command) => ({
-          command,
-          ok: true,
-          startedAt: 1100,
-          finishedAt: 1100,
-        }),
-      },
-      model: {
-        async *streamFast(messages) {
-          inputs.push(JSON.stringify(messages.at(-1)));
-          yield 'done "ok"\n';
+  it.each([false, true])(
+    "keeps Fast hints independent of the frozen frame (enabled=%s)",
+    async (enabled) => {
+      const store = new ObservationStore(() => 1100);
+      const first = frame(1),
+        second = frame(2);
+      store.record(first, meta(1));
+      store.recordAx(table(1));
+      const inputs: string[] = [];
+      let current = first;
+      const loop = new LiveLoop({
+        clock: () => 1100,
+        params: { fastAxHints: enabled },
+        observations: store,
+        frames: {
+          latest: () => current,
+          capture: async () => current,
+          waitFresh: async () => ({ frame: current, fresh: true }),
         },
-        completeSlow: async () => ({ content: "ok", elapsedMs: 0 }),
-        prefill: async () => {},
-        detectMaxModelLen: async () => undefined,
-      },
-    });
-    try {
-      await loop.submitTask("What is focused?");
-      current = second;
-      store.record(second, meta(2));
-      await loop.submitTask("Describe the screen");
-      expect(inputs[0]).toContain("editable focused");
-      expect(inputs[0]).not.toContain("hidden");
-      expect(inputs[1]).not.toContain("editable focused");
-      expect(inputs[1]).toContain("data:image/jpeg;base64,Ag==");
-    } finally {
-      await loop.close();
-    }
-  });
+        executor: {
+          beginTask: () => {},
+          endTask: async () => {},
+          releaseAll: async () => {},
+          execute: async (command) => ({
+            command,
+            ok: true,
+            startedAt: 1100,
+            finishedAt: 1100,
+          }),
+        },
+        model: {
+          async *streamFast(messages) {
+            inputs.push(JSON.stringify(messages.at(-1)));
+            yield 'done "ok"\n';
+          },
+          completeSlow: async () => ({ content: "ok", elapsedMs: 0 }),
+          prefill: async () => {},
+          detectMaxModelLen: async () => undefined,
+        },
+      });
+      try {
+        await loop.submitTask("What is focused?");
+        current = second;
+        store.record(second, meta(2));
+        await loop.submitTask("Describe the screen");
+        expect(inputs[0]?.includes("editable focused")).toBe(enabled);
+        expect(inputs[0]).not.toContain("hidden");
+        expect(inputs[1]).not.toContain("editable focused");
+        expect(inputs[1]).toContain("data:image/jpeg;base64,Ag==");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
   it.each([
     "during-join",
     "drag-with-speech-during-join",
@@ -1326,5 +1336,68 @@ describe("asynchronous vision sampling", () => {
       await vi.advanceTimersByTimeAsync(1000);
     }
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+});
+
+describe("macOS AX negotiation and table lifetime", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+  });
+  it("keeps default peers on automatic delivery and reads both flags per session", () => {
+    expect(DEFAULT_HOST_CAPABILITIES).not.toContain("ax_on_demand_v1");
+    expect(DEFAULT_COMPANION_CAPABILITIES).not.toContain("ax_on_demand_v1");
+    vi.stubEnv("SKYDIVE_AX_ON_DEMAND", undefined);
+    vi.stubEnv("SKYDIVE_FAST_AX_HINTS", undefined);
+    const baseline = resolveLiveParams();
+    expect(baseline).toMatchObject({
+      macosAxOnDemand: false,
+      fastAxHints: true,
+    });
+    vi.stubEnv("SKYDIVE_AX_ON_DEMAND", "1");
+    expect(resolveLiveParams()).toMatchObject({
+      macosAxOnDemand: true,
+      fastAxHints: false,
+    });
+    vi.stubEnv("SKYDIVE_FAST_AX_HINTS", "1");
+    expect(resolveLiveParams().fastAxHints).toBe(true);
+    vi.stubEnv("SKYDIVE_AX_ON_DEMAND", "0");
+    vi.stubEnv("SKYDIVE_FAST_AX_HINTS", "0");
+    expect(resolveLiveParams().fastAxHints).toBe(false);
+    expect(baseline).toMatchObject({
+      macosAxOnDemand: false,
+      fastAxHints: true,
+    });
+  });
+
+  it("retires rejected evidence immediately without cancelling a different request", async () => {
+    vi.useFakeTimers();
+    const demand = new DemandAxCoordinator();
+    const m = meta(1),
+      reply = { ...table(1), request_id: "id1" };
+    const abort = new AbortController();
+    const wait = demand.request(
+      m,
+      abort.signal,
+      () => "id1",
+      () => true,
+    );
+    expect(demand.matches(reply, m)).toBe(true);
+    expect(demand.matches(reply, { ...m })).toBe(false);
+    expect(demand.matches({ ...reply, target_pid: 42 }, m)).toBe(false);
+    demand.cancel();
+    await wait;
+    expect(vi.getTimerCount()).toBe(0);
+    const next = demand.request(
+      m,
+      abort.signal,
+      () => "id2",
+      () => true,
+    );
+    expect(demand.matches(reply, m)).toBe(false);
+    expect(demand.matches({ ...reply, request_id: "id2" }, m)).toBe(true);
+    abort.abort();
+    await next;
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
