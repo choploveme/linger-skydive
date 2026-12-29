@@ -1203,6 +1203,21 @@ export class CompanionExecutor implements LiveExecutor {
     { pid: number; current: (frame: LiveFrame | undefined) => boolean }
   >();
 
+  isLocalCommand(command: LiveCommand): boolean {
+    return !!command.exactControl || this.#localScroll.has(command);
+  }
+
+  discardLocalCommand(command: LiveCommand): void {
+    if (
+      command.exactControl &&
+      this.#controlBinding?.target === command.exactControl
+    )
+      this.#controlBinding = undefined;
+    // Keep the identity so replay cannot turn it into an unbound model scroll.
+    const scroll = this.#localScroll.get(command);
+    if (scroll) scroll.current = () => false;
+  }
+
   prepareScroll(goal: string, frame: LiveFrame, permitted = () => true) {
     const meta = this.#latestMeta,
       ax = this.#latestAx;
@@ -1230,25 +1245,26 @@ export class CompanionExecutor implements LiveExecutor {
           Math.abs(now - meta.capture_ntp_ms) <= 500) &&
         !this.hasPendingConfirmation &&
         !this.hasHeldInput &&
-        !this.hasActiveHeldInput &&
-        permitted()
+        !this.hasActiveHeldInput
       );
     };
-    if (!eligible()) return;
+    if (!eligible() || !permitted()) return;
     const plan = planExplicitScroll(goal, frame, this.#scrollMeta, ax, space);
     if (!plan) return;
+    const contextCurrent = () =>
+      eligible() &&
+      this.#latestMeta === meta &&
+      this.#scrollMeta === meta &&
+      this.#latestAx === ax &&
+      this.#getCoordinateSpace() === space;
     this.#localScroll.set(plan.command, {
       pid: meta.capture_pid,
       current: (executionFrame) =>
-        executionFrame === frame &&
-        eligible() &&
-        this.#latestMeta === meta &&
-        this.#scrollMeta === meta &&
-        this.#latestAx === ax &&
-        this.#getCoordinateSpace() === space,
+        executionFrame === frame && contextCurrent() && permitted(),
     });
     return {
       command: plan.command,
+      contextCurrent,
       verified: (after: LiveFrame) =>
         this.#getSessionId() === session &&
         this.#getMode() === "drive" &&
@@ -1539,22 +1555,22 @@ export class CompanionExecutor implements LiveExecutor {
       ? { ...parseLiveCommand("done")!, exactControl: binding }
       : boundClick;
     const session = this.#getSessionId();
+    const contextCurrent = () =>
+      this.#getSessionId() === session &&
+      this.#getCoordinateSpace() === space &&
+      this.#latestMeta === meta &&
+      this.#latestAx === ax &&
+      this.#suppressedDisplayMismatchSeq === undefined &&
+      this.#getMode() === "drive" &&
+      this.#transport.isClientConnected &&
+      !this.#isSecureInputActive(frame) &&
+      this.#isScreenCaptureAvailable?.() !== false &&
+      !this.hasPendingConfirmation &&
+      !this.hasActiveHeldInput;
     if (!alreadySelected) {
       this.#controlBinding = {
         target: binding,
-        current: () =>
-          this.#getSessionId() === session &&
-          this.#getCoordinateSpace() === space &&
-          this.#latestMeta === meta &&
-          this.#latestAx === ax &&
-          this.#suppressedDisplayMismatchSeq === undefined &&
-          this.#getMode() === "drive" &&
-          this.#transport.isClientConnected &&
-          !this.#isSecureInputActive(frame) &&
-          this.#isScreenCaptureAvailable?.() !== false &&
-          !this.hasPendingConfirmation &&
-          !this.hasActiveHeldInput &&
-          permitted(),
+        current: () => contextCurrent() && permitted(),
       };
     }
     // Only a still-bound, safe observation can be pending. A different
@@ -1596,6 +1612,7 @@ export class CompanionExecutor implements LiveExecutor {
     };
     return {
       command,
+      contextCurrent,
       waitForPostAx: async (
         latest: () => LiveFrame | undefined,
         signal: AbortSignal,
@@ -2380,6 +2397,8 @@ export class CompanionExecutor implements LiveExecutor {
   ): Promise<LiveActionResult> {
     const startedAt = this.#clock();
     if (signal.aborted) {
+      if (this.isLocalCommand(cmd))
+        return this.#rejectLocalTarget(cmd, startedAt, "aborted");
       return this.#finishResult(cmd, startedAt, false, "aborted");
     }
 
@@ -2707,19 +2726,24 @@ export class CompanionExecutor implements LiveExecutor {
       return await this.#executeSwitchDisplay(cmd, frame, signal, startedAt);
     }
 
+    // Local proposals are never retried. Only a refusal before transport
+    // proves that no input was dispatched, regardless of any wire error code.
+    const local = this.isLocalCommand(cmd);
+    const refuse = (
+      error: string,
+      landing?: [number, number],
+      verdict?: SafetyVerdict,
+    ) =>
+      local
+        ? this.#rejectLocalTarget(cmd, startedAt, error, verdict)
+        : this.#finishResult(cmd, startedAt, false, error, landing, verdict);
     const mode = this.#getMode();
+    if (local && mode !== "drive") return refuse("mode_changed");
     if (mode === "guide") {
       const guideVerdict =
         this.assessCommandSafetySync(cmd, frame) ??
         (await this.assessCommandSafety(cmd, frame, signal));
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        "guide_mode_readonly",
-        undefined,
-        guideVerdict,
-      );
+      return refuse("guide_mode_readonly", undefined, guideVerdict);
     }
 
     const initialBuilt =
@@ -2743,12 +2767,7 @@ export class CompanionExecutor implements LiveExecutor {
           }
         : this.#buildGuiCommands(cmd, frame);
     if (!initialBuilt) {
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        `unsupported_gui_verb:${cmd.verb}`,
-      );
+      return refuse(`unsupported_gui_verb:${cmd.verb}`);
     }
     let built = initialBuilt;
 
@@ -2757,7 +2776,7 @@ export class CompanionExecutor implements LiveExecutor {
       (cmd.exactControl !== this.#controlBinding?.target ||
         this.#controlBinding.claimed)
     ) {
-      return this.#rejectLocalTarget(cmd, startedAt, "stale_control_target");
+      return refuse("stale_control_target");
     }
     const actionId = this.#randomId();
     const safetyVerdict =
@@ -2778,14 +2797,7 @@ export class CompanionExecutor implements LiveExecutor {
           : safetyVerdict.reason === "secure_input"
             ? "secure_input_blocked"
             : `safety_blocked:${safetyVerdict.reason}`;
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        legacyError,
-        built.landing,
-        safetyVerdict,
-      );
+      return refuse(legacyError, built.landing, safetyVerdict);
     }
 
     if (
@@ -2800,14 +2812,7 @@ export class CompanionExecutor implements LiveExecutor {
         verb: cmd.verb,
         frame_seq: frame?.companionSeq,
       });
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        "target_swap_detected",
-        undefined,
-        safetyVerdict,
-      );
+      return refuse("target_swap_detected", undefined, safetyVerdict);
     }
 
     if (mode === "dry-run" && !this.#transport.isClientConnected) {
@@ -2847,10 +2852,7 @@ export class CompanionExecutor implements LiveExecutor {
         signal,
       });
       if (!confirmOutcome.approved) {
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
+        return refuse(
           confirmOutcome.error ?? "user_declined_confirmation",
           built.landing,
           safetyVerdict,
@@ -2887,26 +2889,12 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     if (!this.#transport.isClientConnected) {
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        "companion_disconnected",
-        undefined,
-        safetyVerdict,
-      );
+      return refuse("companion_disconnected", undefined, safetyVerdict);
     }
 
     const needsLease = mode === "drive" || mode === "background";
     if (needsLease && !this.#ensureTaskLease()) {
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        false,
-        "lease_preempted",
-        undefined,
-        safetyVerdict,
-      );
+      return refuse("lease_preempted", undefined, safetyVerdict);
     }
 
     this.#onStatusLabel?.(
@@ -2916,38 +2904,19 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestAx?.table_id,
     );
 
-    if (built.holdsInput) {
-      this.#anyHeldDuringTask = true;
-    }
-
     let retriedLease = false;
     let retriedContext = false;
     let retriedAxFallback = false;
 
     while (true) {
       if (signal.aborted) {
-        this.#anyHeldDuringTask = true;
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          "aborted",
-          undefined,
-          safetyVerdict,
-        );
+        return refuse("aborted", undefined, safetyVerdict);
       }
 
       if (retriedContext) {
         // A one-time NativeGuardian Permit cannot be replayed across a new frame_gen.
         if (approvedGrant) {
-          return this.#finishResult(
-            cmd,
-            startedAt,
-            false,
-            "confirm_stale_context",
-            built.landing,
-            safetyVerdict,
-          );
+          return refuse("confirm_stale_context", built.landing, safetyVerdict);
         }
         built =
           this.#buildGuiCommands(cmd, frame, {
@@ -2956,19 +2925,12 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (needsLease && !this.#ensureTaskLease()) {
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          "lease_preempted",
-          undefined,
-          safetyVerdict,
-        );
+        return refuse("lease_preempted", undefined, safetyVerdict);
       }
 
       const localScroll = this.#localScroll.get(cmd);
       if (localScroll && !localScroll.current(frame)) {
-        return this.#rejectLocalTarget(cmd, startedAt, "stale_scroll_target");
+        return refuse("stale_scroll_target");
       }
       const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
@@ -2993,7 +2955,7 @@ export class CompanionExecutor implements LiveExecutor {
           cmdsToSend[0]?.element?.table_id !== binding.tableId ||
           cmdsToSend[0].element.index !== binding.index)
       ) {
-        return this.#rejectLocalTarget(cmd, startedAt, "stale_control_target");
+        return refuse("stale_control_target");
       }
       // Reserve this one-shot binding before yielding. Denial, cancellation
       // and concurrent attempts must not enable a second use.
@@ -3009,41 +2971,42 @@ export class CompanionExecutor implements LiveExecutor {
           signal,
         });
         if (signal.aborted) {
-          return this.#finishResult(cmd, startedAt, false, "aborted");
+          return refuse("aborted");
         }
         if (this.#getMode() !== "drive") {
-          return this.#finishResult(cmd, startedAt, false, "mode_changed");
+          return refuse("mode_changed");
         }
         if (barrier && barrier.allowed === false) {
-          return this.#finishResult(
-            cmd,
-            startedAt,
-            false,
-            barrier.reason ?? "foreground_lease_denied",
-          );
+          return refuse(barrier.reason ?? "foreground_lease_denied");
         }
+      }
+
+      // Report lease loss before checking for a superseded utterance. A new
+      // goal cannot turn an expired reservation into a fresh model turn.
+      if (
+        local &&
+        (leaseEpoch === undefined ||
+          this.#leaseManager.currentSnapshot()?.epoch !== leaseEpoch)
+      ) {
+        return refuse("lease_preempted");
       }
 
       // The foreground lease handshake can outlive the observation. Never
       // pair the new frame number with a previously checked AX handle or PID.
       if (localScroll && !localScroll.current(frame)) {
-        return this.#rejectLocalTarget(cmd, startedAt, "stale_scroll_target");
+        return refuse("stale_scroll_target");
       }
       if (binding) {
         if (
           binding !== this.#controlBinding?.target ||
           !this.#controlBinding.current()
         ) {
-          return this.#rejectLocalTarget(
-            cmd,
-            startedAt,
-            "stale_control_target",
-          );
+          return refuse("stale_control_target");
         }
         this.#controlBinding = undefined;
       }
       if (needsLease && !this.#isCurrentInputLease(sessionId, leaseEpoch)) {
-        return this.#finishResult(cmd, startedAt, false, "lease_preempted");
+        return refuse("lease_preempted");
       }
 
       const frameSeq =
@@ -3099,7 +3062,7 @@ export class CompanionExecutor implements LiveExecutor {
           ? this.#leaseManager.reserveInput(this.#taskLease)
           : undefined;
       if (needsLease && !releaseInput) {
-        return this.#finishResult(cmd, startedAt, false, "lease_preempted");
+        return refuse("lease_preempted");
       }
       this.#pinSessionInput(sessionId, releaseInput, cmdId);
       this.#onBeforeDispatch?.(cmdId, summary);
@@ -3113,6 +3076,8 @@ export class CompanionExecutor implements LiveExecutor {
         signal,
         receiptTimeoutOverride,
       );
+      // Only a command crossing the transport boundary can require cleanup.
+      if (built.holdsInput) this.#anyHeldDuringTask = true;
       const sent = this.#transport.sendJson("computer.commands", payload);
       if (!sent) {
         this.#cancelReceiptWaiter(cmdId);
@@ -3768,9 +3733,6 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestMeta?.seq,
       this.#latestAx?.table_id,
     );
-    this.#anyHeldDuringTask = true;
-    this.#activeHeldKeys.add(key);
-
     const downItems: readonly ComputerCommandItem[] = approvedGrant
       ? [approvedGrant.command]
       : [{ line: `hold ${key}`, verb: "hold", args: [key] }];
@@ -3782,12 +3744,13 @@ export class CompanionExecutor implements LiveExecutor {
       signal,
       this.#receiptTimeoutMs,
       approvedGrant,
+      key,
     );
     if (!downRes.sent || (!downRes.ok && !signal.aborted)) {
       if (
-        !downRes.sent ||
-        (downRes.error !== "effect_unknown" &&
-          downRes.error !== "command_result_timeout")
+        downRes.sent &&
+        downRes.error !== "effect_unknown" &&
+        downRes.error !== "command_result_timeout"
       ) {
         this.#activeHeldKeys.delete(key);
       }
@@ -3857,6 +3820,7 @@ export class CompanionExecutor implements LiveExecutor {
     signal: AbortSignal,
     receiptTimeoutMs: number,
     approvedGrant?: ApprovedGuardianGrant,
+    heldKey?: string,
   ): Promise<{
     readonly sent: boolean;
     readonly ok: boolean;
@@ -3966,6 +3930,10 @@ export class CompanionExecutor implements LiveExecutor {
         signal,
         receiptTimeoutMs,
       );
+      if (heldKey !== undefined) {
+        this.#anyHeldDuringTask = true;
+        this.#activeHeldKeys.add(heldKey);
+      }
       const sent = this.#transport.sendJson("computer.commands", payload);
       if (!sent) {
         this.#cancelReceiptWaiter(cmdId);
@@ -6091,10 +6059,12 @@ export class CompanionExecutor implements LiveExecutor {
   #rejectLocalTarget(
     command: LiveCommand,
     startedAt: number,
-    error: "stale_control_target" | "stale_scroll_target",
+    error: string,
+    verdict?: SafetyVerdict,
   ): LiveActionResult {
     return {
       command,
+      ...(verdict ? { verdict } : {}),
       startedAt,
       finishedAt: Math.max(startedAt, this.#clock()),
       ok: false,

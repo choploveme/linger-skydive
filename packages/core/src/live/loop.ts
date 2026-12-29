@@ -3079,32 +3079,45 @@ export class LiveLoop {
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
       const executionFrame = currentFrame;
-      const scroll =
+      // The input barrier can yield after planning. Direct executors need
+      // the same live-intent check as the host wrapper at dispatch time.
+      const permitted = () =>
+        !signal.aborted &&
+        !this.#softPaused &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#goalAmendments.length;
+      const mayPropose =
         turnIndex === 1 &&
+        !drainedNotes.length &&
+        this.#params.reflectMode === "smart" &&
+        permitted();
+      const scroll =
+        mayPropose &&
         this.#os === "macos" &&
         this.#getMode() === "drive" &&
-        this.#params.reflectMode === "smart" &&
-        !this.#softPaused &&
-        !drainedNotes.length &&
         executionFrame
-          ? this.#executor.prepareScroll?.(effectiveGoal, executionFrame)
+          ? this.#executor.prepareScroll?.(
+              effectiveGoal,
+              executionFrame,
+              permitted,
+            )
           : undefined;
       // A synchronous first-step proposal only. A miss has no extra frame
       // wait and goes straight to the regular Fast / Slow path.
       const control =
         !scroll &&
-        turnIndex === 1 &&
-        !this.#softPaused &&
-        !drainedNotes.length &&
-        !this.#hasPendingLiveSpeech &&
-        !this.#goalAmendments.length &&
-        this.#params.reflectMode === "smart" &&
+        mayPropose &&
         executionFrame &&
         stepTs - executionFrame.ts < this.#params.finalVoiceFrameReuseMs &&
         this.#frames.latest()?.seq === executionFrame.seq
-          ? this.#executor.planExactControl?.(effectiveGoal, executionFrame)
+          ? this.#executor.planExactControl?.(
+              effectiveGoal,
+              executionFrame,
+              permitted,
+            )
           : undefined;
-      const localCommand = scroll?.command ?? control?.command;
+      const proposal = scroll ?? control;
+      const localCommand = proposal?.command;
       const shouldSkip4KRoiZoom = skipNext4KRoiZoom || !!control;
       skipNext4KRoiZoom = false;
       const stepRes = await this.#runFastStep({
@@ -3131,14 +3144,36 @@ export class LiveLoop {
 
       // These shortcuts are first-step proposals only. A local refusal has
       // no OS receipt. Never infer this from a wire error or retry the action.
-      if (
-        localCommand &&
-        !stepRes.interrupted &&
-        stepRes.results[0]?.notDispatched &&
-        !this.#goalAmendments.length &&
-        !this.#hasPendingLiveSpeech
-      ) {
-        return { steps: 0, status: "paused", reason: stepRes.results[0].error };
+      if (proposal && stepRes.results[0]?.notDispatched) {
+        this.#currentTaskStep = 0;
+        if (signal.aborted || stepRes.interrupted)
+          return {
+            steps: 0,
+            status: handle.interruptStatus ?? "cancelled",
+            reason: handle.interruptReason,
+          };
+        // A new utterance can supersede the proposal, never a lease denial,
+        // safety refusal or change of capture context.
+        const reason = stepRes.results[0].error;
+        if (
+          (this.#goalAmendments.length || this.#hasPendingLiveSpeech) &&
+          (reason === "stale_control_target" ||
+            reason === "stale_scroll_target" ||
+            reason === "preempted:control_context_changed") &&
+          proposal.contextCurrent?.() === true &&
+          !this.#softPaused &&
+          executionFrame &&
+          !executionFrame.secureInput &&
+          this.#getMode() === "drive" &&
+          this.#observations?.contains(executionFrame) !== false
+        ) {
+          // The new notes suppress both shortcuts on the new first turn.
+          turnIndex--;
+          step--;
+          burst--;
+          continue;
+        }
+        return { steps: 0, status: "paused", reason };
       }
 
       if (turnIndex === 1 && stepRes.ttftMs !== undefined) {
@@ -4782,8 +4817,6 @@ export class LiveLoop {
           buildReplyCommand(slowRes.decision.userReply);
         if (leadingSay && !reflectSignal.aborted) {
           const startedAt = this.#clock();
-          onFirstAction(startedAt);
-          if (reflectSignal.aborted) continue;
           this.#emit({
             type: "command.dispatched",
             taskId: handle.taskId,
@@ -4808,6 +4841,7 @@ export class LiveLoop {
             });
             continue;
           }
+          onFirstAction(startedAt);
           const sayRes = await this.#executor.execute(
             leadingSay,
             currentFrame,
@@ -5043,22 +5077,16 @@ export class LiveLoop {
     let modelInputId: number | undefined;
     const userText = axHint ? input.userText + "\n" + axHint : input.userText;
 
-    let requestMessages: ChatMessage[];
-    if (input.ephemeral) {
-      const extraTokens =
-        estimateLiveTextTokens(userText) +
-        images.length * this.#params.imageTokenEstimate;
-      if (this.#ledger.evictIfNeeded(extraTokens)) {
-        this.#metrics?.increment("evictions");
-      }
-      requestMessages = this.#ledger.messagesWithEphemeralUser(
+    const commitUserTurn = () => {
+      // Capture can be invalidated while a local command awaits its receipt.
+      // Keep the text record without restoring a revoked frame for voice reuse.
+      const attach = !input.localCommand || !signal.aborted;
+      this.#ledger.appendUser(
         userText,
-        images,
-        handle.kind,
+        attach ? images : [],
+        input.appendOptions,
       );
-    } else {
-      this.#ledger.appendUser(userText, images, input.appendOptions);
-      if (safeFrames.length > 0) {
+      if (attach && safeFrames.length > 0) {
         this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
       }
       if (
@@ -5153,6 +5181,27 @@ export class LiveLoop {
       if (this.#ledger.evictIfNeeded()) {
         this.#metrics?.increment("evictions");
       }
+    };
+
+    // A local proposal needs no model request. Commit its user turn only
+    // once we know the proposal was not refused before dispatch.
+    let requestMessages: ChatMessage[];
+    if (input.localCommand) {
+      requestMessages = [];
+    } else if (input.ephemeral) {
+      const extraTokens =
+        estimateLiveTextTokens(userText) +
+        images.length * this.#params.imageTokenEstimate;
+      if (this.#ledger.evictIfNeeded(extraTokens)) {
+        this.#metrics?.increment("evictions");
+      }
+      requestMessages = this.#ledger.messagesWithEphemeralUser(
+        userText,
+        images,
+        handle.kind,
+      );
+    } else {
+      commitUserTurn();
       requestMessages = this.#ledger.messages();
     }
 
@@ -5260,6 +5309,12 @@ export class LiveLoop {
       finishWorkerWait();
     };
     signal.addEventListener("abort", onSignalAbort, { once: true });
+
+    const recordUnsent = (result: LiveActionResult) => {
+      this.#executor.discardLocalCommand?.(result.command);
+      results.push(result);
+      this.#emit({ type: "command.result", taskId: handle.taskId, result });
+    };
 
     // Concurrent FIFO command worker (§9.3.2 & §9.3.3).
     const workerPromise = (async (): Promise<void> => {
@@ -5589,16 +5644,27 @@ export class LiveLoop {
 
         // Dispatch observers can synchronously stop or amend a task.
         if (
-          cmd.exactControl &&
+          input.localCommand &&
           (signal.aborted ||
             this.#softPaused ||
             this.#hasPendingLiveSpeech ||
             this.#goalAmendments.length ||
             !input.executionFrame ||
-            this.#clock() - input.executionFrame.ts >=
-              this.#params.finalVoiceFrameReuseMs)
-        )
+            (cmd.exactControl &&
+              this.#clock() - input.executionFrame.ts >=
+                this.#params.finalVoiceFrameReuseMs))
+        ) {
+          recordUnsent({
+            command: effectiveCmd,
+            ok: false,
+            preempted: true,
+            notDispatched: true,
+            error: "preempted:control_context_changed",
+            startedAt: dispatchAt,
+            finishedAt: this.#clock(),
+          });
           break;
+        }
 
         const isGuiCmd = isLiveGuiCommand(effectiveCmd);
         if (isGuiCmd) {
@@ -5633,12 +5699,7 @@ export class LiveLoop {
           if (isGuiCmd) executingGuiAction = false;
         }
         if (input.localCommand && res.notDispatched) {
-          results.push(res);
-          this.#emit({
-            type: "command.result",
-            taskId: handle.taskId,
-            result: res,
-          });
+          recordUnsent(res);
           break;
         }
         if (input.localCommand) input.onFirstAction(dispatchAt);
@@ -6089,6 +6150,22 @@ export class LiveLoop {
     const interrupted =
       abortedMidStream || signal.aborted || streamError !== undefined;
 
+    if (input.localCommand && results[0]?.notDispatched) {
+      // Do not append a fabricated assistant action or emit a Fast step.
+      return {
+        interrupted,
+        results,
+        executedInfos,
+        deferredCount,
+        waitCount,
+        noopCount,
+        parseErrorCount,
+        sawDone,
+        sawEscalate,
+      };
+    }
+    if (input.localCommand) commitUserTurn();
+
     if (interrupted) {
       // Lossless interrupt commit (§9.3.4).
       if (input.ephemeral) {
@@ -6143,20 +6220,6 @@ export class LiveLoop {
       };
     }
 
-    if (input.localCommand && results[0]?.notDispatched) {
-      // Do not append a fabricated assistant action or emit a Fast step.
-      return {
-        interrupted: false,
-        results,
-        executedInfos,
-        deferredCount,
-        waitCount,
-        noopCount,
-        parseErrorCount,
-        sawDone,
-        sawEscalate,
-      };
-    }
     const executedRealAction = results.length > 0;
     if (input.ephemeral && !executedRealAction) {
       this.#ledger.discardEphemeral();

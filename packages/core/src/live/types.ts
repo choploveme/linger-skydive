@@ -144,12 +144,15 @@ export interface LiveActionResult {
 
 export interface LiveExecutor {
   freezeActionBasis?(frame: LiveFrame): void;
+  discardLocalCommand?(command: LiveCommand): void;
   planExactControl?(
     goal: string,
     frame: LiveFrame,
+    permitted?: () => boolean,
   ):
     | {
         command: LiveCommand;
+        contextCurrent?(): boolean;
         waitForPostAx: (
           latest: () => LiveFrame | undefined,
           signal: AbortSignal,
@@ -161,9 +164,11 @@ export interface LiveExecutor {
   prepareScroll?(
     goal: string,
     frame: LiveFrame,
+    permitted?: () => boolean,
   ):
     | {
         command: LiveCommand;
+        contextCurrent?(): boolean;
         verified(after: LiveFrame): boolean;
       }
     | undefined;

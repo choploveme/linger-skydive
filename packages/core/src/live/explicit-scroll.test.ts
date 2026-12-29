@@ -1,5 +1,6 @@
 import * as jpegJs from "jpeg-js";
 import { describe, expect, it } from "vitest";
+import { DesktopActuatorLeaseManager } from "../protocol/contracts.js";
 import { validateCompanionMessage } from "../protocol/codec.js";
 import type {
   AxElementsData,
@@ -47,25 +48,49 @@ function harness(
     textureShift?: number;
     modelCommand?: string;
     reject?: "stale_context" | "stale_lease_epoch";
-    stop?: boolean;
+    stop?: boolean | "wake";
+    alsoAmend?: boolean;
     screen?: boolean;
     privacy?: boolean;
-    beforeInput?: "frame" | "timeout" | "secure" | "session";
+    beforeInput?:
+      | "lease"
+      | "mode"
+      | "denied"
+      | "amend"
+      | "frame"
+      | "timeout"
+      | "secure"
+      | "session";
   } = {},
 ) {
   let now = 1700000000000;
   const clock = () => now;
   const frames = new LiveFrameStore({ clock });
   const calls = { fast: 0, slow: 0 };
+  const requests: string[] = [];
   const sent: ComputerCommandsData[] = [];
   let session = "scroll-test";
+  let mode: "drive" | "guide" = "drive";
+  let leaseTime = now;
+  const leaseManager = new DesktopActuatorLeaseManager({
+    now: () => leaseTime,
+    wallClockNow: clock,
+    enableExpiryTimer: false,
+  });
   const executor = new CompanionExecutor({
+    leaseManager,
     targetOs: "macos",
     getCoordinateSpace: () => "norm1000",
-    getMode: () => "drive",
+    getMode: () => mode,
     getSessionId: () => session,
     onBeforePhysicalInput: async () => {
       await Promise.resolve();
+      if (options.beforeInput === "amend" || options.alsoAmend)
+        loop.amendActiveTask("查看页面标题");
+      if (options.beforeInput === "mode") mode = "guide";
+      if (options.beforeInput === "lease")
+        leaseTime += leaseManager.currentSnapshot()!.ttlMs + 1;
+      if (options.beforeInput === "denied") return { allowed: false };
       if (options.beforeInput === "frame") present(2);
       if (options.beforeInput === "timeout") now += 501;
       if (options.beforeInput === "secure") executor.setSecureInput(true);
@@ -83,7 +108,8 @@ function harness(
         const scroll = payload.cmds[0]?.verb === "scroll";
         if (scroll) sent.push(payload);
         queueMicrotask(() => {
-          if (scroll && options.stop) void loop.stop("user_stop");
+          if (scroll && options.stop === "wake") loop.invalidateCapture();
+          else if (scroll && options.stop) void loop.stop("user_stop");
           if (scroll && options.reject) {
             executor.onCommandResult({
               cmd_id: payload.cmd_id,
@@ -172,7 +198,8 @@ function harness(
     model: {
       lastTtftMs: 123,
       lastUsage: { promptTokens: 87, completionTokens: 50 },
-      async *streamFast() {
+      async *streamFast(messages) {
+        requests.push(JSON.stringify(messages));
         calls.fast++;
         now += 250;
         yield calls.fast === 1
@@ -200,6 +227,7 @@ function harness(
     executor,
     loop,
     calls,
+    requests,
     sent,
     advance: (ms: number) => {
       now += ms;
@@ -207,11 +235,84 @@ function harness(
     async close() {
       await loop.close();
       executor.dispose();
+      leaseManager.dispose();
     },
   };
 }
 
 describe("explicit wheel gesture", () => {
+  it.each(["denied", "secure", "session", "mode", "lease"] as const)(
+    "does not resume on an amendment concurrent with %s",
+    async (beforeInput) => {
+      const h = harness({
+        beforeInput,
+        alsoAmend: true,
+        modelCommand: "done\n",
+      });
+      try {
+        const res = await h.loop.submitTask("往下滑", "voice");
+        expect(h.sent).toHaveLength(0);
+        expect(h.calls).toEqual({ fast: 0, slow: 0 });
+        expect(res).toMatchObject({ status: "paused", steps: 0 });
+        expect(res.firstActionMs).toBeUndefined();
+        if (beforeInput === "lease") expect(res.reason).toBe("lease_preempted");
+      } finally {
+        await h.close();
+      }
+    },
+  );
+
+  it("does not restore the pre-wake image when a sent gesture settles late", async () => {
+    const h = harness({ stop: "wake" });
+    try {
+      const res = await h.loop.submitTask("往下滑", "voice");
+      expect(h.sent).toHaveLength(1);
+      expect(res.status).toBe("cancelled");
+      expect(h.loop.ledger.stats().attachedImages).toBe(0);
+    } finally {
+      await h.close();
+    }
+  });
+  it("serves a scroll amendment without charging the unsent gesture", async () => {
+    const h = harness({ beforeInput: "amend", modelCommand: "done\n" });
+    try {
+      const turn = await h.loop.submitTask("往下滑", "voice");
+      expect(h.sent).toHaveLength(0);
+      expect(h.requests[0]).toContain("查看页面标题");
+      expect(h.requests[0]).not.toContain('"role":"assistant"');
+      expect(turn.steps).toBe(1);
+      expect(turn.firstActionMs).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
+  it.each(["pause", "denied"] as const)(
+    "does not count a refused scroll (%s)",
+    async (reason) => {
+      const h = harness(reason === "denied" ? { beforeInput: "denied" } : {});
+      const events: string[] = [];
+      h.loop.on((ev) => {
+        if (ev.type === "command.dispatched") {
+          events.push(ev.command.verb);
+          if (reason === "pause") h.loop.softPause(true);
+        }
+        if (ev.type === "command.result")
+          events.push(ev.result.notDispatched ? "unsent" : "result");
+      });
+      try {
+        const turn = await h.loop.submitTask("往下滑", "voice");
+        expect(h.sent).toHaveLength(0);
+        expect(events).toEqual(["scroll", "unsent"]);
+        expect(turn).toMatchObject({ steps: 0, status: "paused" });
+        expect(turn.firstActionMs).toBeUndefined();
+        expect(h.loop.ledger.turns).toHaveLength(0);
+        expect(h.calls).toEqual({ fast: 0, slow: 0 });
+      } finally {
+        await h.close();
+      }
+    },
+  );
+
   it.each([
     ["再往下滑。", 0, 9, 0, 144],
     ["向上滑动", 0, -9, 0, -144],

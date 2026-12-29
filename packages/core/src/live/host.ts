@@ -4890,11 +4890,16 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #canActOnControl(): boolean {
+    return (
+      this.#loop.activeGoalAmendments.length === 0 && this.#hasControlAccess()
+    );
+  }
+
+  #hasControlAccess(): boolean {
     if (
       this.#speechHeld ||
       this.#nativeComputerHeld ||
       this.#loop.isSoftPaused ||
-      this.#loop.activeGoalAmendments.length > 0 ||
       this.#privacyHoldActive ||
       this.#screenSuspended ||
       this.#pendingSpeechSeq !== undefined ||
@@ -4946,11 +4951,14 @@ export class LiveSkydiveHost extends EventEmitter {
           ? ext.hasHighConfidenceAxHit(cmd, frame)
           : false,
       freezeActionBasis: (frame) => baseExecutor.freezeActionBasis?.(frame),
-      planExactControl: (goal, frame) => {
+      discardLocalCommand: (command) =>
+        this.#executor.discardLocalCommand(command),
+      planExactControl: (goal, frame, permitted) => {
         if (this.#customExecutor || !this.#canActOnControl()) return;
         const epoch = this.#liveSpeechEpoch;
         const hold = this.#speechHoldEpoch;
         const current = () =>
+          permitted?.() !== false &&
           this.#canActOnControl() &&
           this.#liveSpeechEpoch === epoch &&
           this.#speechHoldEpoch === hold;
@@ -4964,6 +4972,8 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#beginFastStep();
         return {
           command: plan.command,
+          contextCurrent: () =>
+            this.#hasControlAccess() && plan.contextCurrent(),
           waitForPostAx: (latest, signal) =>
             plan.waitForPostAx(
               () => (current() ? latest() : undefined),
@@ -4977,7 +4987,7 @@ export class LiveSkydiveHost extends EventEmitter {
       },
       endTask: () => baseExecutor.endTask(),
       releaseAll: () => baseExecutor.releaseAll(),
-      prepareScroll: (goal, frame) => {
+      prepareScroll: (goal, frame, permitted) => {
         if (baseExecutor !== this.#executor) return;
         const epoch = this.#liveSpeechEpoch;
         const hold = this.#speechHoldEpoch;
@@ -4985,12 +4995,18 @@ export class LiveSkydiveHost extends EventEmitter {
           goal,
           frame,
           () =>
+            permitted?.() !== false &&
             this.#canActOnControl() &&
             this.#liveSpeechEpoch === epoch &&
             this.#speechHoldEpoch === hold,
         );
-        if (plan) this.#beginFastStep();
-        return plan;
+        if (!plan) return;
+        this.#beginFastStep();
+        return {
+          ...plan,
+          contextCurrent: () =>
+            this.#hasControlAccess() && plan.contextCurrent(),
+        };
       },
       execute: async (cmd, frame, signal): Promise<LiveActionResult> => {
         if (cmd.kind === "gui" || cmd.kind === "overlay") {
@@ -5315,7 +5331,8 @@ export class LiveSkydiveHost extends EventEmitter {
           }
 
           // A one-frame control choice must not survive a speech hold.
-          if (cmd.exactControl && !this.#canActOnControl()) {
+          const local = this.#executor.isLocalCommand(cmd);
+          if (local && !this.#canActOnControl()) {
             preemptReason = "control_context_changed";
           }
           if (
@@ -5338,6 +5355,7 @@ export class LiveSkydiveHost extends EventEmitter {
                 startedAt: now,
                 finishedAt: now,
                 error: "aborted",
+                ...(local ? { preempted: true, notDispatched: true } : {}),
               };
             }
           }
@@ -5354,8 +5372,9 @@ export class LiveSkydiveHost extends EventEmitter {
             const now = this.#clock();
             return {
               command: cmd,
-              ok: true,
+              ok: !local,
               preempted: true,
+              ...(local ? { notDispatched: true } : {}),
               startedAt: now,
               finishedAt: now,
               error: `preempted:${preemptReason}`,
@@ -6850,10 +6869,7 @@ export class LiveSkydiveHost extends EventEmitter {
       case "media.frame.meta": {
         if (this.#screenSuspended || this.#captureFramesClosed) return;
         if (msg.data.frame_gen < this.#minimumWakeFrameGen) {
-          this.#rejectedCaptureThrough = Math.max(
-            this.#rejectedCaptureThrough,
-            msg.data.seq,
-          );
+          this.#rejectCapture(msg.data.seq);
           return;
         }
         if (
@@ -6862,6 +6878,7 @@ export class LiveSkydiveHost extends EventEmitter {
             msg.data.exclusion_epoch !== undefined) &&
           msg.data.exclusion_epoch !== this.#exclusionEpoch
         ) {
+          this.#rejectCapture(msg.data.seq);
           return;
         }
 
@@ -6894,10 +6911,7 @@ export class LiveSkydiveHost extends EventEmitter {
           (crop && this.#privacyHoldActive) ||
           this.#isStaleCapture(msg.data)
         ) {
-          this.#rejectedCaptureThrough = Math.max(
-            this.#rejectedCaptureThrough,
-            msg.data.seq,
-          );
+          this.#rejectCapture(msg.data.seq);
           this.#frameRing.recordDrop("seq_stale");
           this.#executor.invalidateAx();
           this.#frameRing.invalidateAx();
@@ -6906,7 +6920,10 @@ export class LiveSkydiveHost extends EventEmitter {
         const { ignoredStaleGeneration } = this.#composition.updateFromMeta(
           msg.data,
         );
-        if (ignoredStaleGeneration) break;
+        if (ignoredStaleGeneration) {
+          this.#rejectCapture(msg.data.seq);
+          break;
+        }
         if (!isPrivacyProtected) this.#updatePrivacyState(false, false);
 
         this.#executor.onFrameMeta(msg.data);
@@ -6928,10 +6945,9 @@ export class LiveSkydiveHost extends EventEmitter {
         if (
           this.#privacyHoldActive ||
           this.#screenSuspended ||
-          !this.#acceptsCapturePart(
-            msg.data.frame_seq,
-            this.#minimumWakeFrameGen > 0,
-          )
+          this.#captureFramesClosed ||
+          (msg.type !== "ax.invalidated" &&
+            !this.#acceptsCapturePart(msg.data.frame_seq, true))
         ) {
           return;
         }
@@ -6954,7 +6970,13 @@ export class LiveSkydiveHost extends EventEmitter {
           break;
         }
         if (msg.type === "ax.invalidated") {
-          if (revisions && this.#observations.invalidate(msg.data)) {
+          if (
+            revisions &&
+            this.#observations.invalidate(
+              msg.data,
+              this.#executor.latestAxElements ?? this.#frameRing.latestAx,
+            )
+          ) {
             this.#metrics.recordObservation("axInvalidated");
             this.#frameRing.invalidateAx();
             this.#executor.invalidateAx();
@@ -7202,6 +7224,7 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         if (lostScreen) {
           this.#cancelIntent(true);
+          this.#releaseSpeechHold("discard");
           void this.#loop.stop("screen_permission_revoked");
         }
         if (this.#pendingPermissionsWaiter) {
@@ -9106,13 +9129,30 @@ export class LiveSkydiveHost extends EventEmitter {
     return [...set].sort((a, b) => a - b);
   }
 
-  #acceptsCapturePart(seq: number, requireMeta = false): boolean {
+  #rejectCapture(seq: number): void {
+    this.#rejectedCaptureThrough = Math.max(this.#rejectedCaptureThrough, seq);
+  }
+
+  #acceptsCapturePart(seq: number, forAx = false): boolean {
     if (this.#captureFramesClosed) return false;
     const checkExclusion =
       this.#exclusionEpoch > 0 || this.#excludedWindowIds.length > 0;
     // A rejected capture's JPEG or legacy AX table can still arrive later.
     // After wake, require an admitted anchor for AX even on legacy peers.
-    if (!requireMeta && !checkExclusion && seq > this.#rejectedCaptureThrough)
+    if (
+      !(forAx && this.#minimumWakeFrameGen > 0) &&
+      !checkExclusion &&
+      seq > this.#rejectedCaptureThrough
+    )
+      return true;
+    if (
+      forAx &&
+      this.#observations.hasCapture(
+        seq,
+        this.#minimumWakeFrameGen,
+        checkExclusion ? this.#exclusionEpoch : undefined,
+      )
+    )
       return true;
     return this.#frameRing
       .snapshot()
