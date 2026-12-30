@@ -1128,14 +1128,6 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#settings.spokenRepliesEnabled && !this.#privacyHoldActive,
         );
       },
-      onCaption: (text) => {
-        if (this.#server.isClientConnected) {
-          this.#server.sendJson("computer.label.updated", {
-            state: "working",
-            label: text,
-          });
-        }
-      },
       onStatusLabel: (state, label, frameSeq, axTableId) => {
         this.#buddyState = state;
         this.#updateLauncherFromBuddy(state);

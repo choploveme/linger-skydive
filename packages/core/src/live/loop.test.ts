@@ -670,6 +670,53 @@ describe("single-target ROI review", () => {
   );
 });
 
+describe("overlay dispatch evidence", () => {
+  it.each([false, true])(
+    "stops a failed annotation batch before reporting or clicking (split: %s)",
+    async (split) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      executor.onExecute = (cmd) =>
+        cmd.verb === "label"
+          ? { ok: false, error: "overlay_dispatch_unconfirmed" }
+          : {};
+      const batch =
+        [
+          "circle 400 300 40 color=sky",
+          'label 400 240 "Export"',
+          "click 400 300",
+          'done "selected"',
+        ].join("\n") + "\n";
+      model.enqueueFast(split ? Array.from(batch) : [batch]);
+      model.enqueueSlow({
+        content:
+          '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+        elapsedMs: 10,
+      });
+      expect(
+        await loop.submitTask("Highlight Export and then select it"),
+      ).toMatchObject({
+        status: "failed",
+        reason: "overlay_dispatch_unconfirmed",
+      });
+      expect(executor.calls.map((c) => c.command.verb)).toEqual([
+        "circle",
+        "label",
+      ]);
+      expect(model.slowRequests).toHaveLength(0);
+      expect(model.fastRequests).toHaveLength(1);
+    },
+  );
+});
+
 describe("LiveLoop & SlowGear", () => {
   it("keeps diagnostic observers independent through errors and unsubscription", async () => {
     const clock = new FakeClock();

@@ -10,6 +10,9 @@ export function formatUserFacingErrorLabel(raw: string): string {
   if (!cleaned) return "Action failed";
 
   const lower = cleaned.toLowerCase();
+  if (lower === "overlay_dispatch_unconfirmed") {
+    return "Overlay delivery unconfirmed";
+  }
 
   // Check OS permissions before voice keywords so "Microphone permission denied"
   // points the user to permissions instead of generic "Voice unavailable".

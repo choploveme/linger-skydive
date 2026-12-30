@@ -6237,12 +6237,14 @@ export class LiveLoop {
         });
 
         if (!res.ok) {
-          // The executor has exhausted any safe, bounded epoch retry.
-          // Replanning cannot acquire ownership. Drop the rest of this batch.
+          // Replanning cannot acquire ownership or verify HUD delivery.
+          // Stop this batch before reporting success or trying a desktop action.
           const fatal =
-            !input.localCommand &&
-            (res.error === "lease_preempted" ||
-              res.error === "stale_lease_epoch")
+            (res.command.kind === "overlay" &&
+              res.error === "overlay_dispatch_unconfirmed") ||
+            (!input.localCommand &&
+              (res.error === "lease_preempted" ||
+                res.error === "stale_lease_epoch"))
               ? res.error
               : classifyFatalPermissionError(res.error);
           if (isUncertainTyping(res)) {

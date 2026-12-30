@@ -2749,26 +2749,53 @@ export class CompanionExecutor implements LiveExecutor {
         : DEFAULT_OVERLAY_TTL_MS;
     const color = resolveHexColor(cmd.args.color);
 
-    switch (cmd.verb) {
-      case "clear": {
-        if (this.#transport.isClientConnected) {
-          this.#transport.sendJson("ink.clear", {});
-        }
-        return this.#finishResult(cmd, startedAt, true);
+    // HUD messages have no render acknowledgement. Record only whether the
+    // channel accepted the dispatch. An exception can follow a partial write.
+    const dispatch = (send: () => boolean) => {
+      let accepted = false;
+      try {
+        accepted = send();
+      } catch {
+        // Delivery is unknown. Do not expose transport details or resend.
       }
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        accepted,
+        accepted ? undefined : "overlay_dispatch_unconfirmed",
+      );
+    };
+    const drawInk = (draw: InkDrawData) =>
+      dispatch(
+        () =>
+          this.#transport.isClientConnected &&
+          this.#transport.sendJson("ink.draw", draw),
+      );
+
+    switch (cmd.verb) {
+      case "clear":
+        return dispatch(
+          () =>
+            this.#transport.isClientConnected &&
+            this.#transport.sendJson("ink.clear", {}),
+        );
 
       case "caption": {
         const text =
           typeof cmd.args.text === "string" ? cmd.args.text.trim() : "";
-        if (this.#onCaption) {
-          this.#onCaption(text, ttlMs);
-        } else if (this.#transport.isClientConnected) {
-          this.#transport.sendJson("computer.label.updated", {
-            state: "working",
-            label: text,
-          });
-        }
-        return this.#finishResult(cmd, startedAt, true);
+        return dispatch(() => {
+          if (this.#onCaption) {
+            this.#onCaption(text, ttlMs);
+            return true;
+          }
+          return (
+            this.#transport.isClientConnected &&
+            this.#transport.sendJson("computer.label.updated", {
+              state: "working",
+              label: text,
+            })
+          );
+        });
       }
 
       case "pen":
@@ -2795,10 +2822,7 @@ export class CompanionExecutor implements LiveExecutor {
           color,
           ttl_ms: ttlMs,
         };
-        if (this.#transport.isClientConnected) {
-          this.#transport.sendJson("ink.draw", draw);
-        }
-        return this.#finishResult(cmd, startedAt, true);
+        return drawInk(draw);
       }
 
       case "circle": {
@@ -2826,10 +2850,7 @@ export class CompanionExecutor implements LiveExecutor {
           color,
           ttl_ms: ttlMs,
         };
-        if (this.#transport.isClientConnected) {
-          this.#transport.sendJson("ink.draw", draw);
-        }
-        return this.#finishResult(cmd, startedAt, true);
+        return drawInk(draw);
       }
 
       case "ellipse": {
@@ -2857,10 +2878,7 @@ export class CompanionExecutor implements LiveExecutor {
           color,
           ttl_ms: ttlMs,
         };
-        if (this.#transport.isClientConnected) {
-          this.#transport.sendJson("ink.draw", draw);
-        }
-        return this.#finishResult(cmd, startedAt, true);
+        return drawInk(draw);
       }
 
       case "box": {
@@ -2885,10 +2903,7 @@ export class CompanionExecutor implements LiveExecutor {
           color,
           ttl_ms: ttlMs,
         };
-        if (this.#transport.isClientConnected) {
-          this.#transport.sendJson("ink.draw", draw);
-        }
-        return this.#finishResult(cmd, startedAt, true);
+        return drawInk(draw);
       }
 
       case "arrow": {
@@ -2916,10 +2931,7 @@ export class CompanionExecutor implements LiveExecutor {
           color,
           ttl_ms: ttlMs,
         };
-        if (this.#transport.isClientConnected) {
-          this.#transport.sendJson("ink.draw", draw);
-        }
-        return this.#finishResult(cmd, startedAt, true);
+        return drawInk(draw);
       }
 
       case "label": {
@@ -2935,10 +2947,7 @@ export class CompanionExecutor implements LiveExecutor {
           color,
           ttl_ms: ttlMs,
         };
-        if (this.#transport.isClientConnected) {
-          this.#transport.sendJson("ink.draw", draw);
-        }
-        return this.#finishResult(cmd, startedAt, true);
+        return drawInk(draw);
       }
 
       default:
