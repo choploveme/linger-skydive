@@ -758,3 +758,76 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
     executor.dispose();
   });
 });
+
+describe("overlay dispatch evidence", () => {
+  const verbs = [
+    "pen 20 40 60 80",
+    "marker 20 40 60 80",
+    "circle 40 50 10 color=sky",
+    "ellipse 40 50 10 15 color=sky",
+    "arrow 20 40 60 80",
+    "box 20 40 60 80",
+    'label 20 40 "Label"',
+    'caption "Caption"',
+    "clear",
+  ];
+
+  it.each(verbs)("checks transport acceptance once for %s", async (raw) => {
+    const command = parseLiveCommand(raw)!;
+    expect(command.kind).toBe("overlay");
+    const channel =
+      command.verb === "clear"
+        ? "ink.clear"
+        : command.verb === "caption"
+          ? "computer.label.updated"
+          : "ink.draw";
+    for (const state of ["ok", "rejected", "offline", "threw"]) {
+      const calls: string[] = [];
+      const executor = new CompanionExecutor({
+        transport: {
+          isClientConnected: state !== "offline",
+          sendJson(type) {
+            calls.push(type);
+            if (state === "threw") throw new Error("private transport detail");
+            return state === "ok";
+          },
+        },
+      });
+      const res = await executor.execute(
+        command,
+        makeFrame(),
+        new AbortController().signal,
+      );
+      expect(calls).toEqual(state === "offline" ? [] : [channel]);
+      expect(res.ok).toBe(state === "ok");
+      expect(res.error).toBe(
+        state === "ok" ? undefined : "overlay_dispatch_unconfirmed",
+      );
+    }
+  });
+
+  it("uses the injected caption sink without a second dispatch", async () => {
+    const sendJson = vi.fn(() => true);
+    const onCaption = vi.fn(() => {});
+    const executor = new CompanionExecutor({
+      transport: { isClientConnected: false, sendJson },
+      onCaption,
+    });
+    const run = () =>
+      executor.execute(
+        parseLiveCommand('caption "Hello"')!,
+        makeFrame(),
+        new AbortController().signal,
+      );
+    expect((await run()).ok).toBe(true);
+    onCaption.mockImplementationOnce(() => {
+      throw new Error("unknown delivery");
+    });
+    expect(await run()).toMatchObject({
+      ok: false,
+      error: "overlay_dispatch_unconfirmed",
+    });
+    expect(sendJson).not.toHaveBeenCalled();
+    expect(onCaption).toHaveBeenCalledTimes(2);
+  });
+});

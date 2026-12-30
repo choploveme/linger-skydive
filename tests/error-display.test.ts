@@ -2,6 +2,12 @@ import { describe, expect, it } from "vitest";
 import { formatUserFacingErrorLabel } from "../packages/core/src/live/error-display.js";
 
 describe("formatUserFacingErrorLabel", () => {
+  it("reports uncertainty without exposing the overlay transport code", () => {
+    expect(formatUserFacingErrorLabel("overlay_dispatch_unconfirmed")).toBe(
+      "Overlay delivery unconfirmed",
+    );
+  });
+
   it("maps raw provider baseUrl and missing model errors to a concise phrase", () => {
     expect(
       formatUserFacingErrorLabel(
@@ -22,12 +28,12 @@ describe("formatUserFacingErrorLabel", () => {
     expect(formatUserFacingErrorLabel("Request timed out after 40100ms")).toBe(
       "Slow connection",
     );
-    expect(formatUserFacingErrorLabel("TypeError: fetch failed ECONNREFUSED")).toBe(
-      "Connection failed",
-    );
-    expect(formatUserFacingErrorLabel("HTTP 401 Unauthorized: invalid_api_key")).toBe(
-      "Invalid API key",
-    );
+    expect(
+      formatUserFacingErrorLabel("TypeError: fetch failed ECONNREFUSED"),
+    ).toBe("Connection failed");
+    expect(
+      formatUserFacingErrorLabel("HTTP 401 Unauthorized: invalid_api_key"),
+    ).toBe("Invalid API key");
     expect(formatUserFacingErrorLabel("HTTP 429 Too Many Requests")).toBe(
       "Rate limit reached",
     );
