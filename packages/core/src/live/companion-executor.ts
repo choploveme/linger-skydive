@@ -3068,15 +3068,24 @@ export class CompanionExecutor implements LiveExecutor {
         ...built,
         cmds: [{ ...requested, target: built.compoundCenter }],
       };
+      const { parsed, ctx } = this.#buildSafetyEvaluationInput(
+        cmd,
+        mode,
+        frame,
+        centerBuilt,
+      );
+      const probe = { ...ctx, readOnlyRiskMemory: true };
       const center =
-        this.assessCommandSafetySync(cmd, frame, centerBuilt) ??
-        (await this.assessCommandSafety(cmd, frame, signal, centerBuilt));
-      // The first check can put the control in risk memory. Confirmation
-      // still belongs to the actual command, even if the reasons differ.
-      if (
-        center.outcome !== "allow" &&
-        !(center.outcome === "confirm" && safetyVerdict.outcome === "confirm")
-      ) {
+        this.#safetyGate.assessSync(parsed, probe) ??
+        (await this.#safetyGate.assess(parsed, probe, signal));
+      // A primary check may already have recorded the same control. Its
+      // confirmation cannot cover a distinct warning at the center.
+      const sameWarning =
+        center.outcome === "confirm" &&
+        safetyVerdict.outcome === "confirm" &&
+        (center.reason === safetyVerdict.reason ||
+          center.reason === "high_risk_element_memory");
+      if (center.outcome !== "allow" && !sameWarning) {
         return refuse("ambiguous_click_target");
       }
     }
@@ -3127,6 +3136,16 @@ export class CompanionExecutor implements LiveExecutor {
           cmd.verb === "mouse_down")) ||
         (safetyVerdict.reason === "privileged_app_launch" && isHostDirectOpen));
     if (safetyVerdict.outcome === "confirm" && !isModifierOrPointerHoldOnly) {
+      if (built.compoundCenter) {
+        const current = this.#currentCompoundCommand(
+          built,
+          frame,
+          initialMeta,
+          initialAx,
+        );
+        if (!current) return refuse("stale_control_target");
+        built = { ...built, cmds: [current] };
+      }
       const confirmOutcome = await this.#requestHumanConfirmation({
         cmd,
         built,
@@ -3182,11 +3201,12 @@ export class CompanionExecutor implements LiveExecutor {
       return refuse("lease_preempted", undefined, safetyVerdict);
     }
 
+    const pinned = built.compoundCenter ? approvedGrant : undefined;
     this.#onStatusLabel?.(
       "working",
       this.#describeActionLabel(cmd),
-      this.#latestMeta?.seq,
-      this.#latestAx?.table_id,
+      pinned?.frameSeq ?? this.#latestMeta?.seq,
+      pinned?.command.element?.table_id ?? this.#latestAx?.table_id,
     );
 
     let retriedLease = false;
@@ -3220,7 +3240,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
       const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
-      const cmdsToSend = approvedGrant ? [approvedGrant.command] : built.cmds;
+      let cmdsToSend = approvedGrant ? [approvedGrant.command] : built.cmds;
       // A control chosen locally is valid only for this live AX table. Never
       // substitute another hit, coordinate fallback, or replay after a nack.
       const binding = cmd.exactControl;
@@ -3282,15 +3302,17 @@ export class CompanionExecutor implements LiveExecutor {
       if (localScroll && !localScroll.current(frame)) {
         return refuse("stale_scroll_target");
       }
-      // Both parts were evaluated against a single observation. An identical
-      // retransmission is fine, but a reused table ID alone is insufficient.
-      if (
-        built.compoundCenter &&
-        (!isDeepStrictEqual(initialAx, this.#latestAx) ||
-          !isDeepStrictEqual(initialMeta, this.#latestMeta) ||
-          this.#isSecureInputActive(frame))
-      ) {
-        return refuse("stale_control_target");
+      if (built.compoundCenter) {
+        const current = this.#currentCompoundCommand(
+          built,
+          frame,
+          initialMeta,
+          initialAx,
+        );
+        if (!current) return refuse("stale_control_target");
+        // A grant pins the exact command and frame. Otherwise, the helper
+        // requires the element table that belongs to the latest frame_seq.
+        if (!approvedGrant) cmdsToSend = [current];
       }
       if (binding) {
         if (
@@ -5263,6 +5285,58 @@ export class CompanionExecutor implements LiveExecutor {
       if (oldest === undefined) break;
       this.#axByCompanionSeq.delete(oldest);
     }
+  }
+
+  // Windows publishes a fresh frame and UIA table on every capture tick.
+  // Only renew a table reference if the surface, elements and warnings agree.
+  #currentCompoundCommand(
+    built: BuiltGuiCommands,
+    frame: LiveFrame | undefined,
+    before: MediaFrameMetaData | undefined,
+    original: AxElementsData | undefined,
+  ): ComputerCommandItem | undefined {
+    const cmd = built.cmds[0];
+    const meta = this.#latestMeta;
+    const ax = this.#latestAx;
+    if (
+      !cmd?.element ||
+      !before ||
+      !original ||
+      !meta ||
+      !ax ||
+      this.#getMode() !== "drive" ||
+      this.#isSecureInputActive(frame) ||
+      before.secure_input ||
+      meta.resume_ready === false ||
+      meta.seq < before.seq ||
+      meta.seq !== ax.frame_seq ||
+      before.seq !== original.frame_seq ||
+      before.frame_gen !== meta.frame_gen ||
+      before.display_id !== meta.display_id ||
+      before.width !== meta.width ||
+      before.height !== meta.height ||
+      before.scale !== meta.scale ||
+      before.capture_pid !== meta.capture_pid ||
+      before.capture_bundle_id !== meta.capture_bundle_id ||
+      before.frontmost_bundle_id !== meta.frontmost_bundle_id ||
+      before.frontmost_app !== meta.frontmost_app ||
+      before.exclusion_epoch !== meta.exclusion_epoch ||
+      before.interruption_revision !== meta.interruption_revision ||
+      original.target_pid !== ax.target_pid ||
+      original.target_bundle_id !== ax.target_bundle_id ||
+      original.truncated !== ax.truncated ||
+      original.selected_text !== ax.selected_text ||
+      !isDeepStrictEqual(
+        before.active_display_rect,
+        meta.active_display_rect,
+      ) ||
+      !isDeepStrictEqual(before.roi_rect, meta.roi_rect) ||
+      !isDeepStrictEqual(before.visual_labels, meta.visual_labels) ||
+      !isDeepStrictEqual(original.elements, ax.elements)
+    )
+      return undefined;
+    this.#useAx(ax);
+    return { ...cmd, element: { ...cmd.element, table_id: ax.table_id } };
   }
 
   #isSecureInputActive(frame?: LiveFrame): boolean {

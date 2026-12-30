@@ -430,6 +430,8 @@ function unrelatedEditor(request: string, el: AxElementEntry | undefined) {
 }
 
 export interface SafetyContext {
+  /** A secondary hit test still reads prior risk but must not teach or refresh it. */
+  readonly readOnlyRiskMemory?: boolean;
   readonly mode: SkydiveMode;
   /** Only raises risk for an unlabelled control. Never authorizes an input. */
   readonly userRequest?: string;
@@ -560,12 +562,14 @@ export class SafetyGate {
   isElementRiskyInMemory(
     el: AxElementEntry | undefined,
     bundleId?: string,
+    refresh = true,
   ): boolean {
     if (!el) return false;
     const key = riskyElementKey(el, bundleId);
     if (!key) return false;
     const existing = this.#riskyMemory.get(key);
     if (existing === undefined) return false;
+    if (!refresh) return true;
     // Refresh LRU recency.
     this.#riskyMemory.delete(key);
     this.#riskyMemory.set(key, existing);
@@ -972,7 +976,7 @@ export class SafetyGate {
           target.observedTargetElement,
         ]) {
           // A shared canvas is not a stable identity for an individual OCR hit.
-          if (element && !isContainer(element)) {
+          if (!ctx.readOnlyRiskMemory && element && !isContainer(element)) {
             this.rememberRiskyElement(element, bundleId, reason);
           }
         }
@@ -992,8 +996,16 @@ export class SafetyGate {
       if (
         targets.some(
           (target) =>
-            this.isElementRiskyInMemory(target.targetElement, bundleId) ||
-            this.isElementRiskyInMemory(target.observedTargetElement, bundleId),
+            this.isElementRiskyInMemory(
+              target.targetElement,
+              bundleId,
+              !ctx.readOnlyRiskMemory,
+            ) ||
+            this.isElementRiskyInMemory(
+              target.observedTargetElement,
+              bundleId,
+              !ctx.readOnlyRiskMemory,
+            ),
         )
       ) {
         return {
@@ -1096,12 +1108,14 @@ export class SafetyGate {
         : "INTERACTIVE_STANDARD");
 
     if (decision.risk >= this.#riskConfirmThreshold) {
-      this.rememberRiskyElement(ctx.targetElement, bundleId, decision.reason);
-      this.rememberRiskyElement(
-        ctx.observedTargetElement,
-        bundleId,
-        decision.reason,
-      );
+      if (!ctx.readOnlyRiskMemory) {
+        this.rememberRiskyElement(ctx.targetElement, bundleId, decision.reason);
+        this.rememberRiskyElement(
+          ctx.observedTargetElement,
+          bundleId,
+          decision.reason,
+        );
+      }
       return {
         outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
         risk: decision.risk,

@@ -8,6 +8,7 @@ import {
   BINARY_KIND_TTS_PCM16,
   type AxElementsData,
   type ComputerCommandsData,
+  type ConfirmRequestData,
   type HostToCompanionMessage,
   type InkDrawData,
   type MediaFrameMetaData,
@@ -295,13 +296,33 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
     targetOs: "macos" | "windows",
     space: "pixels" | "norm1000",
     meta: MediaFrameMetaData,
-    options: { rejectElement?: boolean; safetyGate?: SafetyGate } = {},
+    options: {
+      rejectElement?: boolean;
+      safetyGate?: SafetyGate;
+      beforeApproval?: () => void;
+      beforeInput?: () => void;
+    } = {},
   ) {
     const sent: ComputerCommandsData[] = [];
+    const requests: ConfirmRequestData[] = [];
     const executor = new CompanionExecutor({
+      supportsCompanionConfirm: () => options.beforeApproval !== undefined,
+      onBeforePhysicalInput: options.beforeInput,
       transport: {
         isClientConnected: true,
         sendJson(type, data) {
+          if (type === "confirm.request") {
+            const request = data as unknown as ConfirmRequestData;
+            requests.push(request);
+            queueMicrotask(() => {
+              options.beforeApproval?.();
+              executor.onConfirmResponse({
+                ...request,
+                approved: true,
+                source: "tab",
+              });
+            });
+          }
           if (type === "computer.commands") {
             const batch = data as unknown as ComputerCommandsData;
             sent.push(batch);
@@ -329,7 +350,7 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
     executor.onFrameMeta(meta);
     const run = (line: string, elements: AxElementsData["elements"]) => {
       executor.onAxElements({
-        table_id: "controls",
+        table_id: targetOs === "windows" ? "ax-1" : "controls",
         frame_seq: 1,
         target_pid: 4242,
         target_bundle_id: "com.apple.calculator",
@@ -347,7 +368,7 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
       expect(res.ok).toBe(true);
       return { cmd: sent.at(-1)!.cmds[0]!, landing: res.landing };
     };
-    return { executor, send, run, sent };
+    return { executor, send, run, sent, requests };
   }
 
   const windowsMenu = {
@@ -372,7 +393,7 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
         for (const x of [110, 290]) {
           const result = await send("click " + String(x) + " 295", [control]);
           expect(result.cmd.element).toEqual({
-            table_id: "controls",
+            table_id: "ax-1",
             index: 1,
             preserve_point: true,
           });
@@ -398,16 +419,18 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
     { x: 200, error: "ambiguous_click_target" },
     { x: 290, error: "confirmation_unavailable:" },
   ])(
-    "keeps Windows menu clicks subject to the warning at $x",
+    "preserves the Windows menu warning at $x across retries",
     async ({ x, error }) => {
+      const safetyGate = new SafetyGate();
       const { executor, run, sent } = controlHarness(
         "windows",
         "pixels",
         makeFrameMeta(1),
+        { safetyGate },
       );
       executor.beginTask();
       try {
-        const result = await run("click 290 300", [
+        const elements: AxElementsData["elements"] = [
           windowsMenu,
           {
             n: 2,
@@ -416,9 +439,21 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
             bounds: [x - 8, 290, 16, 20],
             actions: [],
           },
-        ]);
-        expect(result.ok).toBe(false);
-        expect(result.error).toContain(error);
+        ];
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const result = await run("click 290 300", elements);
+          expect(result.ok).toBe(false);
+          expect(result.error).toContain(error);
+        }
+        const bundle = "com.apple.calculator";
+        expect(safetyGate.isElementRiskyInMemory(windowsMenu, bundle)).toBe(
+          x === 290,
+        );
+        if (x === 200) {
+          // Prior risk on the parent cannot hide a different center warning.
+          safetyGate.rememberRiskyElement(windowsMenu, bundle, "earlier");
+          expect((await run("click 290 300", elements)).error).toBe(error);
+        }
         expect(sent).toHaveLength(0);
       } finally {
         await executor.endTask();
@@ -464,7 +499,134 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
         expect(seen).toEqual(expected);
         expect(result.ok).toBe(!risky && !stale);
         if (stale) expect(result.error).toBe("stale_control_target");
+        if (risky) {
+          expect(result.error).toBe("ambiguous_click_target");
+          const retry = await run("click 290 300", [windowsMenu]);
+          expect(retry.error).toBe("ambiguous_click_target");
+          expect(seen).toEqual([...expected, ...expected]);
+        }
         expect(sent).toHaveLength(risky || stale ? 0 : 1);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  function refreshMenu(
+    executor: CompanionExecutor,
+    seq: number,
+    elements: AxElementsData["elements"],
+    overrides: Partial<MediaFrameMetaData> = {},
+  ) {
+    executor.onFrameMeta({
+      ...makeFrameMeta(seq),
+      cursor: { x: 210, y: 230 },
+      capture_ntp_ms: seq * 250,
+      capture_monotonic_ms: seq * 250,
+      ...overrides,
+    });
+    executor.onAxElements({
+      table_id: "ax-" + String(seq),
+      frame_seq: seq,
+      target_pid: 4242,
+      target_bundle_id: "com.apple.calculator",
+      truncated: false,
+      elements: structuredClone(elements),
+    });
+  }
+
+  it.each([
+    { x: 200, outcome: "confirm" },
+    { x: 290, outcome: "confirm" },
+    { x: 290, outcome: "allow" },
+    { x: 290, outcome: "stale" },
+  ])(
+    "validates Windows menu capture ticks during safety, approval and dispatch ($x, $outcome)",
+    async ({ x, outcome }) => {
+      const safetyGate = new SafetyGate({
+        fastDecider: {
+          async decide() {
+            refreshMenu(executor, 2, [
+              outcome === "stale"
+                ? { ...windowsMenu, name: "Other" }
+                : windowsMenu,
+            ]);
+            const risky = outcome !== "allow";
+            return {
+              risk: risky ? 1 : 0,
+              score0to4: risky ? 4 : 0,
+              source: "heuristic",
+              reason: "test",
+            };
+          },
+        },
+      });
+      const { executor, run, sent, requests } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        {
+          safetyGate,
+          beforeApproval: () => refreshMenu(executor, 3, [windowsMenu]),
+          beforeInput: () => refreshMenu(executor, 4, [windowsMenu]),
+        },
+      );
+      executor.beginTask();
+      try {
+        const result = await run("click " + String(x) + " 300", [windowsMenu]);
+        expect(requests).toHaveLength(outcome === "confirm" ? 1 : 0);
+        if (outcome === "stale") {
+          expect(result.error).toBe("stale_control_target");
+          expect(sent).toHaveLength(0);
+          return;
+        }
+        expect(result.ok).toBe(true);
+        expect(sent).toHaveLength(1);
+        const seq = outcome === "confirm" ? 2 : 4;
+        expect(sent[0]!.frame_seq).toBe(seq);
+        const click = sent[0]!.cmds[0]!;
+        expect(click.element?.table_id).toBe("ax-" + String(seq));
+        expect(click.target).toMatchObject({ x, y: 300 });
+        if (outcome === "confirm") {
+          expect(sent[0]!.check_id).toBe(requests[0]!.check_id);
+          expect(click).toEqual(requests[0]!.command);
+        }
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it.each(["element", "warning", "display", "secure", "unpaired"])(
+    "refuses a Windows menu click if the %s context changes before dispatch",
+    async (change) => {
+      const beforeInput = () => {
+        if (change === "unpaired")
+          return executor.onFrameMeta(makeFrameMeta(2));
+        const menu =
+          change === "element"
+            ? { ...windowsMenu, enabled: false }
+            : windowsMenu;
+        const warning = { text: "Delete", bounds: windowsMenu.bounds };
+        refreshMenu(executor, 2, [menu], {
+          ...(change === "warning" ? { visual_labels: [warning] } : {}),
+          ...(change === "display" ? { display_id: 2 } : {}),
+          ...(change === "secure" ? { secure_input: true } : {}),
+        });
+      };
+      const { executor, run, sent } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        { beforeInput },
+      );
+      executor.beginTask();
+      try {
+        const result = await run("click 290 300", [windowsMenu]);
+        expect(result.error).toBe("stale_control_target");
+        expect(sent).toHaveLength(0);
       } finally {
         await executor.endTask();
         executor.dispose();
@@ -545,7 +707,7 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
           bounds: [100, 275, 201, 51],
         },
       ]);
-      expect(cmd.element).toEqual({ table_id: "controls", index: 1 });
+      expect(cmd.element).toEqual({ table_id: "ax-1", index: 1 });
       expect(cmd.target).toMatchObject({ x: 200, y: 300 });
       expect(landing).toEqual([200, 300]);
     } finally {
