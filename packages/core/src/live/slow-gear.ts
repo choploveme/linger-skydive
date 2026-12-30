@@ -52,6 +52,7 @@ import type {
   LiveModel,
   LiveSlowCompletion,
   LiveSlowDecision,
+  SlowGeneration,
 } from "./types.js";
 
 export interface LiveWatchCleanupResult {
@@ -1363,6 +1364,8 @@ export class SlowGear {
   async #callSlowModel(
     signal: AbortSignal,
     preserveFromTurnIndex?: number,
+    onDiagnostic?: SlowGearReflectInput["onDiagnostic"],
+    jsonRepair = false,
   ): Promise<LiveSlowCompletion> {
     if (this.#tokenBudgetGuard) {
       const preCheck = this.#tokenBudgetGuard.checkBudget();
@@ -1396,9 +1399,85 @@ export class SlowGear {
     let usedCompactSlowView =
       slowPayload.omittedImages > 0 || slowPayload.compactedTextTurns > 0;
     this.#metrics?.increment("slowGearCalls");
-    let completion: LiveSlowCompletion;
+    const settle = ({
+      phase,
+      status,
+      usage,
+      elapsedMs,
+      ttftMs,
+      finishReason,
+    }: SlowGeneration) => {
+      onDiagnostic?.("slow.generation", {
+        phase,
+        jsonRepair,
+        status,
+        elapsedMs,
+        ttftMs,
+        // Provider strings may include arbitrary text. Never log the raw field.
+        finish:
+          finishReason === undefined
+            ? undefined
+            : [
+                  "length",
+                  "stop",
+                  "completed",
+                  "max_tokens",
+                  "end_turn",
+                ].includes(finishReason)
+              ? finishReason
+              : "other",
+        inputTokens: usage?.promptTokens,
+        outputTokens: usage?.completionTokens,
+        cachedTokens: usage?.cachedTokens,
+      });
+      if (!usage) return;
+      this.#ledger.recordUsage(usage);
+      if (
+        !usedCompactSlowView &&
+        phase === "primary" &&
+        status === "returned"
+      ) {
+        this.#ledger.recordPromptCalibration(
+          sentLedgerEstimate,
+          sentLedgerEpoch,
+          usage.promptTokens,
+        );
+      }
+      this.#metrics?.recordUsage?.(usage);
+      if (this.#tokenBudgetGuard) {
+        const uncached =
+          Math.max(
+            0,
+            Math.floor(usage.promptTokens || 0) -
+              Math.floor(usage.cachedTokens ?? 0),
+          ) + Math.max(0, Math.floor(usage.completionTokens || 0));
+        const postStatus = this.#tokenBudgetGuard.recordTokens(uncached);
+        if (!postStatus.allowed && !signal.aborted) {
+          throw new TokenBudgetExceededError(postStatus);
+        }
+      }
+    };
+    const call = async () => {
+      let settled = false;
+      const completion = await this.#model.completeSlow(messages, signal, {
+        settleGeneration: (generation) => {
+          settled = true;
+          settle(generation);
+        },
+      });
+      // Simple adapters need not implement per-generation settlement.
+      if (!settled) {
+        settle({
+          phase: "primary",
+          status: signal.aborted ? "aborted" : "returned",
+          elapsedMs: completion.elapsedMs,
+          ...(completion.usage ? { usage: completion.usage } : {}),
+        });
+      }
+      return completion;
+    };
     try {
-      completion = await this.#model.completeSlow(messages, signal);
+      return await call();
     } catch (err) {
       if (
         err instanceof ContextOverflowError &&
@@ -1413,35 +1492,10 @@ export class SlowGear {
         sentLedgerEpoch = this.#ledger.prefixEpoch;
         usedCompactSlowView =
           slowPayload.omittedImages > 0 || slowPayload.compactedTextTurns > 0;
-        completion = await this.#model.completeSlow(messages, signal);
-      } else {
-        throw err;
+        return call();
       }
+      throw err;
     }
-    this.#ledger.recordUsage(completion.usage);
-    if (completion.usage) {
-      if (!usedCompactSlowView) {
-        this.#ledger.recordPromptCalibration(
-          sentLedgerEstimate,
-          sentLedgerEpoch,
-          completion.usage.promptTokens,
-        );
-      }
-      this.#metrics?.recordUsage?.(completion.usage);
-      if (this.#tokenBudgetGuard) {
-        const uncached =
-          Math.max(
-            0,
-            Math.floor(completion.usage.promptTokens || 0) -
-              Math.floor(completion.usage.cachedTokens ?? 0),
-          ) + Math.max(0, Math.floor(completion.usage.completionTokens || 0));
-        const postStatus = this.#tokenBudgetGuard.recordTokens(uncached);
-        if (!postStatus.allowed) {
-          throw new TokenBudgetExceededError(postStatus);
-        }
-      }
-    }
-    return completion;
   }
 
   async #completeAndCommitDecision(
@@ -1449,7 +1503,11 @@ export class SlowGear {
     preserveFromTurnIndex?: number,
   ): Promise<LiveSlowDecision> {
     signal.throwIfAborted();
-    const completion = await this.#callSlowModel(signal, preserveFromTurnIndex);
+    const completion = await this.#callSlowModel(
+      signal,
+      preserveFromTurnIndex,
+      onDiagnostic,
+    );
     await beforeCommit?.();
     // A backend may finish after the user superseded this request. Keep its
     // accounting, but don't commit its reply, launch tools, or run JSON rescue.
@@ -1492,7 +1550,12 @@ export class SlowGear {
       ts: rescueTs,
       tag: "slow_json_rescue",
     });
-    const rescue = await this.#callSlowModel(signal, preserveFromTurnIndex);
+    const rescue = await this.#callSlowModel(
+      signal,
+      preserveFromTurnIndex,
+      onDiagnostic,
+      true,
+    );
     await beforeCommit?.();
     signal.throwIfAborted();
     decision =

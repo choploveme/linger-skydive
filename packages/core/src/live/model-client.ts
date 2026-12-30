@@ -48,6 +48,8 @@ import type {
   LiveLogger,
   LiveModel,
   LiveSlowCompletion,
+  SlowCallOptions,
+  SlowGeneration,
   Usage,
 } from "./types.js";
 
@@ -223,7 +225,7 @@ export interface LiveModelCallMetrics {
   readonly sessionId: string;
 }
 
-export interface LiveModelCallOptions {
+export interface LiveModelCallOptions extends SlowCallOptions {
   readonly priority?: SkydivePriority;
   readonly sessionId?: string;
   readonly maxTokens?: number;
@@ -1771,121 +1773,82 @@ export class LiveModelClient implements LiveModel {
     try {
       while (true) {
         const cfg = this.#endpoints[index]!;
-        callState.startedAt = this.#clock();
-        callState.ttftMs = undefined;
-        callState.usage = undefined;
-        callState.finishReason = undefined;
-        try {
-          let rawContent = "";
-          let rawReasoning = "";
-          for await (const chunk of this.#streamEndpoint(
-            cfg,
-            messages,
-            "slow",
-            signal,
-            undefined,
-            callState,
-          )) {
-            rawContent += chunk.contentDelta;
-            rawReasoning += chunk.reasoningDelta;
-          }
-
-          const { visibleContent, extractedReasoning } =
-            extractThinkTags(rawContent);
-          const combinedReasoning = [rawReasoning.trim(), extractedReasoning]
+        const primary = await this.#collectSlowGeneration(
+          cfg,
+          messages,
+          "primary",
+          signal,
+          callState,
+          options?.settleGeneration,
+        );
+        const origin = callState.startedAt;
+        let finalContent = "";
+        let combinedReasoning = "";
+        if (primary.ok) {
+          const { visibleContent, extractedReasoning } = extractThinkTags(
+            primary.content,
+          );
+          combinedReasoning = [primary.reasoning.trim(), extractedReasoning]
             .filter((s) => s.length > 0)
             .join("\n");
-
-          let finalContent = visibleContent;
+          finalContent = visibleContent;
           if (!hasJsonObject(finalContent) && combinedReasoning.length > 0) {
-            const rescuedFromReasoning =
-              extractDecisionJsonFromReasoning(combinedReasoning);
-            if (rescuedFromReasoning) {
-              finalContent = rescuedFromReasoning;
-            }
+            finalContent =
+              extractDecisionJsonFromReasoning(combinedReasoning) ??
+              finalContent;
           }
-
-          // When Slow reasoning exhausted max_tokens inside `<think>` leaving content
-          // empty, immediately rescue strict JSON with thinking disabled (`enable_thinking: false`, `max_tokens: 512`).
-          if (
-            finalContent.length === 0 &&
-            combinedReasoning.length > 0 &&
-            cfg.transport === "http" &&
-            !signal.aborted
-          ) {
-            const rescued = await this.#rescueSlowJsonWithoutThinking(
-              cfg,
-              messages,
-              combinedReasoning,
-              signal,
-              callState,
-            );
-            if (rescued.length > 0) {
-              finalContent = rescued;
-            }
-          }
-
-          const snap = this.#snapshotCallMetrics(callState);
-          options?.onMetrics?.(snap);
-          return {
-            content: finalContent,
-            ...(combinedReasoning.length > 0
-              ? { reasoning: combinedReasoning }
-              : {}),
-            ...(callState.usage ? { usage: callState.usage } : {}),
-            ...(callState.ttftMs !== undefined
-              ? { ttftMs: callState.ttftMs }
-              : {}),
-            ...(callState.finishReason !== undefined
-              ? { finishReason: callState.finishReason }
-              : {}),
-            elapsedMs: snap.elapsedMs,
-            priority: callState.priority,
-            sessionId: callState.sessionId,
-          };
-        } catch (err: unknown) {
-          if (
-            !signal.aborted &&
-            index + 1 >= this.#endpoints.length &&
-            cfg.transport === "http" &&
-            err instanceof LiveHttpStatusError &&
-            err.status === 502
-          ) {
-            const rescued502 = await this.#rescueSlowJsonWithoutThinking(
-              cfg,
-              messages,
-              "",
-              signal,
-              callState,
-            );
-            if (rescued502.length > 0) {
-              const snap = this.#snapshotCallMetrics(callState);
-              options?.onMetrics?.(snap);
-              return {
-                content: rescued502,
-                ...(callState.usage ? { usage: callState.usage } : {}),
-                ...(callState.ttftMs !== undefined
-                  ? { ttftMs: callState.ttftMs }
-                  : {}),
-                ...(callState.finishReason !== undefined
-                  ? { finishReason: callState.finishReason }
-                  : {}),
-                elapsedMs: snap.elapsedMs,
-                priority: callState.priority,
-                sessionId: callState.sessionId,
-              };
-            }
-          }
+        }
+        const canRescue =
+          !signal.aborted &&
+          cfg.transport === "http" &&
+          (primary.ok
+            ? finalContent.length === 0 && combinedReasoning.length > 0
+            : index + 1 >= this.#endpoints.length &&
+              primary.error instanceof LiveHttpStatusError &&
+              primary.error.status === 502);
+        if (canRescue) {
+          const rescue = await this.#collectSlowGeneration(
+            cfg,
+            this.#slowRescueMessages(messages, combinedReasoning),
+            primary.ok ? "empty_reply" : "gateway_502",
+            signal,
+            callState,
+            options?.settleGeneration,
+          );
+          if (rescue.ok)
+            finalContent = extractThinkTags(rescue.content).visibleContent;
+        }
+        if (!primary.ok && !finalContent) {
           if (
             signal.aborted ||
             index + 1 >= this.#endpoints.length ||
-            !this.#shouldFailover(err)
+            !this.#shouldFailover(primary.error)
           ) {
-            throw err;
+            throw primary.error;
           }
-          this.#activateFallback(index, index + 1, err);
+          this.#activateFallback(index, index + 1, primary.error);
           index += 1;
+          continue;
         }
+        // Caller-visible latency includes the original wait. Usage is always
+        // for one generation, never an aggregate masquerading as context size.
+        if (canRescue && callState.ttftMs !== undefined) {
+          this.#recordCallTtft(
+            callState,
+            callState.ttftMs +
+              Math.max(0, Math.round(callState.startedAt - origin)),
+          );
+        }
+        callState.startedAt = origin;
+        const snap = this.#snapshotCallMetrics(callState);
+        options?.onMetrics?.(snap);
+        return {
+          content: finalContent,
+          ...(combinedReasoning.length > 0
+            ? { reasoning: combinedReasoning }
+            : {}),
+          ...snap,
+        };
       }
     } finally {
       if (isForeground) {
@@ -1899,7 +1862,11 @@ export class LiveModelClient implements LiveModel {
           this.#backgroundActiveCalls - 1,
         );
       }
-      if (!signal.aborted && isForeground && this.#foregroundActiveCalls === 0) {
+      if (
+        !signal.aborted &&
+        isForeground &&
+        this.#foregroundActiveCalls === 0
+      ) {
         this.#vision.turnEnded(callState.sessionId);
       }
     }
@@ -2961,37 +2928,65 @@ export class LiveModelClient implements LiveModel {
     return headers;
   }
 
-  async #rescueSlowJsonWithoutThinking(
+  async #collectSlowGeneration(
     cfg: ResolvedLiveModelConfig,
     messages: readonly ChatMessage[],
-    reasoning: string,
+    phase: SlowGeneration["phase"],
     signal: AbortSignal,
-    callState: CallMetricsState,
-  ): Promise<string> {
+    state: CallMetricsState,
+    settle: SlowCallOptions["settleGeneration"],
+  ): Promise<
+    | { ok: true; content: string; reasoning: string }
+    | { ok: false; error: unknown }
+  > {
+    state.startedAt = this.#clock();
+    state.usage = undefined;
+    state.ttftMs = undefined;
+    state.finishReason = undefined;
+    let content = "";
+    let reasoning = "";
+    let returned = false;
+    const primary = phase === "primary";
+    try {
+      for await (const chunk of this.#streamEndpoint(
+        cfg,
+        messages,
+        primary ? "slow" : "slow_rescue",
+        signal,
+        primary ? undefined : 512,
+        state,
+      )) {
+        content += chunk.contentDelta;
+        if (primary) reasoning += chunk.reasoningDelta;
+      }
+      returned = true;
+      return { ok: true, content, reasoning };
+    } catch (error) {
+      return { ok: false, error };
+    } finally {
+      // Keep policy failures outside transport retry and failover handling.
+      settle?.({
+        phase,
+        status: signal.aborted ? "aborted" : returned ? "returned" : "failed",
+        elapsedMs: Math.max(0, Math.round(this.#clock() - state.startedAt)),
+        ...(state.ttftMs !== undefined ? { ttftMs: state.ttftMs } : {}),
+        ...(state.finishReason !== undefined
+          ? { finishReason: state.finishReason }
+          : {}),
+        ...(state.usage ? { usage: state.usage } : {}),
+      });
+    }
+  }
+
+  #slowRescueMessages(
+    messages: readonly ChatMessage[],
+    reasoning: string,
+  ): ChatMessage[] {
     const excerpt = reasoning.trim().slice(-2000);
     const rescuePrompt = excerpt
       ? `[Completed reasoning excerpt]\n${excerpt}\n\nOutput ONLY the final valid JSON object with exact keys: goal_met, keep_running, next_plan, user_reply.`
       : "Output ONLY the final valid JSON object with exact keys: goal_met, keep_running, next_plan, user_reply (keep next_plan concise, max 1-2 sentences).";
-    const rescueMessages: ChatMessage[] = [
-      ...messages,
-      { role: "user", content: rescuePrompt },
-    ];
-    try {
-      let content = "";
-      for await (const chunk of this.#streamEndpoint(
-        cfg,
-        rescueMessages,
-        "slow_rescue",
-        signal,
-        512,
-        callState,
-      )) {
-        content += chunk.contentDelta;
-      }
-      return extractThinkTags(content).visibleContent;
-    } catch {
-      return "";
-    }
+    return [...messages, { role: "user", content: rescuePrompt }];
   }
 
   #endpointKey(cfg: ResolvedLiveModelConfig): string {

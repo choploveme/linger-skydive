@@ -225,6 +225,21 @@ export interface Usage {
   cachedTokens?: number;
 }
 
+/** One Slow generation. HTTP compatibility negotiation stays within the same generation. */
+export interface SlowGeneration {
+  readonly phase: "primary" | "empty_reply" | "gateway_502";
+  readonly status: "returned" | "failed" | "aborted";
+  readonly elapsedMs: number;
+  readonly ttftMs?: number;
+  readonly finishReason?: string;
+  readonly usage?: Usage;
+}
+
+export interface SlowCallOptions {
+  /** Settle each generation once, before any recovery request. May throw to enforce a budget. */
+  readonly settleGeneration?: (generation: SlowGeneration) => void;
+}
+
 export interface LiveSlowCompletion {
   content: string;
   reasoning?: string;
@@ -242,7 +257,11 @@ export interface LiveModel {
   /** Optional zero-copy check whether `jpeg` already completed background pre-encoding for `sessionId`. */
   isVisionFramePreencoded?(sessionId: string, jpeg: Uint8Array): boolean;
   streamFast(m: ChatMessage[], s: AbortSignal): AsyncIterable<string>;
-  completeSlow(m: ChatMessage[], s: AbortSignal): Promise<LiveSlowCompletion>;
+  completeSlow(
+    m: ChatMessage[],
+    s: AbortSignal,
+    options?: SlowCallOptions,
+  ): Promise<LiveSlowCompletion>;
   prefill(m: ChatMessage[], s: AbortSignal): Promise<void>;
   detectMaxModelLen(): Promise<number | undefined>;
   readonly lastTtftMs?: number;
