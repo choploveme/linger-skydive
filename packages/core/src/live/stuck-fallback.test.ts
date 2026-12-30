@@ -23,6 +23,7 @@ import {
   type HostToCompanionMessage,
 } from "../protocol/types.js";
 import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
+import { buildVoiceTurnSummaryPayload } from "../voice/realtime-provider.js";
 import { LiveSkydiveHost } from "./host.js";
 import { LiveLoop } from "./loop.js";
 import { LIVE_PARAMS } from "./params.js";
@@ -96,7 +97,10 @@ function makeSmallEditJpeg(
     rgba[i * 4 + 3] = 255;
   }
   const px = 8 + ((patchIndex * 16) % Math.max(16, width - 24));
-  const py = 6 + (Math.floor((patchIndex * 16) / Math.max(16, width - 24)) * 12) % Math.max(12, height - 18);
+  const py =
+    6 +
+    ((Math.floor((patchIndex * 16) / Math.max(16, width - 24)) * 12) %
+      Math.max(12, height - 18));
   for (let y = py; y < Math.min(height, py + 10); y += 1) {
     for (let x = px; x < Math.min(width, px + 12); x += 1) {
       const idx = (y * width + x) * 4;
@@ -1400,17 +1404,33 @@ describe("Long-horizon progress-renewed loop & stuck-triggered fallback (WHI-202
 
     // 6. Disconnected bridge does not attempt delegation
     delegatedEvents.length = 0;
-    const disconnectedHost = await makeHostWithMode({
-      mode: "drive",
-      bridgeReady: false,
-    });
-    try {
-      const res = await disconnectedHost.runTurn("Export the note");
-      expect(res.ok).toBe(false);
-      expect(res.status).toBe("stuck");
-      expect(delegatedEvents).toHaveLength(0);
-    } finally {
-      await disconnectedHost.stop();
+    const stalledAction = 'click 80 45\ndone "Exported."';
+    for (const stopAtExit of [false, true]) {
+      const disconnectedHost = await makeHostWithMode({
+        mode: "drive",
+        bridgeReady: false,
+        fastAction: stalledAction,
+      });
+      if (stopAtExit) {
+        disconnectedHost.loop.on((event) => {
+          if (event.type === "task.completed" && event.status === "stuck")
+            disconnectedHost.stopSession("user_stop");
+        });
+      }
+      try {
+        const res = await disconnectedHost.runTurn("Export the note");
+        expect(res.ok).toBe(false);
+        expect(res.status).toBe(stopAtExit ? "cancelled" : "stuck");
+        expect(res.records.some((r) => r.command.text === "Exported.")).toBe(
+          true,
+        );
+        expect(res.supersededDone).toBe(true);
+        expect(disconnectedHost.history()[0]?.summary).toBeUndefined();
+        expect(buildVoiceTurnSummaryPayload(res).answer).toBeUndefined();
+        expect(delegatedEvents).toHaveLength(0);
+      } finally {
+        await disconnectedHost.stop();
+      }
     }
 
     // 7. Browser stateless URL (only scroll, zero form mutations) -> tier: "browser"
@@ -1484,6 +1504,7 @@ describe("Long-horizon progress-renewed loop & stuck-triggered fallback (WHI-202
     // 10. Global Brake firing while delegation is in-flight cancels cleanly
     delegatedEvents.length = 0;
     const brakeHost = await makeHostWithMode({
+      fastAction: stalledAction,
       mode: "drive",
       bridgeHook: async (_evt, hostRef) => {
         hostRef.stopSession("user_stop", { globalBrakeReason: "user_stop" });
@@ -1494,6 +1515,9 @@ describe("Long-horizon progress-renewed loop & stuck-triggered fallback (WHI-202
       expect(res.ok).toBe(false);
       expect(res.status).toBe("cancelled");
       expect(res.cancelledReason).toBe("user_stop");
+      expect(res.supersededDone).toBe(true);
+      expect(brakeHost.history()[0]?.summary).toBeUndefined();
+      expect(buildVoiceTurnSummaryPayload(res).answer).toBeUndefined();
     } finally {
       await brakeHost.stop();
     }

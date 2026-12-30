@@ -262,12 +262,21 @@ interface ActiveTurnCollector {
   lastFrontmostApp?: string;
   lastFrontmostBundleId?: string;
   doneSummary?: string;
+  supersededDone?: boolean;
   firstActionMs?: number;
   ttftMs?: number;
   promptTokens: number;
   cachedTokens: number;
   completionTokens: number;
   usageReported: boolean;
+}
+
+// A Fast completion remains provisional until the turn succeeds. Keep the
+// audit trail, but do not recover a rejected summary from it for speech.
+function withdrawDone(collector: ActiveTurnCollector): void {
+  if (collector.doneSummary === undefined) return;
+  delete collector.doneSummary;
+  collector.supersededDone = true;
 }
 
 const HUMAN_VERIFICATION_OR_CAPTCHA_RE =
@@ -6076,6 +6085,22 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#backgroundDelegationBridge !== undefined &&
         (this.#isBackgroundDelegationReady?.() ?? true);
 
+      const stoppedAfterStall = () => {
+        withdrawDone(collector);
+        if (memoryTurn && this.#memory) {
+          this.#memory.endTurn(memoryTurn, "stopped");
+        }
+        return {
+          turnId,
+          ok: false,
+          status: "cancelled" as const,
+          cancelledReason: "user_stop",
+          ...(collector.supersededDone ? { supersededDone: true } : {}),
+          records: collector.records,
+          parseErrors: collector.parseErrors,
+        };
+      };
+
       if (canAttemptStuckFallback) {
         const sanitized = buildSanitizedHandoffReceipts(
           collector.actionReceipts,
@@ -6114,16 +6139,8 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#progress.clear();
         }
         if (this.#stopEpoch !== stopEpochAtStart || this.#retiring) {
-          if (memoryTurn && this.#memory) {
-            this.#memory.endTurn(memoryTurn, "stopped", collector.doneSummary);
-          }
           return {
-            turnId,
-            ok: false,
-            status: "cancelled",
-            cancelledReason: "user_stop",
-            records: collector.records,
-            parseErrors: collector.parseErrors,
+            ...stoppedAfterStall(),
             telemetry: {
               turnsUsed: Math.max(1, completedEvent.steps),
               ...(completedEvent.ttftMs !== undefined
@@ -6289,17 +6306,7 @@ export class LiveSkydiveHost extends EventEmitter {
         if (this.#queuedVoice?.taskId === turnId) {
           this.#queuedVoice = undefined;
         }
-        if (memoryTurn && this.#memory) {
-          this.#memory.endTurn(memoryTurn, "stopped", collector.doneSummary);
-        }
-        return {
-          turnId,
-          ok: false,
-          status: "cancelled",
-          cancelledReason: "user_stop",
-          records: collector.records,
-          parseErrors: collector.parseErrors,
-        };
+        return stoppedAfterStall();
       }
 
       let lastBlockedIndex = -1;
@@ -6337,12 +6344,7 @@ export class LiveSkydiveHost extends EventEmitter {
         completedEvent.status === "superseded"
           ? (completedEvent.reason ?? completedEvent.status)
           : undefined;
-      // A done command can arrive before review. Preserve the audit record
-      // and delivered speech, but never publish an interrupted claim.
-      const supersededDone =
-        (cancelledReason !== undefined || completedEvent.status === "failed") &&
-        collector.doneSummary !== undefined;
-      if (supersededDone) delete collector.doneSummary;
+      if (!ok) withdrawDone(collector);
       const humanVerificationPaused =
         completedEvent.status === "stuck" &&
         collector.sawHumanVerificationChallenge &&
@@ -6470,7 +6472,7 @@ export class LiveSkydiveHost extends EventEmitter {
         turnId,
         ok,
         status: effectiveStatus,
-        ...(supersededDone ? { supersededDone: true } : {}),
+        ...(collector.supersededDone ? { supersededDone: true } : {}),
         ...(collector.doneSummary !== undefined
           ? { doneSummary: collector.doneSummary }
           : {}),
@@ -6599,6 +6601,7 @@ export class LiveSkydiveHost extends EventEmitter {
         case "slow_decision": {
           const col = this.#activeCollectors.get(event.taskId);
           if (col) {
+            if (!event.decision.taskCompleted) withdrawDone(col);
             const reply = event.decision.userReply?.trim();
             const combined = `${event.decision.nextActionPlan ?? ""} ${reply ?? ""}`;
             const mentionsChallenge =
@@ -6626,6 +6629,7 @@ export class LiveSkydiveHost extends EventEmitter {
                 ? event.command.args.summary
                 : "Done";
             col.doneSummary = summary;
+            delete col.supersededDone;
             col.records.push({
               cmdId: randomUUID(),
               command: mapLiveCommandToParsed(event.command),

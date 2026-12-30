@@ -1216,6 +1216,8 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
     ["takeover", "cancelled", "nack:user_takeover"],
     ["new request", "superseded", "superseded_by_voice"],
     ["review error", "failed", undefined],
+    ["review pause", "paused", undefined],
+    ["step limit", "max_steps", undefined],
     ["an earlier reply", "cancelled", "user_stop"],
   ] as const)(
     "does not publish an interrupted completion after %s",
@@ -1235,6 +1237,17 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
             yield 'done "All rows are selected."\n';
           },
           async completeSlow() {
+            if (scenario === "review pause" || scenario === "step limit") {
+              return {
+                content: JSON.stringify({
+                  goal_met: false,
+                  keep_running: scenario === "step limit",
+                  next_plan: "Inspect the selection",
+                  user_reply: "",
+                }),
+                elapsedMs: 1,
+              };
+            }
             if (scenario === "review error") throw new Error("review failed");
             if (scenario === "new request")
               host.loop.supersedeActive("superseded_by_voice");
@@ -1255,7 +1268,9 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
       });
       try {
         await host.start();
-        const result = await host.runTurn("Check the title and selection.");
+        const result = await host.runTurn("Check the title and selection.", {
+          maxTurns: 1,
+        });
         expect(result.status).toBe(status);
         expect(result.cancelledReason).toBe(reason);
         expect(result.ok).toBe(false);
@@ -1270,6 +1285,70 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
         const feedback = buildVoiceTurnSummaryPayload(result);
         expect(feedback.done_summary).toBeUndefined();
         expect(feedback.answer).toBe(answer);
+        // Older callers may supply only the failed result and raw records.
+        const raw = { ...result, supersededDone: false };
+        expect(buildVoiceTurnSummaryPayload(raw).answer).toBe(answer);
+        if (!answer) {
+          expect(
+            buildVoiceTurnSummaryPayload({ ...raw, doneSummary: "Stopped." })
+              .answer,
+          ).toBe("Stopped.");
+        }
+      } finally {
+        await host.stop();
+      }
+    },
+  );
+
+  it.each(["escalate", "new done"])(
+    "keeps a rejected Fast summary out of a later successful turn (%s)",
+    async (finalStep) => {
+      const { hostTransport } = createInMemoryCompanionTransportPair();
+      let reviewed = false;
+      const host = new LiveSkydiveHost({
+        transport: hostTransport,
+        dbPath: ":memory:",
+        enableLocalScreenCaptureFallback: false,
+        settings: { mode: "drive", spokenRepliesEnabled: false },
+        params: { reflectMode: "always" },
+        liveModel: {
+          async *streamFast() {
+            if (!reviewed) yield 'done "All rows are selected."\n';
+            else if (finalStep === "new done")
+              yield 'done "Only the header is selected."\n';
+            else yield 'escalate "Verify the selection"\n';
+          },
+          async completeSlow() {
+            const content = JSON.stringify({
+              goal_met: reviewed,
+              keep_running: !reviewed,
+              next_plan: reviewed ? "" : "Inspect the selection",
+              user_reply: "",
+            });
+            reviewed = true;
+            return { content, elapsedMs: 1 };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 8192;
+          },
+        },
+      });
+      try {
+        await host.start();
+        const result = await host.runTurn("Check the selection.", {
+          maxTurns: 2,
+        });
+        expect(result.ok).toBe(true);
+        const expected =
+          finalStep === "new done" ? "Only the header is selected." : undefined;
+        expect(result.doneSummary).toBe(expected);
+        expect(Boolean(result.supersededDone)).toBe(!expected);
+        expect(host.history()[0]?.summary).toBe(expected);
+        expect(host.history()[0]?.replies).not.toContain(
+          "All rows are selected.",
+        );
+        expect(buildVoiceTurnSummaryPayload(result).answer).toBe(expected);
       } finally {
         await host.stop();
       }

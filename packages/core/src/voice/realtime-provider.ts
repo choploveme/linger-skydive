@@ -177,11 +177,11 @@ export function buildVoiceTurnSummaryPayload(
     if (command.verb === "done") lastDone = text;
     else replies.add(text);
   }
-  // Do not resurrect an interrupted claim from its raw command record.
+  // Explicit host notices survive a failure. Raw completions require success.
   const extractedAnswer =
     [...replies].join("\n") ||
     trimmedDone ||
-    (result.supersededDone ? undefined : lastDone);
+    (effectiveOk && !result.supersededDone ? lastDone : undefined);
 
   const pendingConfirm: SummarizedVoicePendingConfirm | undefined =
     awaitingConfirm && unexecutedConfirm
