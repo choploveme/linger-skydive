@@ -3,6 +3,20 @@ use crate::app_match::SystemApp;
 use skydive_proto::{OpenEvidence, Result};
 use std::time::{Duration, Instant};
 
+pub fn can_retry_on_page(reason: &str) -> bool {
+    matches!(
+        reason,
+        "stale_context"
+            | "stale_display_frame"
+            | "stale_lease_epoch"
+            | "stale_target"
+            | "outside_window"
+            | "unknown_element_ref"
+            | "element_not_found"
+            | "ax_action_failed"
+    ) || reason.starts_with("stale_target:")
+}
+
 pub enum ExpectedApp {
     Activated(u32),
     Executable(String),
@@ -315,6 +329,28 @@ mod tests {
         assert_eq!(unique_top_document([nested]), None);
         assert_eq!(unique_top_document([page, Some(("second", true))]), None);
         assert_eq!(unique_top_document([page, None]), None);
+    }
+
+    #[test]
+    fn retry_keeps_document_checks_only_for_pre_dispatch_rejections() {
+        for reason in [
+            "stale_context",
+            "stale_display_frame",
+            "stale_lease_epoch",
+            "unknown_element_ref",
+            "stale_target:button",
+        ] {
+            assert!(can_retry_on_page(reason));
+        }
+        for reason in [
+            "effect_unknown",
+            "privacy_suppressed",
+            "escape_killswitch",
+            "user_takeover",
+            "release_unverified",
+        ] {
+            assert!(!can_retry_on_page(reason));
+        }
     }
 
     #[test]

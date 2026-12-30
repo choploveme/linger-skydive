@@ -2261,12 +2261,17 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       expect(host.composition.capturePid).toBe(404);
       expect(host.frameRing.latestComplete()?.seq).toBe(4);
       send(6, 10, 180, true);
-      send(7, 10, 190);
+
       expect(await host.captureSnapshot({ waitMs: 0 })).toEqual({
         ok: false,
         error: "privacy_suppressed",
       });
-      send(8, 10, 200);
+      send(7, 10, 200);
+      expect(await host.captureSnapshot({ waitMs: 0 })).toEqual({
+        ok: false,
+        error: "privacy_suppressed",
+      });
+      send(8, 10, 201);
       expect(host.frameStore.latest()?.companionSeq).toBe(8);
       expect(host.executor.latestFrameMeta?.seq).toBe(8);
       expect(host.composition.capturePid).toBe(408);
@@ -2287,7 +2292,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
         error: "privacy_suppressed",
       });
       expect(host.executor.latestFrameMeta?.seq).toBe(8);
-      send(11, 10, 201);
+      send(11, 10, 202);
       expect(host.frameStore.latest()?.companionSeq).toBe(11);
     } finally {
       await host.stop("shutdown");

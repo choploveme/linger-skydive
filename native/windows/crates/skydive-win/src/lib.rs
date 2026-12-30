@@ -601,12 +601,6 @@ mod win_platform {
             cancel: &Cancel,
         ) -> Result<Option<OpenEvidence>> {
             self.check_input()?;
-            if !matches!(
-                item["verb"].as_str(),
-                Some("move" | "wait" | "scroll" | "inspect")
-            ) {
-                self.active_page = None;
-            }
             if self.restricted.is_some() && !input::allowed_in_window(item) {
                 return Err("window_restricted");
             }
@@ -629,6 +623,14 @@ mod win_platform {
                 self.restricted.is_none(),
                 self.pointer_speed_mode,
             );
+            if result.is_ok()
+                && !matches!(
+                    item["verb"].as_str(),
+                    Some("move" | "wait" | "scroll" | "inspect")
+                )
+            {
+                self.active_page = None;
+            }
             if let Ok(Some(opened)) = result {
                 // A frame already queued by WGC can predate the navigation
                 // even when the browser reuses the same foreground HWND.
@@ -641,7 +643,7 @@ mod win_platform {
                     self.hooks.cancel_return_position();
                     let _ = self.set_driving(false);
                 }
-                self.release_checked()?;
+                self.release_after_error(reason)?;
                 return Err(reason);
             }
             Ok(None)
@@ -660,6 +662,14 @@ mod win_platform {
             self.pending_open = None;
             self.held.clear();
             self.recent = table::Recent::default();
+        }
+        fn release_after_error(&mut self, reason: &str) -> Result<()> {
+            let page = self.active_page.take();
+            self.release_checked()?;
+            if open_check::can_retry_on_page(reason) {
+                self.active_page = page;
+            }
+            Ok(())
         }
         fn release_checked(&mut self) -> Result<()> {
             self.release();

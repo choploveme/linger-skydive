@@ -16,9 +16,17 @@ pub enum Inbound {
 
 // Captures and command receipts must share a clock. Wall time is only
 // for wire timestamps and can jump during a session.
+static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn monotonic_at(instant: Instant) -> f64 {
+    instant
+        .saturating_duration_since(*ORIGIN.get_or_init(Instant::now))
+        .as_secs_f64()
+        * 1000.0
+}
+
 pub fn monotonic_ms() -> f64 {
-    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+    monotonic_at(Instant::now())
 }
 
 #[cfg(test)]
@@ -52,14 +60,9 @@ fn take_runtime_capture_stamp() -> Option<(bool, Instant)> {
 fn compute_capture_monotonic_ms(
     fallback_mono_ms: f64,
     stamp: Option<(bool, Instant)>,
-    now_mono_ms: f64,
-    now_instant: Instant,
 ) -> (f64, bool) {
     if let Some((is_fresh, captured_at)) = stamp {
-        let age_ms = now_instant
-            .checked_duration_since(captured_at)
-            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-        ((now_mono_ms - age_ms).max(0.0), is_fresh)
+        (monotonic_at(captured_at), is_fresh)
     } else {
         (fallback_mono_ms, true)
     }
@@ -1042,13 +1045,13 @@ impl Session {
         if !self.can_capture() {
             return Ok(None);
         }
-        let (capture_mono_ms, frame_is_fresh) = compute_capture_monotonic_ms(
-            capture_started,
-            capture_stamp,
-            monotonic_ms(),
-            Instant::now(),
-        );
+        let (capture_mono_ms, frame_is_fresh) =
+            compute_capture_monotonic_ms(capture_started, capture_stamp);
         self.safe(&f)?;
+        if !frame_is_fresh && request.is_null() && opened.is_none() {
+            // No new pixels on this periodic tick. Keep the last full frame.
+            return Ok(None);
+        }
         if opened.is_some_and(|(proof, _)| {
             !frame_is_fresh
                 || !request["rect"].is_null()
@@ -1997,8 +2000,10 @@ pub fn run(
                                 "open_window_id": proof.window_id.to_string(),
                             });
                         }
-                        if result.is_err() && b.release_checked().is_err() {
-                            result = Err("release_unverified");
+                        if let Err(reason) = result {
+                            if b.release_after_error(reason).is_err() {
+                                result = Err("release_unverified");
+                            }
                         }
                         if let Err(reason) = result {
                             if matches!(reason, "user_takeover" | "escape_killswitch") && s.driving
@@ -2663,8 +2668,17 @@ mod tests {
             out: &mut out,
             seq: 0,
         };
-        TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((false, Instant::now()))));
+        let instant = Instant::now();
+        TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((false, instant))));
         session.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        assert_eq!(
+            session.seq, 0,
+            "an unsolicited cached tick must not replace the active window"
+        );
+        TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((false, instant))));
+        session
+            .observe(&mut backend, &mut w, &json!({"request_id":"cached"}))
+            .unwrap();
         session
             .observe(&mut backend, &mut w, &json!({"rect":[0,0,640,360]}))
             .unwrap();
@@ -4359,29 +4373,17 @@ mod tests {
 
     #[test]
     fn compute_capture_monotonic_ms_preserves_stale_cached_timestamp() {
-        let now_inst = Instant::now();
-        let now_ms = 2_000.0;
-        let fallback = 1_990.0;
-
-        // No stamp -> falls back to capture_started, treated as fresh
+        let fallback = monotonic_ms();
+        let captured = Instant::now();
         assert_eq!(
-            compute_capture_monotonic_ms(fallback, None, now_ms, now_inst),
+            compute_capture_monotonic_ms(fallback, None),
             (fallback, true)
         );
-
-        // Stale cached frame captured 450 ms earlier -> preserves ~1_550.0 ms and is_fresh=false
-        let stale_inst = now_inst - Duration::from_millis(450);
-        let (ts, is_fresh) =
-            compute_capture_monotonic_ms(fallback, Some((false, stale_inst)), now_ms, now_inst);
-        assert!(!is_fresh);
-        assert!((ts - 1_550.0).abs() < 0.01, "expected ~1550ms, got {ts}");
-
-        // Fresh frame captured 2 ms earlier -> ~1_998.0 ms and is_fresh=true
-        let fresh_inst = now_inst - Duration::from_millis(2);
-        let (ts2, is_fresh2) =
-            compute_capture_monotonic_ms(fallback, Some((true, fresh_inst)), now_ms, now_inst);
-        assert!(is_fresh2);
-        assert!((ts2 - 1_998.0).abs() < 0.01, "expected ~1998ms, got {ts2}");
+        let fresh = compute_capture_monotonic_ms(fallback, Some((true, captured)));
+        assert!(fresh.1 && fresh.0 >= fallback);
+        let cached = compute_capture_monotonic_ms(monotonic_ms(), Some((false, captured)));
+        assert_eq!(cached, (fresh.0, false));
+        assert!(monotonic_ms() >= fresh.0);
     }
 
     #[cfg(windows)]
@@ -4416,7 +4418,8 @@ mod tests {
 
             // 2. Stale cached fallback (is_fresh=false, captured 80ms earlier): preserves older timestamp and omits vision_shm
             TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((false, stale_inst))));
-            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+            s.observe(&mut backend, &mut w, &json!({"request_id":"inspect"}))
+                .unwrap();
         }
 
         let msgs = parse_wire_messages(&wire_buf);

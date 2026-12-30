@@ -99,6 +99,19 @@ extension ComputerCommandsPayload {
         } == true
     }
 
+    // A rejected command has not consumed its launch. The refreshed
+    // frame must still verify the original document before a retry.
+    func consumesPage(_ outcome: CommandExecutionOutcome) -> Bool {
+        if outcome.code == .effectUnknown || outcome.code == .cancelled { return true }
+        guard mode == .drive, outcome.ok, outcome.status == .succeeded else { return false }
+        func consumes(_ command: ComputerCommand) -> Bool {
+            !["move", "wait", "sleep", "scroll", "inspect"].contains(command.verb)
+        }
+        return cmds.contains(where: consumes) || streamUpdates?.contains {
+            $0.op == .ready && ($0.commandType == "type" || $0.command.map(consumes) == true)
+        } == true
+    }
+
     var needsPostActionFrame: Bool {
         guard !isCleanupOnly, mode == .drive || mode == .background else { return false }
         func acts(_ command: ComputerCommand) -> Bool {
@@ -2610,9 +2623,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let started = SkydiveProtocolConstants.monotonicNowMs()
             let effectiveLeaseEpoch = payload.leaseEpoch
             let (modeStillAllowed, leaseFailure, nowDisabled) = self.stateLock.withLock {
-                if payload.cmds.contains(where: { !["move", "wait", "sleep", "scroll", "inspect"].contains($0.verb) }) {
-                    self.activePage = nil
-                }
                 self.activeCommandId = payload.cmdId
                 self.activeCommandCorrelationId = correlationId
                 self.activeCommandLeaseEpoch = effectiveLeaseEpoch
@@ -2707,6 +2717,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                    self.modifierTracker.snapshotHeld().isEmpty {
                     self.inputTap.returnPointerAfterAction()
                 }
+            }
+            if payload.consumesPage(outcome) {
+                self.stateLock.withLock { self.activePage = nil }
             }
             // Keep monitoring while the planner waits for a receipt, a new
             // frame or the next model chunk after physical HID actuation has begun.

@@ -104,6 +104,11 @@ pub trait Backend: Sized {
         cancel: &Cancel,
     ) -> Result<Option<OpenEvidence>>;
     fn release(&mut self);
+    /// Release input even on a pre-dispatch rejection. A retry still needs
+    /// a fresh document check against the original launch.
+    fn release_after_error(&mut self, _reason: &str) -> Result<()> {
+        self.release_checked()
+    }
     fn release_checked(&mut self) -> Result<()> {
         self.release();
         Ok(())

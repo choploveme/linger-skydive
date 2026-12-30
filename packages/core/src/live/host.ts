@@ -8361,16 +8361,20 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
-  #isStaleCapture(meta: MediaFrameMetaData): boolean {
+  #isStaleCapture(meta: MediaFrameMetaData, completing = false): boolean {
     // The previous JPEG may still be in flight or cleared for privacy.
+    const latest = this.#executor.latestFrameMeta;
+    // Only the JPEG of the already admitted metadata may share its timestamp.
     const previousCapture = Math.max(
       this.#frameStore.latest()?.captureMonotonicMs ?? -Infinity,
-      this.#executor.latestFrameMeta?.capture_monotonic_ms ?? -Infinity,
+      completing && latest?.seq === meta.seq
+        ? -Infinity
+        : (latest?.capture_monotonic_ms ?? -Infinity),
     );
     return (
       meta.seq <= this.#lastIngestedCompanionSeq ||
       (meta.capture_monotonic_ms !== undefined &&
-        meta.capture_monotonic_ms < previousCapture)
+        meta.capture_monotonic_ms <= previousCapture)
     );
   }
 
@@ -8381,7 +8385,7 @@ export class LiveSkydiveHost extends EventEmitter {
       return;
     }
     // JPEG and metadata may arrive separately. Recheck at completion.
-    if (this.#isStaleCapture(completed.meta)) return;
+    if (this.#isStaleCapture(completed.meta, true)) return;
     this.#lastIngestedCompanionSeq = completed.seq;
     if (this.#capturePowerState === "active") {
       this.#needsPostWakeInspect = false;

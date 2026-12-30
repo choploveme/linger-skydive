@@ -178,6 +178,19 @@ final class OpenArrivalTests: XCTestCase {
         XCTAssertFalse(target.verifyDocument { _ in nil })
     }
 
+    func testRejectedClickDoesNotConsumePageBeforeRetry() {
+        let click = ComputerCommandsPayload(cmdId: "click", mode: .drive, frameSeq: 10, frameGen: 1,
+            cmds: [.init(line: "click", verb: "click", args: [])])
+        for reason in ["stale_context", "stale_display_frame", "stale_lease_epoch", "unknown_element_ref"] {
+            XCTAssertFalse(click.consumesPage(.init(ok: false, error: reason, status: .skipped)))
+        }
+        XCTAssertTrue(click.consumesPage(.init(ok: true)))
+        XCTAssertTrue(click.consumesPage(.init(ok: false, code: .effectUnknown)))
+        let move = ComputerCommandsPayload(cmdId: "move", mode: .drive, frameSeq: 10, frameGen: 1,
+            cmds: [.init(line: "move", verb: "move", args: [])])
+        XCTAssertFalse(move.consumesPage(.init(ok: true)))
+    }
+
     func testURLRequiresTheSameHandlerAndExactActivePageWithoutEchoingIt() throws {
         let browser = WorkspaceOpenReceipt(application: "handler", pid: 42, bundleID: "browser")
         func verify(_ address: String?, bundle: String = "browser", window: UInt32? = 56) -> WorkspaceOpenVerification? {
