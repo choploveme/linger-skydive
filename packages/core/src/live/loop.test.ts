@@ -393,22 +393,29 @@ describe("Slow plan handoff", () => {
           : scenario === "mixed"
             ? [followUp, rejected].join("\n")
             : rejected;
-      const decision = (text: string): LiveSlowCompletion => ({
-        content: JSON.stringify({
-          goal_met: false,
-          keep_running: !paused,
-          next_plan: text,
-          user_reply: "",
-          progress_made: true,
-          stuck: false,
-        }),
+      const decision = (text: string, pretty = false): LiveSlowCompletion => ({
+        content: JSON.stringify(
+          {
+            goal_met: false,
+            keep_running: !paused,
+            next_plan: text,
+            user_reply: "",
+            progress_made: true,
+            stuck: false,
+          },
+          null,
+          pretty ? 2 : undefined,
+        ),
         elapsedMs: 1,
       });
       model.enqueueFast(
         ['escalate "check the report"\n'],
         [followUp + '\ndone "asked"\n'],
       );
-      if (executed) model.enqueueSlow(decision(initial));
+      // A committed, unchanged proposal must keep its original wire text.
+      const tool = decision(initial, true);
+      const proposal = decision(plan, scenario === "accepted");
+      if (executed) model.enqueueSlow(tool);
       if (scenario === "rescued")
         model.enqueueSlow({ content: "Please reformat.", elapsedMs: 1 });
       if (scenario === "fallback") {
@@ -418,7 +425,7 @@ describe("Slow plan handoff", () => {
           elapsedMs: 1,
         });
       } else {
-        model.enqueueSlow(decision(plan));
+        model.enqueueSlow(proposal);
       }
       const parsed: unknown[] = [];
       loop.onDiagnostic((event, data) => {
@@ -436,22 +443,31 @@ describe("Slow plan handoff", () => {
         );
         if (executed) {
           expect(model.slowRequests[1]?.map(extractMessageText)).toContain(
-            decision(initial).content,
+            tool.content,
           );
         }
+        const adopted = sanitizeSlowPlanForFastGear(plan);
+        const expected =
+          scenario === "accepted"
+            ? proposal.content
+            : decision(adopted).content;
         if (paused) {
           expect(result.status).toBe("paused");
         } else {
           const sent = model.fastRequests[1]!.map(extractMessageText);
           expect(sent.join("\n")).not.toContain(rejected);
-          const adopted = sanitizeSlowPlanForFastGear(plan);
-          expect(sent.at(-2)).toBe(decision(adopted).content);
+          expect(sent.at(-2)).toBe(expected);
           expect(sent.at(-1)).toContain("Follow Arbiter next_plan: " + adopted);
         }
-        expect(JSON.stringify(loop.ledger.messages())).not.toContain(rejected);
-        expect(
-          JSON.stringify(loop.history.recall("recall_history last 5m")),
-        ).not.toContain(rejected);
+        const messages = loop.ledger.messages().map(extractMessageText);
+        expect(messages).toContain(expected);
+        expect(messages.join("\n")).not.toContain(rejected);
+        const recall = loop.history.recall("recall_history last 5m");
+        const plans = recall.entries.flatMap(({ details }) =>
+          details.kind === "arbiter_decision" ? [details.summary] : [],
+        );
+        expect(plans).toEqual(executed ? [initial, adopted] : [adopted]);
+        expect(JSON.stringify(recall)).not.toContain(rejected);
       } finally {
         await loop.close();
       }
