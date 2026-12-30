@@ -264,8 +264,11 @@ function isExplicitWebUrl(value: unknown): boolean {
   const url = value.trim();
   if (!/^https?:\/\/[^/?#]/i.test(url) || /[\s\p{Cc}\\]/u.test(url))
     return false;
-  const parsed = URL.parse(url);
-  return Boolean(parsed?.hostname);
+  try {
+    return Boolean(new URL(url).hostname);
+  } catch {
+    return false;
+  }
 }
 
 function isProtectedMacOpenTarget(rawName: string): boolean {

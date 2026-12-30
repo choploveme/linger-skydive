@@ -30,8 +30,10 @@ vi.mock("node:child_process", async (importOriginal) => ({
 
 function webReceipt(batch: ComputerCommandsData) {
   const target = String(batch.cmds[0]?.args[0] ?? "");
-  const url = URL.parse(target);
-  const ok = /^https?:\/\//i.test(target) && !!url?.hostname;
+  const ok =
+    /^https?:\/\//i.test(target) &&
+    URL.canParse(target) &&
+    Boolean(new URL(target).hostname);
   return {
     cmd_id: batch.cmd_id,
     ok,
@@ -100,6 +102,7 @@ describe("open_url dispatch", () => {
         "https:example.org",
         "http:///path",
         "https://",
+        "http://example.org:invalid",
         "https://example.org/a b",
       ]) {
         const { result, sent } = await openTarget(target, os, direct);
