@@ -393,7 +393,9 @@ unsafe fn identity(window: usize, el: &IUIAutomationElement) -> Result<String> {
 #[allow(non_upper_case_globals)]
 fn role(id: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
     Some(match id {
-        UIA_ButtonControlTypeId | UIA_SplitButtonControlTypeId => "AXButton",
+        UIA_ButtonControlTypeId => "AXButton",
+        // A single handle can cover both the primary action and its menu.
+        UIA_SplitButtonControlTypeId => "AXMenuButton",
         UIA_TextControlTypeId => "AXStaticText",
         UIA_HyperlinkControlTypeId => "AXLink",
         UIA_EditControlTypeId | UIA_SpinnerControlTypeId => "AXTextField",
@@ -548,6 +550,13 @@ fn inside(window: RECT, label: RECT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_buttons_keep_a_distinct_menu_role() {
+        assert_eq!(role(UIA_ButtonControlTypeId), Some("AXButton"));
+        assert_eq!(role(UIA_SplitButtonControlTypeId), Some("AXMenuButton"));
+        assert_eq!(role(UIA_ComboBoxControlTypeId), Some("AXPopUpButton"));
+    }
 
     #[test]
     fn labels_are_static_and_must_fit_the_target() {

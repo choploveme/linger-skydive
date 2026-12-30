@@ -430,6 +430,11 @@ function unrelatedEditor(request: string, el: AxElementEntry | undefined) {
 }
 
 export interface SafetyContext {
+  /** Read-only hit test on a paired UIA table. Parent risk has already
+   * been handled when the requested point requires confirmation. */
+  readonly compoundProbe?: {
+    readonly parentRequiringConfirmation: number | undefined;
+  };
   readonly mode: SkydiveMode;
   /** Only raises risk for an unlabelled control. Never authorizes an input. */
   readonly userRequest?: string;
@@ -560,12 +565,14 @@ export class SafetyGate {
   isElementRiskyInMemory(
     el: AxElementEntry | undefined,
     bundleId?: string,
+    refresh = true,
   ): boolean {
     if (!el) return false;
     const key = riskyElementKey(el, bundleId);
     if (!key) return false;
     const existing = this.#riskyMemory.get(key);
     if (existing === undefined) return false;
+    if (!refresh) return true;
     // Refresh LRU recency.
     this.#riskyMemory.delete(key);
     this.#riskyMemory.set(key, existing);
@@ -972,7 +979,7 @@ export class SafetyGate {
           target.observedTargetElement,
         ]) {
           // A shared canvas is not a stable identity for an individual OCR hit.
-          if (element && !isContainer(element)) {
+          if (!ctx.compoundProbe && element && !isContainer(element)) {
             this.rememberRiskyElement(element, bundleId, reason);
           }
         }
@@ -989,11 +996,17 @@ export class SafetyGate {
           },
         };
       }
+      // Recheck both points independently when the parent already requires approval.
+      // Keep the memory of any distinct element under that point.
+      const remembered = (element: AxElementEntry | undefined) =>
+        element !== undefined &&
+        element.n !== ctx.compoundProbe?.parentRequiringConfirmation &&
+        this.isElementRiskyInMemory(element, bundleId, !ctx.compoundProbe);
       if (
         targets.some(
           (target) =>
-            this.isElementRiskyInMemory(target.targetElement, bundleId) ||
-            this.isElementRiskyInMemory(target.observedTargetElement, bundleId),
+            remembered(target.targetElement) ||
+            remembered(target.observedTargetElement),
         )
       ) {
         return {
@@ -1096,12 +1109,14 @@ export class SafetyGate {
         : "INTERACTIVE_STANDARD");
 
     if (decision.risk >= this.#riskConfirmThreshold) {
-      this.rememberRiskyElement(ctx.targetElement, bundleId, decision.reason);
-      this.rememberRiskyElement(
-        ctx.observedTargetElement,
-        bundleId,
-        decision.reason,
-      );
+      if (!ctx.compoundProbe) {
+        this.rememberRiskyElement(ctx.targetElement, bundleId, decision.reason);
+        this.rememberRiskyElement(
+          ctx.observedTargetElement,
+          bundleId,
+          decision.reason,
+        );
+      }
       return {
         outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
         risk: decision.risk,

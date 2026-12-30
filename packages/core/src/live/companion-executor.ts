@@ -14,6 +14,7 @@
 import { DemandAxCoordinator } from "./demand-ax.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   activeImageHeight,
   activeImageWidth,
@@ -640,6 +641,7 @@ interface ProjectedPoint {
 interface BuiltGuiCommands {
   readonly observedButton?: string;
   readonly cmds: readonly ComputerCommandItem[];
+  readonly compoundCenter?: ComputerCommandTargetPoint;
   readonly landing?: [number, number];
   readonly holdsInput: boolean;
   readonly releasesMouse: boolean;
@@ -3054,6 +3056,8 @@ export class CompanionExecutor implements LiveExecutor {
     ) {
       return refuse("stale_control_target");
     }
+    const initialAx = this.#latestAx;
+    const initialMeta = this.#latestMeta;
     const actionId = this.#randomId();
     const safetyVerdict =
       this.assessCommandSafetySync(cmd, frame, built, actionId) ??
@@ -3074,6 +3078,72 @@ export class CompanionExecutor implements LiveExecutor {
             ? "secure_input_blocked"
             : `safety_blocked:${safetyVerdict.reason}`;
       return refuse(legacyError, built.landing, safetyVerdict);
+    }
+
+    const requested = built.cmds[0];
+    if (
+      built.compoundCenter &&
+      requested &&
+      (requested.target?.x !== built.compoundCenter.x ||
+        requested.target?.y !== built.compoundCenter.y)
+    ) {
+      // Each async check can yield between frame metadata and its UIA table.
+      // Validate the pair before looking up either point. Probes are read-only.
+      const probe = (point: "center" | "requested") => {
+        const current = this.#currentCompoundCommand(
+          built,
+          frame,
+          initialMeta,
+          initialAx,
+        );
+        if (!current) return undefined;
+        const candidate =
+          point === "center"
+            ? { ...current, target: built.compoundCenter }
+            : current;
+        const { parsed, ctx } = this.#buildSafetyEvaluationInput(
+          cmd,
+          mode,
+          frame,
+          { ...built, cmds: [candidate] },
+        );
+        const context: SafetyContext = {
+          ...ctx,
+          compoundProbe: {
+            parentRequiringConfirmation:
+              safetyVerdict.outcome === "confirm"
+                ? current.element?.index
+                : undefined,
+          },
+        };
+        return (
+          this.#safetyGate.assessSync(parsed, context) ??
+          this.#safetyGate.assess(parsed, context, signal)
+        );
+      };
+      const center = await probe("center");
+      if (!center) return refuse("stale_control_target");
+
+      // Memory still requires approval. Only a fresh warning on both points
+      // can establish that a single confirmation covers the same risk.
+      const remembered = "high_risk_element_memory";
+      const primary =
+        safetyVerdict.outcome === "confirm" &&
+        safetyVerdict.reason === remembered &&
+        center.outcome === "confirm" &&
+        center.reason !== remembered
+          ? await probe("requested")
+          : safetyVerdict;
+      if (!primary) return refuse("stale_control_target");
+      const sameWarning =
+        center.outcome === "confirm" &&
+        primary.outcome === "confirm" &&
+        center.reason !== remembered &&
+        center.rule === primary.rule &&
+        center.reason === primary.reason;
+      if (center.outcome !== "allow" && !sameWarning) {
+        return refuse("ambiguous_click_target");
+      }
     }
 
     if (
@@ -3122,6 +3192,16 @@ export class CompanionExecutor implements LiveExecutor {
           cmd.verb === "mouse_down")) ||
         (safetyVerdict.reason === "privileged_app_launch" && isHostDirectOpen));
     if (safetyVerdict.outcome === "confirm" && !isModifierOrPointerHoldOnly) {
+      if (built.compoundCenter) {
+        const current = this.#currentCompoundCommand(
+          built,
+          frame,
+          initialMeta,
+          initialAx,
+        );
+        if (!current) return refuse("stale_control_target");
+        built = { ...built, cmds: [current] };
+      }
       const confirmOutcome = await this.#requestHumanConfirmation({
         cmd,
         built,
@@ -3177,11 +3257,12 @@ export class CompanionExecutor implements LiveExecutor {
       return refuse("lease_preempted", undefined, safetyVerdict);
     }
 
+    const pinned = built.compoundCenter ? approvedGrant : undefined;
     this.#onStatusLabel?.(
       "working",
       this.#describeActionLabel(cmd),
-      this.#latestMeta?.seq,
-      this.#latestAx?.table_id,
+      pinned?.frameSeq ?? this.#latestMeta?.seq,
+      pinned?.command.element?.table_id ?? this.#latestAx?.table_id,
     );
 
     let retriedLease = false;
@@ -3202,6 +3283,7 @@ export class CompanionExecutor implements LiveExecutor {
           this.#buildGuiCommands(cmd, frame, {
             skipAxSnap: retriedAxFallback,
           }) ?? built;
+        if (built.compoundCenter) return refuse("stale_control_target");
       }
 
       if (needsLease && !this.#ensureTaskLease()) {
@@ -3214,7 +3296,7 @@ export class CompanionExecutor implements LiveExecutor {
       }
       const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
-      const cmdsToSend = approvedGrant ? [approvedGrant.command] : built.cmds;
+      let cmdsToSend = approvedGrant ? [approvedGrant.command] : built.cmds;
       // A control chosen locally is valid only for this live AX table. Never
       // substitute another hit, coordinate fallback, or replay after a nack.
       const binding = cmd.exactControl;
@@ -3275,6 +3357,18 @@ export class CompanionExecutor implements LiveExecutor {
       // pair the new frame number with a previously checked AX handle or PID.
       if (localScroll && !localScroll.current(frame)) {
         return refuse("stale_scroll_target");
+      }
+      if (built.compoundCenter) {
+        const current = this.#currentCompoundCommand(
+          built,
+          frame,
+          initialMeta,
+          initialAx,
+        );
+        if (!current) return refuse("stale_control_target");
+        // A grant pins the exact command and frame. Otherwise, the helper
+        // requires the element table that belongs to the latest frame_seq.
+        if (!approvedGrant) cmdsToSend = [current];
       }
       if (binding) {
         if (
@@ -3398,6 +3492,7 @@ export class CompanionExecutor implements LiveExecutor {
         !binding &&
         !receipt.ok &&
         !localScroll &&
+        !built.compoundCenter &&
         !retriedAxFallback &&
         !approvedGrant &&
         !signal.aborted &&
@@ -3418,6 +3513,7 @@ export class CompanionExecutor implements LiveExecutor {
         !binding &&
         !receipt.ok &&
         !localScroll &&
+        !built.compoundCenter &&
         !retriedContext &&
         !signal.aborted &&
         receipt.error !== "user_input_superseded_frame" &&
@@ -4479,14 +4575,22 @@ export class CompanionExecutor implements LiveExecutor {
             : this.#resolveAxHit(pt.gx, pt.gy, cmd.exactControl);
         if (axMatch) {
           const [bx, by, bw, bh] = axMatch.element.bounds;
+          // Windows UIA may expose the arrow and the main action or edit
+          // area as a single split button or combo box.
+          const compound =
+            this.#targetOs === "windows" &&
+            (axMatch.element.role === "AXMenuButton" ||
+              axMatch.element.role === "AXPopUpButton");
           const preservePoint =
             !cmd.exactControl &&
             this.#getMode() === "drive" &&
-            POSITIONAL_AX_ROLES.has(axMatch.element.role);
+            (compound || POSITIONAL_AX_ROLES.has(axMatch.element.role));
           // Windows center() uses integer division for element bounds.
           const center = this.#targetOs === "windows" ? Math.floor : round2;
-          const cx = preservePoint ? pt.gx : center(bx + bw / 2);
-          const cy = preservePoint ? pt.gy : center(by + bh / 2);
+          const centerX = center(bx + bw / 2);
+          const centerY = center(by + bh / 2);
+          const cx = preservePoint ? pt.gx : centerX;
+          const cy = preservePoint ? pt.gy : centerY;
           const snappedLanding = this.#unprojectGlobalPoint(cx, cy, frame);
           const wireVerb = isDouble ? "double" : "click";
           const wireArgs = isDouble
@@ -4510,6 +4614,9 @@ export class CompanionExecutor implements LiveExecutor {
                 click_count: isDouble ? 2 : 1,
               },
             ],
+            ...(compound && preservePoint
+              ? { compoundCenter: makeTarget(centerX, centerY, pt.displayId) }
+              : {}),
             observedButton:
               this.#onVoiceReceipt &&
               axMatch.element.role === "AXButton" &&
@@ -5210,6 +5317,58 @@ export class CompanionExecutor implements LiveExecutor {
       if (oldest === undefined) break;
       this.#axByCompanionSeq.delete(oldest);
     }
+  }
+
+  // Windows publishes a fresh frame and UIA table on every capture tick.
+  // Only renew a table reference if the surface, elements and warnings agree.
+  #currentCompoundCommand(
+    built: BuiltGuiCommands,
+    frame: LiveFrame | undefined,
+    before: MediaFrameMetaData | undefined,
+    original: AxElementsData | undefined,
+  ): ComputerCommandItem | undefined {
+    const cmd = built.cmds[0];
+    const meta = this.#latestMeta;
+    const ax = this.#latestAx;
+    if (
+      !cmd?.element ||
+      !before ||
+      !original ||
+      !meta ||
+      !ax ||
+      this.#getMode() !== "drive" ||
+      this.#isSecureInputActive(frame) ||
+      before.secure_input ||
+      meta.resume_ready === false ||
+      meta.seq < before.seq ||
+      meta.seq !== ax.frame_seq ||
+      before.seq !== original.frame_seq ||
+      before.frame_gen !== meta.frame_gen ||
+      before.display_id !== meta.display_id ||
+      before.width !== meta.width ||
+      before.height !== meta.height ||
+      before.scale !== meta.scale ||
+      before.capture_pid !== meta.capture_pid ||
+      before.capture_bundle_id !== meta.capture_bundle_id ||
+      before.frontmost_bundle_id !== meta.frontmost_bundle_id ||
+      before.frontmost_app !== meta.frontmost_app ||
+      before.exclusion_epoch !== meta.exclusion_epoch ||
+      before.interruption_revision !== meta.interruption_revision ||
+      original.target_pid !== ax.target_pid ||
+      original.target_bundle_id !== ax.target_bundle_id ||
+      original.truncated !== ax.truncated ||
+      original.selected_text !== ax.selected_text ||
+      !isDeepStrictEqual(
+        before.active_display_rect,
+        meta.active_display_rect,
+      ) ||
+      !isDeepStrictEqual(before.roi_rect, meta.roi_rect) ||
+      !isDeepStrictEqual(before.visual_labels, meta.visual_labels) ||
+      !isDeepStrictEqual(original.elements, ax.elements)
+    )
+      return undefined;
+    this.#useAx(ax);
+    return { ...cmd, element: { ...cmd.element, table_id: ax.table_id } };
   }
 
   #isSecureInputActive(frame?: LiveFrame): boolean {

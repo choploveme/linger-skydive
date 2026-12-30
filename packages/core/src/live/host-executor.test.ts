@@ -8,11 +8,13 @@ import {
   BINARY_KIND_TTS_PCM16,
   type AxElementsData,
   type ComputerCommandsData,
+  type ConfirmRequestData,
   type HostToCompanionMessage,
   type InkDrawData,
   type MediaFrameMetaData,
   type SkydiveBinaryFrame,
 } from "../protocol/types.js";
+import { SafetyGate } from "../safety/safety-gate.js";
 import {
   createSkydiveSettingsState,
   DEFAULT_SKYDIVE_SETTINGS,
@@ -294,21 +296,45 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
     targetOs: "macos" | "windows",
     space: "pixels" | "norm1000",
     meta: MediaFrameMetaData,
+    options: {
+      rejectElement?: boolean;
+      safetyGate?: SafetyGate;
+      beforeApproval?: () => void;
+      beforeInput?: () => void;
+    } = {},
   ) {
     const sent: ComputerCommandsData[] = [];
+    const requests: ConfirmRequestData[] = [];
     const executor = new CompanionExecutor({
+      supportsCompanionConfirm: () => options.beforeApproval !== undefined,
+      onBeforePhysicalInput: options.beforeInput,
       transport: {
         isClientConnected: true,
         sendJson(type, data) {
+          if (type === "confirm.request") {
+            const request = data as unknown as ConfirmRequestData;
+            requests.push(request);
+            queueMicrotask(() => {
+              options.beforeApproval?.();
+              executor.onConfirmResponse({
+                ...request,
+                approved: true,
+                source: "tab",
+              });
+            });
+          }
           if (type === "computer.commands") {
             const batch = data as unknown as ComputerCommandsData;
             sent.push(batch);
+            const stale = options.rejectElement && !!batch.cmds[0]?.element;
             queueMicrotask(() =>
               executor.onCommandResult({
                 cmd_id: batch.cmd_id,
-                ok: true,
-                status: "succeeded",
-                code: "ok",
+                ok: !stale,
+                status: stale ? "error" : "succeeded",
+                ...(stale
+                  ? { error: "unknown_element_ref" }
+                  : { code: "ok" as const }),
               }),
             );
           }
@@ -316,30 +342,479 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
         },
       },
       getMode: () => "drive",
+      safetyGate: options.safetyGate,
       targetOs,
       getCoordinateSpace: () => space,
     });
     const frame = makeLiveFrame(1, 1, meta.width, meta.height);
     executor.onFrameMeta(meta);
-    const send = async (line: string, elements: AxElementsData["elements"]) => {
+    const run = (line: string, elements: AxElementsData["elements"]) => {
       executor.onAxElements({
-        table_id: "controls",
+        table_id: targetOs === "windows" ? "ax-1" : "controls",
         frame_seq: 1,
         target_pid: 4242,
         target_bundle_id: "com.apple.calculator",
         truncated: false,
         elements,
       });
-      const res = await executor.execute(
+      return executor.execute(
         parseLiveCommand(line)!,
         frame,
         new AbortController().signal,
       );
+    };
+    const send = async (line: string, elements: AxElementsData["elements"]) => {
+      const res = await run(line, elements);
       expect(res.ok).toBe(true);
       return { cmd: sent.at(-1)!.cmds[0]!, landing: res.landing };
     };
-    return { executor, send };
+    return { executor, send, run, sent, requests };
   }
+
+  const windowsMenu = {
+    n: 1,
+    name: "Styles",
+    role: "AXMenuButton",
+    bounds: [100, 275, 200, 50] as const,
+    actions: ["AXPress"],
+  };
+
+  it.each(["AXMenuButton", "AXPopUpButton"])(
+    "keeps both parts of a Windows %s clickable with one UIA handle",
+    async (role) => {
+      const { executor, send } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+      );
+      executor.beginTask();
+      try {
+        const control = { ...windowsMenu, role };
+        for (const x of [110, 290]) {
+          const result = await send("click " + String(x) + " 295", [control]);
+          expect(result.cmd.element).toEqual({
+            table_id: "ax-1",
+            index: 1,
+            preserve_point: true,
+          });
+          expect(result.cmd.target).toMatchObject({ x, y: 295 });
+          expect(result.landing).toEqual([x, 295]);
+        }
+        const double = await send("double_click 290 295", [control]);
+        expect(double.cmd.click_count).toBe(2);
+        expect(double.cmd.target).toMatchObject({ x: 290, y: 295 });
+        const plain = await send("click 290 295", [
+          { ...control, role: "AXButton" },
+        ]);
+        expect(plain.cmd.element?.preserve_point).toBeUndefined();
+        expect(plain.cmd.target).toMatchObject({ x: 200, y: 300 });
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it.each([
+    { x: 200, error: "ambiguous_click_target" },
+    { x: 290, error: "confirmation_unavailable:" },
+  ])(
+    "preserves the Windows menu warning at $x across retries",
+    async ({ x, error }) => {
+      const safetyGate = new SafetyGate();
+      const { executor, run, sent } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        { safetyGate },
+      );
+      executor.beginTask();
+      try {
+        const elements: AxElementsData["elements"] = [
+          windowsMenu,
+          {
+            n: 2,
+            name: "Delete",
+            role: "AXStaticText",
+            bounds: [x - 8, 290, 16, 20],
+            actions: [],
+          },
+        ];
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const result = await run("click 290 300", elements);
+          expect(result.ok).toBe(false);
+          expect(result.error).toContain(error);
+        }
+        const bundle = "com.apple.calculator";
+        expect(safetyGate.isElementRiskyInMemory(windowsMenu, bundle)).toBe(
+          x === 290,
+        );
+        if (x === 200) {
+          // Prior risk on the parent cannot hide a different center warning.
+          safetyGate.rememberRiskyElement(windowsMenu, bundle, "earlier");
+          expect((await run("click 290 300", elements)).error).toBe(error);
+        }
+        expect(sent).toHaveLength(0);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it.each([
+    { x: 200, risky: false, stale: false, expected: [200] },
+    { x: 290, risky: false, stale: false, expected: [290, 200] },
+    { x: 290, risky: true, stale: false, expected: [290, 200] },
+    { x: 290, risky: false, stale: true, expected: [290, 200] },
+  ])(
+    "checks each distinct Windows menu location with an async gate ($x, risk $risky, stale $stale)",
+    async ({ x, risky, stale, expected }) => {
+      const seen: number[] = [];
+      const safetyGate: SafetyGate = new SafetyGate({
+        fastDecider: {
+          async decide({ command }) {
+            const point = command.targetPoint![0];
+            seen.push(point);
+            if (stale && point === 200) executor.invalidateAx();
+            const danger = risky && point === 200;
+            return {
+              risk: danger ? 1 : 0,
+              score0to4: danger ? 4 : 0,
+              source: "heuristic",
+              reason: "test",
+            };
+          },
+        },
+      });
+      const { executor, run, sent } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        { safetyGate },
+      );
+      executor.beginTask();
+      try {
+        const result = await run("click " + String(x) + " 300", [windowsMenu]);
+        expect(seen).toEqual(expected);
+        expect(result.ok).toBe(!risky && !stale);
+        if (stale) expect(result.error).toBe("stale_control_target");
+        if (risky) {
+          expect(result.error).toBe("ambiguous_click_target");
+          const retry = await run("click 290 300", [windowsMenu]);
+          expect(retry.error).toBe("ambiguous_click_target");
+          expect(seen).toEqual([...expected, ...expected]);
+        }
+        expect(sent).toHaveLength(risky || stale ? 0 : 1);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  function refreshMenu(
+    executor: CompanionExecutor,
+    seq: number,
+    elements: AxElementsData["elements"],
+    overrides: Partial<MediaFrameMetaData> = {},
+  ) {
+    executor.onFrameMeta({
+      ...makeFrameMeta(seq),
+      cursor: { x: 210, y: 230 },
+      capture_ntp_ms: seq * 250,
+      capture_monotonic_ms: seq * 250,
+      ...overrides,
+    });
+    executor.onAxElements({
+      table_id: "ax-" + String(seq),
+      frame_seq: seq,
+      target_pid: 4242,
+      target_bundle_id: "com.apple.calculator",
+      truncated: false,
+      elements: structuredClone(elements),
+    });
+  }
+
+  it.each([
+    { x: 200, outcome: "confirm" },
+    { x: 290, outcome: "confirm" },
+    { x: 290, outcome: "allow" },
+    { x: 290, outcome: "stale" },
+  ])(
+    "validates Windows menu capture ticks during safety, approval and dispatch ($x, $outcome)",
+    async ({ x, outcome }) => {
+      const safetyGate = new SafetyGate({
+        fastDecider: {
+          async decide() {
+            refreshMenu(executor, 2, [
+              outcome === "stale"
+                ? { ...windowsMenu, name: "Other" }
+                : windowsMenu,
+            ]);
+            const risky = outcome !== "allow";
+            return {
+              risk: risky ? 1 : 0,
+              score0to4: risky ? 4 : 0,
+              source: "heuristic",
+              reason: "test",
+            };
+          },
+        },
+      });
+      const { executor, run, sent, requests } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        {
+          safetyGate,
+          beforeApproval: () => refreshMenu(executor, 3, [windowsMenu]),
+          beforeInput: () => refreshMenu(executor, 4, [windowsMenu]),
+        },
+      );
+      executor.beginTask();
+      try {
+        const result = await run("click " + String(x) + " 300", [windowsMenu]);
+        expect(requests).toHaveLength(outcome === "confirm" ? 1 : 0);
+        if (outcome === "stale") {
+          expect(result.error).toBe("stale_control_target");
+          expect(sent).toHaveLength(0);
+          return;
+        }
+        expect(result.ok).toBe(true);
+        expect(sent).toHaveLength(1);
+        const seq = outcome === "confirm" ? 2 : 4;
+        expect(sent[0]!.frame_seq).toBe(seq);
+        const click = sent[0]!.cmds[0]!;
+        expect(click.element?.table_id).toBe("ax-" + String(seq));
+        expect(click.target).toMatchObject({ x, y: 300 });
+        if (outcome === "confirm") {
+          expect(sent[0]!.check_id).toBe(requests[0]!.check_id);
+          expect(click).toEqual(requests[0]!.command);
+        }
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it.each(["allow", "confirm"])(
+    "rejects an unpaired Windows menu capture before probing its center (%s)",
+    async (primary) => {
+      const elements: AxElementsData["elements"] = [
+        windowsMenu,
+        {
+          n: 2,
+          role: "AXStaticText",
+          name: "Delete",
+          bounds: [192, 290, 16, 20],
+          actions: [],
+        },
+      ];
+      const seen: number[] = [];
+      const safetyGate = new SafetyGate({
+        fastDecider: {
+          async decide({ command }) {
+            const x = command.targetPoint![0];
+            seen.push(x);
+            // Frame metadata arrives before the corresponding UIA table.
+            if (x === 290) executor.onFrameMeta(makeFrameMeta(2));
+            else refreshMenu(executor, 2, elements);
+            const risky = primary === "confirm" && x === 290;
+            return {
+              risk: risky ? 1 : 0,
+              score0to4: risky ? 4 : 0,
+              source: "heuristic",
+              reason: "primary",
+            };
+          },
+        },
+      });
+      const { executor, run, requests, sent } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        { safetyGate, beforeApproval: () => {} },
+      );
+      executor.beginTask();
+      try {
+        const result = await run("click 290 300", elements);
+        expect(result.error).toBe("stale_control_target");
+        expect(seen).toEqual([290]);
+        expect(requests).toHaveLength(0);
+        expect(sent).toHaveLength(0);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it.each(["new", "remembered", "remembered child"])(
+    "checks independent Windows menu center risk after a parent warning (%s)",
+    async (source) => {
+      const seen: number[] = [];
+      const safetyGate = new SafetyGate({
+        fastDecider: {
+          async decide({ command }) {
+            const x = command.targetPoint![0];
+            seen.push(x);
+            return {
+              risk: 1,
+              score0to4: 4,
+              source: "heuristic",
+              reason: x === 200 ? "center" : "arrow",
+            };
+          },
+        },
+      });
+      const child = {
+        n: 2,
+        role: "AXStaticText",
+        name: "Option",
+        bounds: [192, 290, 16, 20] as const,
+        actions: [],
+      };
+      const bundle = "com.apple.calculator";
+      if (source !== "new")
+        safetyGate.rememberRiskyElement(windowsMenu, bundle, "parent");
+      if (source === "remembered child")
+        safetyGate.rememberRiskyElement(child, bundle, "child");
+      const { executor, run, requests, sent } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        { safetyGate, beforeApproval: () => {} },
+      );
+      executor.beginTask();
+      try {
+        const result = await run("click 290 300", [windowsMenu, child]);
+        expect(result.error).toBe("ambiguous_click_target");
+        expect(seen).toEqual(
+          source === "new"
+            ? [290, 200]
+            : source === "remembered"
+              ? [200, 290]
+              : [],
+        );
+        expect(requests).toHaveLength(0);
+        expect(sent).toHaveLength(0);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it.each(["same", "different", "center only", "stale"])(
+    "rechecks a remembered Windows menu warning on retry (%s)",
+    async (warning) => {
+      let retry = false;
+      const safetyGate = new SafetyGate({
+        fastDecider: {
+          async decide({ command }) {
+            const center = command.targetPoint![0] === 200;
+            if (retry && center && warning === "stale")
+              executor.onFrameMeta(makeFrameMeta(2));
+            const lowRisk = retry && !center && warning === "center only";
+            return {
+              risk: lowRisk ? 0 : 1,
+              score0to4: lowRisk ? 0 : 4,
+              source: "heuristic",
+              reason:
+                retry && center && warning === "different" ? "other" : "shared",
+            };
+          },
+        },
+      });
+      const { executor, run, requests, sent } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        { safetyGate, beforeApproval: () => {} },
+      );
+      executor.beginTask();
+      try {
+        expect((await run("click 290 300", [windowsMenu])).ok).toBe(true);
+        retry = true;
+        const result = await run("click 290 300", [windowsMenu]);
+        if (warning === "same") {
+          expect(result.ok).toBe(true);
+          expect(requests).toHaveLength(2);
+          expect(requests[1]!.check_id).not.toBe(requests[0]!.check_id);
+          expect(sent).toHaveLength(2);
+          expect(sent[1]!.check_id).toBe(requests[1]!.check_id);
+          expect(sent[1]!.cmds[0]!.target).toMatchObject({ x: 290, y: 300 });
+        } else {
+          expect(result.error).toBe(
+            warning === "stale"
+              ? "stale_control_target"
+              : "ambiguous_click_target",
+          );
+          expect(requests).toHaveLength(1);
+          expect(sent).toHaveLength(1);
+        }
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it.each(["element", "warning", "display", "secure", "unpaired"])(
+    "refuses a Windows menu click if the %s context changes before dispatch",
+    async (change) => {
+      const beforeInput = () => {
+        if (change === "unpaired")
+          return executor.onFrameMeta(makeFrameMeta(2));
+        const menu =
+          change === "element"
+            ? { ...windowsMenu, enabled: false }
+            : windowsMenu;
+        const warning = { text: "Delete", bounds: windowsMenu.bounds };
+        refreshMenu(executor, 2, [menu], {
+          ...(change === "warning" ? { visual_labels: [warning] } : {}),
+          ...(change === "display" ? { display_id: 2 } : {}),
+          ...(change === "secure" ? { secure_input: true } : {}),
+        });
+      };
+      const { executor, run, sent } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        { beforeInput },
+      );
+      executor.beginTask();
+      try {
+        const result = await run("click 290 300", [windowsMenu]);
+        expect(result.error).toBe("stale_control_target");
+        expect(sent).toHaveLength(0);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it("does not retry a stale Windows menu click as an unbound coordinate", async () => {
+    const { executor, run, sent } = controlHarness(
+      "windows",
+      "pixels",
+      makeFrameMeta(1),
+      { rejectElement: true },
+    );
+    executor.beginTask();
+    try {
+      const result = await run("click 290 300", [windowsMenu]);
+      expect(sent).toHaveLength(1);
+      expect(result.ok).toBe(false);
+      expect(result.error).toBe("unknown_element_ref");
+    } finally {
+      await executor.endTask();
+      executor.dispose();
+    }
+  });
 
   it.each([
     // 156/1000 of 1920 is 299.52, across the shared edge after delivery.
@@ -395,7 +870,7 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
           bounds: [100, 275, 201, 51],
         },
       ]);
-      expect(cmd.element).toEqual({ table_id: "controls", index: 1 });
+      expect(cmd.element).toEqual({ table_id: "ax-1", index: 1 });
       expect(cmd.target).toMatchObject({ x: 200, y: 300 });
       expect(landing).toEqual([200, 300]);
     } finally {
