@@ -257,6 +257,20 @@ export function resolveMacAppName(rawName: string): string {
   return mapped ?? trimmed;
 }
 
+// URL parsers can silently repair missing slashes, whitespace and backslashes.
+// An open_url command must already identify a web destination on the wire.
+function isExplicitWebUrl(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const url = value.trim();
+  if (!/^https?:\/\/[^/?#]/i.test(url) || /[\s\p{Cc}\\]/u.test(url))
+    return false;
+  try {
+    return Boolean(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function isProtectedMacOpenTarget(rawName: string): boolean {
   const lower = rawName
     .trim()
@@ -2997,6 +3011,17 @@ export class CompanionExecutor implements LiveExecutor {
       return refuse("guide_mode_readonly", undefined, guideVerdict);
     }
 
+    // Validate while open_url is still distinct from open_app. Both become
+    // "open" on the companion and a bare name can resolve to an application.
+    if (cmd.verb === "open_url" && !isExplicitWebUrl(cmd.args.url)) {
+      return refuse("invalid_open_url", undefined, {
+        outcome: "block",
+        rule: "rule1_hard_deny",
+        reason: "invalid_open_url",
+        risk: 1,
+      });
+    }
+
     const initialBuilt =
       cmd.verb === "hold_key"
         ? {
@@ -3533,31 +3558,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestMeta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
 
     if (cmd.verb === "open_url") {
-      const rawUrl = String(cmd.args.url ?? "").trim();
-      if (!rawUrl) {
-        return this.#finishResult(cmd, startedAt, false, "missing_url");
-      }
-      const normalizedUrl = /^[a-z][a-z0-9+.-]*:/i.test(rawUrl)
-        ? rawUrl
-        : `https://${rawUrl}`;
-      let parsedScheme: string;
-      try {
-        parsedScheme = new URL(normalizedUrl).protocol.toLowerCase();
-      } catch {
-        return this.#finishResult(cmd, startedAt, false, "invalid_url");
-      }
-      if (
-        parsedScheme !== "http:" &&
-        parsedScheme !== "https:" &&
-        parsedScheme !== "mailto:"
-      ) {
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          "unsupported_url_scheme",
-        );
-      }
+      const url = String(cmd.args.url).trim();
       this.#onStatusLabel?.(
         "working",
         "Opening link...",
@@ -3565,7 +3566,7 @@ export class CompanionExecutor implements LiveExecutor {
         this.#latestAx?.table_id,
       );
       const urlTargetDisplay = this.#findOtherDisplayForBrowser();
-      const res = await execFileAsync("open", [normalizedUrl], 5_000, signal);
+      const res = await execFileAsync("open", [url], 5_000, signal);
       if (!res.ok) {
         return this.#finishResult(
           cmd,
