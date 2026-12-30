@@ -4734,6 +4734,9 @@ export class LiveSkydiveHost extends EventEmitter {
         ext.completeSlow(messages, signal, {
           priority: options?.priority ?? "foreground",
           sessionId: options?.sessionId ?? this.#sessionId,
+          ...(options?.settleGeneration
+            ? { settleGeneration: options.settleGeneration }
+            : {}),
           ...(options?.onMetrics ? { onMetrics: options.onMetrics } : {}),
           ...(options?.onContextOverflow
             ? { onContextOverflow: options.onContextOverflow }

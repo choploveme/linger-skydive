@@ -52,6 +52,7 @@ import type {
   LiveModel,
   LiveSlowCompletion,
   LiveSlowDecision,
+  SlowGeneration,
 } from "./types.js";
 
 export interface LiveWatchCleanupResult {
@@ -899,12 +900,23 @@ function frameToLedgerImage(
   };
 }
 
-function formatDecisionWireText(
+interface SlowProposal {
+  readonly decision: LiveSlowDecision;
+  readonly content: string;
+}
+
+function parseSlowProposal(
   completion: LiveSlowCompletion,
-  decision: LiveSlowDecision,
-): string {
-  const trimmed = completion.content.trim();
-  if (trimmed.length > 0) return trimmed;
+): SlowProposal | undefined {
+  const visible = parseSlowDecisionJson(completion.content);
+  if (visible) return { decision: visible, content: completion.content };
+  // The visible text did not supply this decision. Serialize only parsed
+  // fields, never the unrelated reply or the reasoning used to recover it.
+  const recovered = parseSlowDecisionJson(completion.reasoning);
+  return recovered ? { decision: recovered, content: "" } : undefined;
+}
+
+function formatDecisionWireText(decision: LiveSlowDecision): string {
   return JSON.stringify({
     goal_met: decision.taskCompleted,
     keep_running: decision.shouldContinue,
@@ -1093,10 +1105,8 @@ export class SlowGear {
             reminded: false,
           }
         : undefined;
-    let decision = await this.#completeAndCommitDecision(
-      input,
-      preserveFromTurnIndex,
-    );
+    let proposal: SlowProposal;
+    let decision: LiveSlowDecision;
     let toolRounds = 0;
     let inlineRoiRounds = 0;
     let usedRoiZoom = false;
@@ -1105,7 +1115,18 @@ export class SlowGear {
     const recalledSnippets: string[] = [];
     const maxRounds = Math.max(0, this.#params.slowMaxToolRounds) || 0;
 
-    while (!input.signal.aborted) {
+    // Only commit proposals we actually use. Fast also reads the assistant
+    // transcript, and a later recall can read the separate decision history.
+    const beginToolRound = () => {
+      this.#commitDecision(input.step, proposal);
+      toolRounds += 1;
+      this.#metrics?.increment("toolRounds");
+    };
+
+    for (;;) {
+      proposal = await this.#readProposal(input, preserveFromTurnIndex);
+      input.signal.throwIfAborted();
+      decision = proposal.decision;
       const plan = decision.nextActionPlan.trim();
       if (!plan || decision.taskCompleted) break;
 
@@ -1140,9 +1161,8 @@ export class SlowGear {
         executedRoiKeys.add(
           `${String(roiDirective.x)},${String(roiDirective.y)},${String(roiDirective.width)},${String(roiDirective.height)}`,
         );
-        toolRounds += 1;
         usedRoiZoom = true;
-        this.#metrics?.increment("toolRounds");
+        beginToolRound();
         await this.#executeRoiZoomTool(
           zoom,
           attachableFrame,
@@ -1151,34 +1171,24 @@ export class SlowGear {
           input.signal,
           review,
         );
-        decision = await this.#completeAndCommitDecision(
-          input,
-          preserveFromTurnIndex,
-        );
         continue;
       }
 
       const recallDirective = parseRecallDirective(plan);
       if (recallDirective) {
-        toolRounds += 1;
-        this.#metrics?.increment("toolRounds");
+        beginToolRound();
         const recalled = this.#executeRecallTool(
           recallDirective,
           toolRounds,
           maxRounds,
         );
         recalledSnippets.push(recalled);
-        decision = await this.#completeAndCommitDecision(
-          input,
-          preserveFromTurnIndex,
-        );
         continue;
       }
 
       const shellCommand = parseShellDirective(plan);
       if (shellCommand !== undefined) {
-        toolRounds += 1;
-        this.#metrics?.increment("toolRounds");
+        beginToolRound();
         await this.#executeShellTool(
           plan,
           shellCommand,
@@ -1186,27 +1196,18 @@ export class SlowGear {
           maxRounds,
           input.signal,
         );
-        decision = await this.#completeAndCommitDecision(
-          input,
-          preserveFromTurnIndex,
-        );
         continue;
       }
 
       const codeBody = parseCodeDirective(plan);
       if (codeBody !== undefined) {
-        toolRounds += 1;
-        this.#metrics?.increment("toolRounds");
+        beginToolRound();
         await this.#executeCodeTool(
           plan,
           codeBody,
           toolRounds,
           maxRounds,
           input.signal,
-        );
-        decision = await this.#completeAndCommitDecision(
-          input,
-          preserveFromTurnIndex,
         );
         continue;
       }
@@ -1242,9 +1243,8 @@ export class SlowGear {
           }
           executedRoiKeys.add(roiKey);
           inlineRoiRounds += 1;
-          toolRounds += 1;
           usedRoiZoom = true;
-          this.#metrics?.increment("toolRounds");
+          beginToolRound();
           await this.#executeRoiZoomTool(
             inlineZoom,
             attachableFrame,
@@ -1252,10 +1252,6 @@ export class SlowGear {
             maxRounds,
             input.signal,
             review,
-          );
-          decision = await this.#completeAndCommitDecision(
-            input,
-            preserveFromTurnIndex,
           );
           continue;
         }
@@ -1276,6 +1272,7 @@ export class SlowGear {
       }
     }
 
+    this.#commitDecision(input.step, proposal, decision);
     const elapsedMs = Math.max(0, this.#clock() - startedAt);
     return {
       decision,
@@ -1363,6 +1360,8 @@ export class SlowGear {
   async #callSlowModel(
     signal: AbortSignal,
     preserveFromTurnIndex?: number,
+    onDiagnostic?: SlowGearReflectInput["onDiagnostic"],
+    jsonRepair = false,
   ): Promise<LiveSlowCompletion> {
     if (this.#tokenBudgetGuard) {
       const preCheck = this.#tokenBudgetGuard.checkBudget();
@@ -1396,9 +1395,85 @@ export class SlowGear {
     let usedCompactSlowView =
       slowPayload.omittedImages > 0 || slowPayload.compactedTextTurns > 0;
     this.#metrics?.increment("slowGearCalls");
-    let completion: LiveSlowCompletion;
+    const settle = ({
+      phase,
+      status,
+      usage,
+      elapsedMs,
+      ttftMs,
+      finishReason,
+    }: SlowGeneration) => {
+      onDiagnostic?.("slow.generation", {
+        phase,
+        jsonRepair,
+        status,
+        elapsedMs,
+        ttftMs,
+        // Provider strings may include arbitrary text. Never log the raw field.
+        finish:
+          finishReason === undefined
+            ? undefined
+            : [
+                  "length",
+                  "stop",
+                  "completed",
+                  "max_tokens",
+                  "end_turn",
+                ].includes(finishReason)
+              ? finishReason
+              : "other",
+        inputTokens: usage?.promptTokens,
+        outputTokens: usage?.completionTokens,
+        cachedTokens: usage?.cachedTokens,
+      });
+      if (!usage) return;
+      this.#ledger.recordUsage(usage);
+      if (
+        !usedCompactSlowView &&
+        phase === "primary" &&
+        status === "returned"
+      ) {
+        this.#ledger.recordPromptCalibration(
+          sentLedgerEstimate,
+          sentLedgerEpoch,
+          usage.promptTokens,
+        );
+      }
+      this.#metrics?.recordUsage?.(usage);
+      if (this.#tokenBudgetGuard) {
+        const uncached =
+          Math.max(
+            0,
+            Math.floor(usage.promptTokens || 0) -
+              Math.floor(usage.cachedTokens ?? 0),
+          ) + Math.max(0, Math.floor(usage.completionTokens || 0));
+        const postStatus = this.#tokenBudgetGuard.recordTokens(uncached);
+        if (!postStatus.allowed && !signal.aborted) {
+          throw new TokenBudgetExceededError(postStatus);
+        }
+      }
+    };
+    const call = async () => {
+      let settled = false;
+      const completion = await this.#model.completeSlow(messages, signal, {
+        settleGeneration: (generation) => {
+          settled = true;
+          settle(generation);
+        },
+      });
+      // Simple adapters need not implement per-generation settlement.
+      if (!settled) {
+        settle({
+          phase: "primary",
+          status: signal.aborted ? "aborted" : "returned",
+          elapsedMs: completion.elapsedMs,
+          ...(completion.usage ? { usage: completion.usage } : {}),
+        });
+      }
+      return completion;
+    };
     try {
-      completion = await this.#model.completeSlow(messages, signal);
+      return await call();
     } catch (err) {
       if (
         err instanceof ContextOverflowError &&
@@ -1413,64 +1488,49 @@ export class SlowGear {
         sentLedgerEpoch = this.#ledger.prefixEpoch;
         usedCompactSlowView =
           slowPayload.omittedImages > 0 || slowPayload.compactedTextTurns > 0;
-        completion = await this.#model.completeSlow(messages, signal);
-      } else {
-        throw err;
+        return call();
       }
+      throw err;
     }
-    this.#ledger.recordUsage(completion.usage);
-    if (completion.usage) {
-      if (!usedCompactSlowView) {
-        this.#ledger.recordPromptCalibration(
-          sentLedgerEstimate,
-          sentLedgerEpoch,
-          completion.usage.promptTokens,
-        );
-      }
-      this.#metrics?.recordUsage?.(completion.usage);
-      if (this.#tokenBudgetGuard) {
-        const uncached =
-          Math.max(
-            0,
-            Math.floor(completion.usage.promptTokens || 0) -
-              Math.floor(completion.usage.cachedTokens ?? 0),
-          ) + Math.max(0, Math.floor(completion.usage.completionTokens || 0));
-        const postStatus = this.#tokenBudgetGuard.recordTokens(uncached);
-        if (!postStatus.allowed) {
-          throw new TokenBudgetExceededError(postStatus);
-        }
-      }
-    }
-    return completion;
   }
 
-  async #completeAndCommitDecision(
-    { step, signal, beforeCommit, onDiagnostic }: SlowGearReflectInput,
+  #commitDecision(
+    step: number,
+    proposal: SlowProposal,
+    adopted: LiveSlowDecision = proposal.decision,
+  ): void {
+    // Preserve the original prefix for unchanged decisions. Once a plan is
+    // replaced, no rejected text should survive in the committed decision.
+    const original = adopted === proposal.decision && proposal.content.trim();
+    this.#ledger.appendAssistant(original || formatDecisionWireText(adopted), {
+      ts: this.#clock(),
+      tag: "slow_decision",
+    });
+    this.#history.recordSlowDecision(step, adopted, this.#clock());
+  }
+
+  async #readProposal(
+    { signal, beforeCommit, onDiagnostic }: SlowGearReflectInput,
     preserveFromTurnIndex?: number,
-  ): Promise<LiveSlowDecision> {
+  ): Promise<SlowProposal> {
     signal.throwIfAborted();
-    const completion = await this.#callSlowModel(signal, preserveFromTurnIndex);
+    const completion = await this.#callSlowModel(
+      signal,
+      preserveFromTurnIndex,
+      onDiagnostic,
+    );
     await beforeCommit?.();
     // A backend may finish after the user superseded this request. Keep its
     // accounting, but don't commit its reply, launch tools, or run JSON rescue.
     signal.throwIfAborted();
-    let decision =
-      parseSlowDecisionJson(completion.content) ??
-      parseSlowDecisionJson(completion.reasoning);
+    const proposal = parseSlowProposal(completion);
 
     onDiagnostic?.("slow.parse", {
       rescue: false,
-      valid: !!decision,
-      plan: decision?.nextActionPlan,
+      valid: !!proposal,
+      plan: proposal?.decision.nextActionPlan,
     });
-    if (decision) {
-      this.#ledger.appendAssistant(
-        formatDecisionWireText(completion, decision),
-        { ts: this.#clock(), tag: "slow_decision" },
-      );
-      this.#history.recordSlowDecision(step, decision, this.#clock());
-      return decision;
-    }
+    if (proposal) return proposal;
 
     // Commit the non-JSON reply so prefix alternation stays intact, then issue
     // ONE rescue call asking for JSON only (spec §7 / §10.1).
@@ -1479,42 +1539,35 @@ export class SlowGear {
       { ts: this.#clock(), tag: "slow_non_json" },
     );
 
-    if (signal.aborted) {
-      return {
-        taskCompleted: false,
-        shouldContinue: false,
-        nextActionPlan: "",
-      };
-    }
-
+    signal.throwIfAborted();
     const rescueTs = this.#clock();
     this.#ledger.appendUser(slowJsonRescueTurn(rescueTs), [], {
       ts: rescueTs,
       tag: "slow_json_rescue",
     });
-    const rescue = await this.#callSlowModel(signal, preserveFromTurnIndex);
+    const rescue = await this.#callSlowModel(
+      signal,
+      preserveFromTurnIndex,
+      onDiagnostic,
+      true,
+    );
     await beforeCommit?.();
     signal.throwIfAborted();
-    decision =
-      parseSlowDecisionJson(rescue.content) ??
-      parseSlowDecisionJson(rescue.reasoning);
+    const recovered = parseSlowProposal(rescue);
     onDiagnostic?.("slow.parse", {
       rescue: true,
-      valid: !!decision,
-      plan: decision?.nextActionPlan,
+      valid: !!recovered,
+      plan: recovered?.decision.nextActionPlan,
     });
-    decision ??= {
-      taskCompleted: false,
-      shouldContinue: false,
-      nextActionPlan: "",
+    if (recovered) return recovered;
+    return {
+      decision: {
+        taskCompleted: false,
+        shouldContinue: false,
+        nextActionPlan: "",
+      },
+      content: "",
     };
-
-    this.#ledger.appendAssistant(formatDecisionWireText(rescue, decision), {
-      ts: this.#clock(),
-      tag: "slow_decision",
-    });
-    this.#history.recordSlowDecision(step, decision, this.#clock());
-    return decision;
   }
 
   #executeRecallTool(

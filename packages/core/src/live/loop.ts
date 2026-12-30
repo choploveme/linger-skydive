@@ -938,6 +938,9 @@ export class LiveLoop {
         return ext.completeSlow(messages, signal, {
           priority: options?.priority ?? this.#priority,
           sessionId: options?.sessionId ?? this.#sessionId,
+          ...(options?.settleGeneration
+            ? { settleGeneration: options.settleGeneration }
+            : {}),
           onContextOverflow:
             options?.onContextOverflow ??
             ((info) => {
@@ -6259,6 +6262,12 @@ export class LiveLoop {
             fatalErrorReason = fatal;
             stopStepCommands = true;
             scheduleTerminalStreamAbort?.();
+          } else if (res.error === "guide_mode_readonly") {
+            // Later speech, annotations and completion may assume this action ran.
+            // Keep the refusal for the next step and discard its dependent tail.
+            stoppedTranscript = attemptedLines.join("\n");
+            stopStepCommands = true;
+            scheduleTerminalStreamAbort?.();
           } else if (res.error === "user_input_superseded_frame") {
             // User clicked/typed in an external window after the planning frame was
             // captured: halt remaining commands in this stale batch (e.g. trailing
@@ -6279,6 +6288,7 @@ export class LiveLoop {
 
     let streamError: unknown;
     let abortedMidStream = false;
+    let earlyStopStream = false;
     let stepCallMetrics: LiveModelCallMetrics | undefined;
     let stepStreamHandle: LiveModelStreamHandle | undefined;
     let firstVisibleDeltaTtftMs: number | undefined;
@@ -6308,7 +6318,7 @@ export class LiveLoop {
       } else {
         signal.addEventListener("abort", onParentSignalAbort, { once: true });
       }
-      let earlyStopStream = false;
+      earlyStopStream = false;
       let sawTerminalInStream = false;
       let terminalAbortTimer: ReturnType<typeof setTimeout> | undefined;
       let didInlineOverflowCompact = false;
@@ -6499,7 +6509,15 @@ export class LiveLoop {
       break;
     }
 
-    if (!abortedMidStream && streamError === undefined && !signal.aborted) {
+    // Only a normal end of stream can complete a line without a newline.
+    // A terminal command can cut the next line in the middle of a token.
+    if (
+      !earlyStopStream &&
+      !stopStepCommands &&
+      !abortedMidStream &&
+      streamError === undefined &&
+      !signal.aborted
+    ) {
       enqueue(parser.flush());
     } else {
       drainParserErrors();

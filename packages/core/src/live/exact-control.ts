@@ -253,6 +253,30 @@ function uniqueControl(
   return target as Control;
 }
 
+// The app may be a separately spoken qualifier, never the tail of a word.
+// Segment only the ambiguous unspaced case, including dictation in scripts
+// where words are normally written without intervening spaces.
+let words: Intl.Segmenter | undefined;
+function qualifiedView(name: string, app: string) {
+  if (!app || name.length <= app.length || !name.endsWith(app)) return;
+  const offset = name.length - app.length;
+  const prefix = name.slice(0, offset);
+  if (!prefix.endsWith(" ")) {
+    if (typeof Intl.Segmenter !== "function") return;
+    words ??= new Intl.Segmenter("und", { granularity: "word" });
+    const parts = words.segment(name);
+    const suffix = parts.containing(offset);
+    if (
+      suffix?.index !== offset ||
+      !suffix.isWordLike ||
+      !parts.containing(offset - 1)?.isWordLike
+    )
+      return;
+  }
+  const view = prefix.trimEnd();
+  if (view && !unsafeLabel(view)) return view;
+}
+
 export function exactControl(
   name: string,
   frame: LiveFrame,
@@ -261,25 +285,21 @@ export function exactControl(
 ) {
   const win = surface(frame, meta, ax);
   if (!win) return;
-  let target = uniqueControl(name, win, meta.active_display_rect, ax);
-  // Only an explicit active-app suffix may qualify a view. Never shorten
-  // a conflicting literal label, or turn the shorter label into a web link.
-  const app = normalize(meta.frontmost_app ?? "");
-  if (
-    !target &&
-    app &&
-    name.length > app.length &&
-    name.endsWith(app) &&
-    !ax.elements.some((el) => label(el) === name)
-  ) {
-    target = uniqueControl(
-      name.slice(0, -app.length).trim(),
-      win,
-      meta.active_display_rect,
-      ax,
-    );
-    if (target?.role !== "AXRadioButton" && target?.role !== "AXTab") return;
-  }
+  const rect = meta.active_display_rect;
+  const literal = uniqueControl(name, win, rect, ax);
+  if (literal) return usableControl(literal, win, ax);
+  const view = qualifiedView(name, normalize(meta.frontmost_app ?? ""));
+  if (!view || ax.elements.some((el) => label(el) === name)) return;
+  const target = uniqueControl(view, win, rect, ax);
+  if (target?.role !== "AXRadioButton" && target?.role !== "AXTab") return;
+  return usableControl(target, win, ax);
+}
+
+function usableControl(
+  target: Control | undefined,
+  win: AxElementEntry,
+  ax: AxElementsData,
+) {
   if (!target || target.enabled !== true || !target.actions.includes("AXPress"))
     return;
   if (
@@ -346,7 +366,13 @@ export function controlEvidence(
   if (!win || win.window_id !== target.window_id) return "invalid";
   const name = label(target);
   if (target.role !== "AXLink") {
-    const selected = exactControl(name, after, meta, fresh);
+    // The label is the resolved control's identity, not a second utterance.
+    // Reinterpreting an app suffix here can credit a different selected view.
+    const selected = usableControl(
+      uniqueControl(name, win, meta.active_display_rect, fresh),
+      win,
+      fresh,
+    );
     if (
       !selected ||
       selected.role !== target.role ||
