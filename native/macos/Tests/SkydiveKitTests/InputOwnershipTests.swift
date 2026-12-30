@@ -957,16 +957,33 @@ final class InputOwnershipTests: XCTestCase {
         XCTAssertFalse(chord.last?.flags.contains(.maskSecondaryFn) ?? true)
     }
 
-    func testEmergencyReleaseKeepsBackgroundAndOrdinaryKeysOnPrivateSource() {
+    func testEmergencyReleaseKeepsBackgroundAndOrdinaryKeysOnPrivateSource() throws {
+        // A private source can report the session state ID on a CI runner.
+        // Trace the supplied source before drainHeld overwrites user data.
+        let source = try XCTUnwrap(CGEventSource(stateID: .privateState))
+        source.userData = 0x51A7
+        func release(_ code: CGKeyCode, pid: pid_t?) throws -> Int64 {
+            let event = try XCTUnwrap(ModifierTracker.keyUpEvent(
+                code: code, source: source, targetPID: pid, fnHeld: false))
+            return event.getIntegerValueField(.eventSourceUserData)
+        }
+        XCTAssertEqual(try release(0, pid: nil), source.userData)
+        XCTAssertEqual(try release(124, pid: 9876), source.userData)
+        XCTAssertNotEqual(try release(124, pid: nil), source.userData)
+
         var events: [CGEvent] = []
-        let tracker = ModifierTracker(releasePermission: { true }) { event, _ in events.append(event) }
+        var targets: [pid_t?] = []
+        let tracker = ModifierTracker(releasePermission: { true }) { event, pid in
+            events.append(event)
+            targets.append(pid)
+        }
         tracker.markKeyDown("a", code: 0)
         tracker.markKeyDown("right", code: 124, targetPID: 9876)
         XCTAssertEqual(tracker.releaseIfPermitted(at: .zero), ["key:a", "key:right"])
-        XCTAssertEqual(events.count, 2)
+        XCTAssertEqual(targets, [nil, 9876])
+        XCTAssertEqual(events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [0, 124])
         for event in events {
-            XCTAssertNotEqual(event.getIntegerValueField(.eventSourceStateID),
-                              Int64(CGEventSourceStateID.combinedSessionState.rawValue))
+            XCTAssertEqual(event.type, .keyUp)
             XCTAssertEqual(event.getIntegerValueField(.eventSourceUserData), SkydiveProtocolConstants.syntheticEventMagic)
         }
     }
