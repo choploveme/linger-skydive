@@ -692,10 +692,69 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
         const result = await run("click 290 300", [windowsMenu, child]);
         expect(result.error).toBe("ambiguous_click_target");
         expect(seen).toEqual(
-          source === "new" ? [290, 200] : source === "remembered" ? [200] : [],
+          source === "new"
+            ? [290, 200]
+            : source === "remembered"
+              ? [200, 290]
+              : [],
         );
         expect(requests).toHaveLength(0);
         expect(sent).toHaveLength(0);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it.each(["same", "different", "center only", "stale"])(
+    "rechecks a remembered Windows menu warning on retry (%s)",
+    async (warning) => {
+      let retry = false;
+      const safetyGate = new SafetyGate({
+        fastDecider: {
+          async decide({ command }) {
+            const center = command.targetPoint![0] === 200;
+            if (retry && center && warning === "stale")
+              executor.onFrameMeta(makeFrameMeta(2));
+            const lowRisk = retry && !center && warning === "center only";
+            return {
+              risk: lowRisk ? 0 : 1,
+              score0to4: lowRisk ? 0 : 4,
+              source: "heuristic",
+              reason:
+                retry && center && warning === "different" ? "other" : "shared",
+            };
+          },
+        },
+      });
+      const { executor, run, requests, sent } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        { safetyGate, beforeApproval: () => {} },
+      );
+      executor.beginTask();
+      try {
+        expect((await run("click 290 300", [windowsMenu])).ok).toBe(true);
+        retry = true;
+        const result = await run("click 290 300", [windowsMenu]);
+        if (warning === "same") {
+          expect(result.ok).toBe(true);
+          expect(requests).toHaveLength(2);
+          expect(requests[1]!.check_id).not.toBe(requests[0]!.check_id);
+          expect(sent).toHaveLength(2);
+          expect(sent[1]!.check_id).toBe(requests[1]!.check_id);
+          expect(sent[1]!.cmds[0]!.target).toMatchObject({ x: 290, y: 300 });
+        } else {
+          expect(result.error).toBe(
+            warning === "stale"
+              ? "stale_control_target"
+              : "ambiguous_click_target",
+          );
+          expect(requests).toHaveLength(1);
+          expect(sent).toHaveLength(1);
+        }
       } finally {
         await executor.endTask();
         executor.dispose();

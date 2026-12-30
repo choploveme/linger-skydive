@@ -3062,44 +3062,60 @@ export class CompanionExecutor implements LiveExecutor {
       (requested.target?.x !== built.compoundCenter.x ||
         requested.target?.y !== built.compoundCenter.y)
     ) {
-      // The primary check can yield between frame metadata and its UIA table.
-      // Validate the pair before looking up the warning at the second point.
-      const current = this.#currentCompoundCommand(
-        built,
-        frame,
-        initialMeta,
-        initialAx,
-      );
-      if (!current) return refuse("stale_control_target");
-      const centerBuilt = {
-        ...built,
-        cmds: [{ ...current, target: built.compoundCenter }],
+      // Each async check can yield between frame metadata and its UIA table.
+      // Validate the pair before looking up either point. Probes are read-only.
+      const probe = (point: "center" | "requested") => {
+        const current = this.#currentCompoundCommand(
+          built,
+          frame,
+          initialMeta,
+          initialAx,
+        );
+        if (!current) return undefined;
+        const candidate =
+          point === "center"
+            ? { ...current, target: built.compoundCenter }
+            : current;
+        const { parsed, ctx } = this.#buildSafetyEvaluationInput(
+          cmd,
+          mode,
+          frame,
+          { ...built, cmds: [candidate] },
+        );
+        const context: SafetyContext = {
+          ...ctx,
+          compoundProbe: {
+            parentRequiringConfirmation:
+              safetyVerdict.outcome === "confirm"
+                ? current.element?.index
+                : undefined,
+          },
+        };
+        return (
+          this.#safetyGate.assessSync(parsed, context) ??
+          this.#safetyGate.assess(parsed, context, signal)
+        );
       };
-      const { parsed, ctx } = this.#buildSafetyEvaluationInput(
-        cmd,
-        mode,
-        frame,
-        centerBuilt,
-      );
-      const probe: SafetyContext = {
-        ...ctx,
-        centerProbe: {
-          parentRequiringConfirmation:
-            safetyVerdict.outcome === "confirm"
-              ? current.element?.index
-              : undefined,
-        },
-      };
-      const center =
-        this.#safetyGate.assessSync(parsed, probe) ??
-        (await this.#safetyGate.assess(parsed, probe, signal));
-      // A remembered risk on a different element is not the same warning,
-      // even if both verdicts use the generic memory reason.
+      const center = await probe("center");
+      if (!center) return refuse("stale_control_target");
+
+      // Memory still requires approval. Only a fresh warning on both points
+      // can establish that a single confirmation covers the same risk.
+      const remembered = "high_risk_element_memory";
+      const primary =
+        safetyVerdict.outcome === "confirm" &&
+        safetyVerdict.reason === remembered &&
+        center.outcome === "confirm" &&
+        center.reason !== remembered
+          ? await probe("requested")
+          : safetyVerdict;
+      if (!primary) return refuse("stale_control_target");
       const sameWarning =
         center.outcome === "confirm" &&
-        safetyVerdict.outcome === "confirm" &&
-        center.reason !== "high_risk_element_memory" &&
-        center.reason === safetyVerdict.reason;
+        primary.outcome === "confirm" &&
+        center.reason !== remembered &&
+        center.rule === primary.rule &&
+        center.reason === primary.reason;
       if (center.outcome !== "allow" && !sameWarning) {
         return refuse("ambiguous_click_target");
       }

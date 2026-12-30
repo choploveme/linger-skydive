@@ -432,7 +432,7 @@ function unrelatedEditor(request: string, el: AxElementEntry | undefined) {
 export interface SafetyContext {
   /** Read-only hit test on a paired UIA table. Parent risk has already
    * been handled when the requested point requires confirmation. */
-  readonly centerProbe?: {
+  readonly compoundProbe?: {
     readonly parentRequiringConfirmation: number | undefined;
   };
   readonly mode: SkydiveMode;
@@ -979,7 +979,7 @@ export class SafetyGate {
           target.observedTargetElement,
         ]) {
           // A shared canvas is not a stable identity for an individual OCR hit.
-          if (!ctx.centerProbe && element && !isContainer(element)) {
+          if (!ctx.compoundProbe && element && !isContainer(element)) {
             this.rememberRiskyElement(element, bundleId, reason);
           }
         }
@@ -996,12 +996,12 @@ export class SafetyGate {
           },
         };
       }
-      // A shared parent must not short-circuit the center's own risk check.
+      // Recheck both points independently when the parent already requires approval.
       // Keep the memory of any distinct element under that point.
       const remembered = (element: AxElementEntry | undefined) =>
         element !== undefined &&
-        element.n !== ctx.centerProbe?.parentRequiringConfirmation &&
-        this.isElementRiskyInMemory(element, bundleId, !ctx.centerProbe);
+        element.n !== ctx.compoundProbe?.parentRequiringConfirmation &&
+        this.isElementRiskyInMemory(element, bundleId, !ctx.compoundProbe);
       if (
         targets.some(
           (target) =>
@@ -1109,7 +1109,7 @@ export class SafetyGate {
         : "INTERACTIVE_STANDARD");
 
     if (decision.risk >= this.#riskConfirmThreshold) {
-      if (!ctx.centerProbe) {
+      if (!ctx.compoundProbe) {
         this.rememberRiskyElement(ctx.targetElement, bundleId, decision.reason);
         this.rememberRiskyElement(
           ctx.observedTargetElement,
