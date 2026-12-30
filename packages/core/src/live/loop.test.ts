@@ -2944,3 +2944,78 @@ describe("LiveLoop & SlowGear", () => {
     await overflowLoop.close();
   });
 });
+
+describe("Guide refusal boundary", () => {
+  it.each(["buffered", "characters", "partial verb", "partial argument"])(
+    "discards the remainder of a rejected step and allows fresh guidance (%s)",
+    async (delivery) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        getMode: () => "guide",
+      });
+      executor.onExecute = (cmd) =>
+        cmd.verb === "click" ? { ok: false, error: "guide_mode_readonly" } : {};
+      const batch =
+        'say "I see the option"\nclick 200 400\nsay "It was applied"\ndone "Changed"\n';
+      const errors: string[] = [];
+      const completions: string[] = [];
+      loop.on((event) => {
+        if (event.type === "parse_error") errors.push(event.error.raw);
+        if (
+          event.type === "command.dispatched" &&
+          event.command.verb === "done"
+        ) {
+          completions.push(event.command.raw);
+        }
+      });
+      // The executor refuses the click after the parser has already buffered
+      // part of the next line. A complete earlier syntax error must survive.
+      const crossing: FastHandler = async function* () {
+        const cut =
+          batch.indexOf('say "It') + (delivery === "partial verb" ? 2 : 3);
+        if (delivery === "partial verb") yield "badverb\n";
+        yield batch.slice(0, cut);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        yield batch.slice(cut);
+      };
+      model.enqueueFast(
+        delivery === "buffered"
+          ? [batch]
+          : delivery === "characters"
+            ? Array.from(batch)
+            : crossing,
+        ['say "Please select it yourself"\ndone "Guided"'],
+      );
+      model.enqueueSlow({
+        content:
+          '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+        elapsedMs: 10,
+      });
+      try {
+        await loop.submitTask("Select the option");
+        expect(errors).toEqual(delivery === "partial verb" ? ["badverb"] : []);
+        expect(completions).toEqual(['done "Guided"']);
+        expect(executor.calls.map((c) => c.command.raw)).toEqual([
+          'say "I see the option"',
+          "click 200 400",
+          'say "Please select it yourself"',
+        ]);
+        const next = model.fastRequests[1]?.map(extractMessageText).join("\n");
+        expect(next).toContain("guide_mode_readonly");
+        expect(next).toContain('say "I see the option"');
+        expect(next).not.toContain("It was applied");
+        expect(next).not.toContain('done "Changed"');
+        expect(next).not.toContain("# interrupted by user");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+});
