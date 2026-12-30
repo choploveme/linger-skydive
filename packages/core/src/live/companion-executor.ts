@@ -14,6 +14,7 @@
 import { DemandAxCoordinator } from "./demand-ax.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   activeImageHeight,
   activeImageWidth,
@@ -626,6 +627,7 @@ interface ProjectedPoint {
 interface BuiltGuiCommands {
   readonly observedButton?: string;
   readonly cmds: readonly ComputerCommandItem[];
+  readonly compoundCenter?: ComputerCommandTargetPoint;
   readonly landing?: [number, number];
   readonly holdsInput: boolean;
   readonly releasesMouse: boolean;
@@ -3029,6 +3031,8 @@ export class CompanionExecutor implements LiveExecutor {
     ) {
       return refuse("stale_control_target");
     }
+    const initialAx = this.#latestAx;
+    const initialMeta = this.#latestMeta;
     const actionId = this.#randomId();
     const safetyVerdict =
       this.assessCommandSafetySync(cmd, frame, built, actionId) ??
@@ -3049,6 +3053,32 @@ export class CompanionExecutor implements LiveExecutor {
             ? "secure_input_blocked"
             : `safety_blocked:${safetyVerdict.reason}`;
       return refuse(legacyError, built.landing, safetyVerdict);
+    }
+
+    const requested = built.cmds[0];
+    if (
+      built.compoundCenter &&
+      requested &&
+      (requested.target?.x !== built.compoundCenter.x ||
+        requested.target?.y !== built.compoundCenter.y)
+    ) {
+      // The main action can carry a warning absent from the arrow. Check
+      // both locations, but only the requested point can be dispatched.
+      const centerBuilt = {
+        ...built,
+        cmds: [{ ...requested, target: built.compoundCenter }],
+      };
+      const center =
+        this.assessCommandSafetySync(cmd, frame, centerBuilt) ??
+        (await this.assessCommandSafety(cmd, frame, signal, centerBuilt));
+      // The first check can put the control in risk memory. Confirmation
+      // still belongs to the actual command, even if the reasons differ.
+      if (
+        center.outcome !== "allow" &&
+        !(center.outcome === "confirm" && safetyVerdict.outcome === "confirm")
+      ) {
+        return refuse("ambiguous_click_target");
+      }
     }
 
     if (
@@ -3177,6 +3207,7 @@ export class CompanionExecutor implements LiveExecutor {
           this.#buildGuiCommands(cmd, frame, {
             skipAxSnap: retriedAxFallback,
           }) ?? built;
+        if (built.compoundCenter) return refuse("stale_control_target");
       }
 
       if (needsLease && !this.#ensureTaskLease()) {
@@ -3250,6 +3281,16 @@ export class CompanionExecutor implements LiveExecutor {
       // pair the new frame number with a previously checked AX handle or PID.
       if (localScroll && !localScroll.current(frame)) {
         return refuse("stale_scroll_target");
+      }
+      // Both parts were evaluated against a single observation. An identical
+      // retransmission is fine, but a reused table ID alone is insufficient.
+      if (
+        built.compoundCenter &&
+        (!isDeepStrictEqual(initialAx, this.#latestAx) ||
+          !isDeepStrictEqual(initialMeta, this.#latestMeta) ||
+          this.#isSecureInputActive(frame))
+      ) {
+        return refuse("stale_control_target");
       }
       if (binding) {
         if (
@@ -3373,6 +3414,7 @@ export class CompanionExecutor implements LiveExecutor {
         !binding &&
         !receipt.ok &&
         !localScroll &&
+        !built.compoundCenter &&
         !retriedAxFallback &&
         !approvedGrant &&
         !signal.aborted &&
@@ -3393,6 +3435,7 @@ export class CompanionExecutor implements LiveExecutor {
         !binding &&
         !receipt.ok &&
         !localScroll &&
+        !built.compoundCenter &&
         !retriedContext &&
         !signal.aborted &&
         receipt.error !== "user_input_superseded_frame" &&
@@ -4478,14 +4521,22 @@ export class CompanionExecutor implements LiveExecutor {
             : this.#resolveAxHit(pt.gx, pt.gy, cmd.exactControl);
         if (axMatch) {
           const [bx, by, bw, bh] = axMatch.element.bounds;
+          // Windows UIA may expose the arrow and the main action or edit
+          // area as a single split button or combo box.
+          const compound =
+            this.#targetOs === "windows" &&
+            (axMatch.element.role === "AXMenuButton" ||
+              axMatch.element.role === "AXPopUpButton");
           const preservePoint =
             !cmd.exactControl &&
             this.#getMode() === "drive" &&
-            POSITIONAL_AX_ROLES.has(axMatch.element.role);
+            (compound || POSITIONAL_AX_ROLES.has(axMatch.element.role));
           // Windows center() uses integer division for element bounds.
           const center = this.#targetOs === "windows" ? Math.floor : round2;
-          const cx = preservePoint ? pt.gx : center(bx + bw / 2);
-          const cy = preservePoint ? pt.gy : center(by + bh / 2);
+          const centerX = center(bx + bw / 2);
+          const centerY = center(by + bh / 2);
+          const cx = preservePoint ? pt.gx : centerX;
+          const cy = preservePoint ? pt.gy : centerY;
           const snappedLanding = this.#unprojectGlobalPoint(cx, cy, frame);
           const wireVerb = isDouble ? "double" : "click";
           const wireArgs = isDouble
@@ -4509,6 +4560,9 @@ export class CompanionExecutor implements LiveExecutor {
                 click_count: isDouble ? 2 : 1,
               },
             ],
+            ...(compound && preservePoint
+              ? { compoundCenter: makeTarget(centerX, centerY, pt.displayId) }
+              : {}),
             observedButton:
               this.#onVoiceReceipt &&
               axMatch.element.role === "AXButton" &&
