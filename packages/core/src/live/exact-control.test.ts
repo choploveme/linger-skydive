@@ -1107,18 +1107,21 @@ describe("control identity across app qualification", () => {
     },
   );
 
-  it("prefers a complete label even when its prefix is already selected", async () => {
-    const result = await runScene({
-      goal: "Click Workspace",
-      target: { name: "Workspace" },
-      extra: { name: "Work", value: "1" },
-      meta: { frontmost_app: "Space" },
-    });
-    expect(result.sent).toHaveLength(1);
-    expect(result.sent[0]?.cmds[0]?.element?.index).toBe(2);
-    expect(result.fast + result.slow).toBe(0);
-    expect(result.turn.status).toBe("completed");
-  });
+  it.each(["Workspace", "Work Space"])(
+    "prefers the full label %s even when its prefix is already selected",
+    async (name) => {
+      const result = await runScene({
+        goal: "Click " + name,
+        target: { name },
+        extra: { name: "Work", value: "1" },
+        meta: { frontmost_app: "Space" },
+      });
+      expect(result.sent).toHaveLength(1);
+      expect(result.sent[0]?.cmds[0]?.element?.index).toBe(2);
+      expect(result.fast + result.slow).toBe(0);
+      expect(result.turn.status).toBe("completed");
+    },
+  );
 
   it("confirms the resolved view for a spaced app qualifier", async () => {
     const result = await runScene({
