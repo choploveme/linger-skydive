@@ -5442,7 +5442,10 @@ export class LiveLoop {
     );
 
     if (input.executionFrame)
-      this.#executor.freezeActionBasis?.(input.executionFrame);
+      this.#executor.freezeActionBasis?.(
+        input.executionFrame,
+        input.targetGoal,
+      );
     const useHints =
       this.#params.fastAxHints === "auto"
         ? !this.#onDemandAx()

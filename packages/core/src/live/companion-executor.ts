@@ -257,6 +257,27 @@ export function resolveMacAppName(rawName: string): string {
   return mapped ?? trimmed;
 }
 
+// A bare filename can pass the domain parser. Only an explicit request for
+// one named file contradicts inferring a website from that same literal.
+function requestedFileName(goal?: string): string | undefined {
+  if (!goal || /[\r\n|]/u.test(goal)) return;
+  const text = goal
+    .trim()
+    .toLowerCase()
+    .replace(/[.!。！]$/u, "");
+  const name =
+    /^(?:please )?open (?:the )?file (?:named )?(.+)$/u.exec(text)?.[1] ??
+    /^(?:please )?open (?:the )?(.+) file$/u.exec(text)?.[1] ??
+    /^(?:请)?打开文件 *(.+)$/u.exec(text)?.[1] ??
+    /^(?:请)?打开 *(.+)文件$/u.exec(text)?.[1];
+  const literal = name
+    ?.trim()
+    .replace(/[“”]/gu, '"')
+    .replace(/[‘’]/gu, "'")
+    .replace(/^(["'])(.+)\1$/u, "$2");
+  return literal && !/[\s/\\:?#]/u.test(literal) ? literal : undefined;
+}
+
 function isProtectedMacOpenTarget(rawName: string): boolean {
   const lower = rawName
     .trim()
@@ -1185,7 +1206,13 @@ export class CompanionExecutor implements LiveExecutor {
     }
   }
 
-  #actionBasis: { frame: LiveFrame; ax: AxElementsData } | undefined;
+  #actionBasis:
+    | {
+        frame: LiveFrame;
+        ax: AxElementsData | undefined;
+        fileName: string | undefined;
+      }
+    | undefined;
   // One-use local binding. Any new observation invalidates the old reference,
   // even if its producer reused frame sequence, table id and element index.
   #controlBinding?: {
@@ -2465,12 +2492,15 @@ export class CompanionExecutor implements LiveExecutor {
 
   // A second scan can replace a table on the very same capture. Freeze
   // the observation used for this step before any tokens are dispatched.
-  freezeActionBasis(frame: LiveFrame): void {
-    const ax = this.#latestAx;
-    this.#actionBasis =
-      ax?.scan && ax.frame_seq === frame.companionSeq
-        ? { frame, ax }
+  freezeActionBasis(frame: LiveFrame, targetGoal?: string): void {
+    const latest = this.#latestAx;
+    const ax =
+      latest?.scan && latest.frame_seq === frame.companionSeq
+        ? latest
         : undefined;
+    const fileName =
+      this.#targetOs === "macos" ? requestedFileName(targetGoal) : undefined;
+    this.#actionBasis = ax || fileName ? { frame, ax, fileName } : undefined;
   }
 
   invalidateAx(): void {
@@ -3060,7 +3090,7 @@ export class CompanionExecutor implements LiveExecutor {
       )
     ) {
       this.#onAxObservation?.("axTargetSwaps");
-      if (frame && this.#actionBasis?.frame === frame)
+      if (frame && this.#actionBasis?.frame === frame && this.#actionBasis.ax)
         this.#useAx(this.#actionBasis.ax, true);
       if (this.#latestAx) this.#useAx(this.#latestAx, true);
       this.#logger.warn("skydive.live.target_swap_blocked", {
@@ -3068,6 +3098,21 @@ export class CompanionExecutor implements LiveExecutor {
         frame_seq: frame?.companionSeq,
       });
       return refuse("target_swap_detected", undefined, safetyVerdict);
+    }
+
+    // Both direct and companion open paths can interpret a bare filename as
+    // a site. Reject only a literal match against this step's file request.
+    if (
+      cmd.verb === "open_url" &&
+      frame &&
+      this.#actionBasis?.frame === frame &&
+      this.#actionBasis.fileName &&
+      this.#actionBasis.fileName ===
+        String(cmd.args.url ?? "")
+          .trim()
+          .toLowerCase()
+    ) {
+      return refuse("invalid_open_url", undefined, safetyVerdict);
     }
 
     if (mode === "dry-run" && !this.#transport.isClientConnected) {

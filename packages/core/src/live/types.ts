@@ -151,7 +151,7 @@ export interface LiveExecutor {
     frame: LiveFrame,
     signal: AbortSignal,
   ): Promise<void> | undefined;
-  freezeActionBasis?(frame: LiveFrame): void;
+  freezeActionBasis?(frame: LiveFrame, targetGoal?: string): void;
   discardLocalCommand?(command: LiveCommand): void;
   planExactControl?(
     goal: string,
