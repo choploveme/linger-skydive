@@ -1035,6 +1035,15 @@ impl Session {
         if !self.can_capture() {
             return Ok(None);
         }
+        // Retiring observations after cancellation, takeover or a privacy
+        // boundary empties history. Discard the monitor cache before the next
+        // sample, including a delayed wake. Explicit inspections also need a
+        // new sample even when a static desktop has no pending WGC update.
+        if opened.is_none()
+            && (self.history.is_empty() || self.privacy_suppressed || !request.is_null())
+        {
+            b.pause_capture();
+        }
         clear_runtime_capture_stamp();
         let capture_started = monotonic_ms();
         let f = match opened {
@@ -1048,7 +1057,7 @@ impl Session {
         let (capture_mono_ms, frame_is_fresh) =
             compute_capture_monotonic_ms(capture_started, capture_stamp);
         self.safe(&f)?;
-        if !frame_is_fresh && request.is_null() && opened.is_none() {
+        if !frame_is_fresh && (request.is_null() || self.privacy_suppressed) && opened.is_none() {
             // No new pixels on this periodic tick. Keep the last full frame.
             return Ok(None);
         }
@@ -2188,6 +2197,8 @@ mod tests {
         locked_display: Option<u32>,
         static_peek_count: usize,
         capture_calls: usize,
+        static_screen: bool,
+        cached_at: Option<Instant>,
         disable_during_capture: Option<Arc<AtomicU64>>,
         shortcuts: Vec<String>,
         mic_actions: Vec<String>,
@@ -2218,6 +2229,8 @@ mod tests {
                 locked_display: None,
                 static_peek_count: 0,
                 capture_calls: 0,
+                static_screen: false,
+                cached_at: None,
                 disable_during_capture: None,
                 shortcuts: Vec::new(),
                 mic_actions: Vec::new(),
@@ -2336,8 +2349,16 @@ mod tests {
         fn poll(&mut self) -> Vec<(&'static str, Value)> {
             self.queued_events.drain(..).collect()
         }
+        fn pause_capture(&mut self) {
+            self.cached_at = None;
+        }
         fn capture(&mut self) -> Result<Frame> {
             self.capture_calls += 1;
+            if self.static_screen {
+                let fresh = self.cached_at.is_none();
+                let stamp = *self.cached_at.get_or_insert_with(Instant::now);
+                TEST_CAPTURE_STAMP_OVERRIDE.with(|c| c.set(Some((fresh, stamp))));
+            }
             if let Some(epoch) = self.disable_during_capture.take() {
                 epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -2967,6 +2988,65 @@ mod tests {
         assert!(messages
             .iter()
             .any(|m| m["data"]["cmd_id"] == "stale" && m["data"]["ok"] == false));
+    }
+
+    #[test]
+    fn static_screen_after_cancel_and_inspect_gets_fresh_window_and_ax() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.static_screen = true;
+        let (result, messages) = run_messages(
+            &mut backend,
+            &[
+                json!({"type":"session.created","data":{"mode":"drive","frame_rate":1}}),
+                json!({"type":"turn.cancel","data":{"cancel_id":"confirmed"}}),
+                json!({"type":"computer.inspect.request","data":{"request_id":"after-cancel"}}),
+                json!({"type":"computer.commands","data":{"cmd_id":"fresh","mode":"drive","lease_epoch":6,"frame_seq":3,"frame_gen":2,"cmds":[{"verb":"type","args":["new"]}]}}),
+            ],
+        );
+        result.unwrap();
+        let frames: Vec<_> = messages
+            .iter()
+            .filter(|m| m["type"] == "media.frame.meta")
+            .map(|m| &m["data"])
+            .collect();
+        assert!(frames.len() >= 3);
+        assert_eq!(frames[1]["frame_gen"], 2);
+        assert_eq!(frames[2]["request_id"], "after-cancel");
+        for pair in frames.windows(2) {
+            assert!(
+                pair[1]["capture_monotonic_ms"].as_f64().unwrap()
+                    > pair[0]["capture_monotonic_ms"].as_f64().unwrap()
+            );
+            assert_eq!(pair[1]["capture_window_id"], 42);
+            assert!(messages
+                .iter()
+                .any(|m| m["type"] == "ax.elements" && m["data"]["frame_seq"] == pair[1]["seq"]));
+        }
+        assert_eq!(backend.executed_verbs, ["type"]);
+    }
+
+    #[test]
+    fn static_screen_after_privacy_waits_for_an_actual_new_sample() {
+        let mut backend = MockDesktopBackend::new_ready();
+        backend.static_screen = true;
+        let mut session = Session {
+            active: true,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let mut w = Wire {
+            out: &mut out,
+            seq: 0,
+        };
+        session.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        session.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        assert_eq!(session.seq, 1);
+        session.retire_observations();
+        session.privacy_suppressed = true;
+        session.observe(&mut backend, &mut w, &Value::Null).unwrap();
+        assert_eq!(session.seq, 2);
+        assert!(!session.privacy_suppressed);
+        assert_eq!(session.history.back().unwrap().frame.window_id, Some(42));
     }
 
     #[test]
