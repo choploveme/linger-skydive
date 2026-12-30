@@ -364,6 +364,101 @@ function countMessageImages(msg: ChatMessage | undefined): number {
 // Tests
 // ---------------------------------------------------------------------------
 
+describe("Slow plan handoff", () => {
+  it.each(["capped", "rescued", "mixed", "paused", "accepted", "fallback"])(
+    "records the adopted decision in both histories (%s)",
+    async (scenario) => {
+      const clock = new FakeClock();
+      const model = new FakeModel();
+      const metrics = new FakeMetrics();
+      const rejected = "recall_history last 13m";
+      const initial = "recall_history last 1m";
+      const followUp = 'say "Please clarify."';
+      const executed = scenario === "accepted" || scenario === "capped";
+      const paused = scenario === "paused";
+      const loop = new LiveLoop({
+        model,
+        metrics,
+        executor: new FakeExecutor(clock),
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        params: {
+          slowMaxToolRounds: executed ? 1 : scenario === "mixed" ? 3 : 0,
+        },
+      });
+      const plan =
+        scenario === "accepted" || scenario === "fallback"
+          ? followUp
+          : scenario === "mixed"
+            ? [followUp, rejected].join("\n")
+            : rejected;
+      const decision = (text: string): LiveSlowCompletion => ({
+        content: JSON.stringify({
+          goal_met: false,
+          keep_running: !paused,
+          next_plan: text,
+          user_reply: "",
+          progress_made: true,
+          stuck: false,
+        }),
+        elapsedMs: 1,
+      });
+      model.enqueueFast(
+        ['escalate "check the report"\n'],
+        [followUp + '\ndone "asked"\n'],
+      );
+      if (executed) model.enqueueSlow(decision(initial));
+      if (scenario === "rescued")
+        model.enqueueSlow({ content: "Please reformat.", elapsedMs: 1 });
+      if (scenario === "fallback") {
+        model.enqueueSlow({
+          content: JSON.stringify({ note: rejected }),
+          reasoning: decision(plan).content,
+          elapsedMs: 1,
+        });
+      } else {
+        model.enqueueSlow(decision(plan));
+      }
+      const parsed: unknown[] = [];
+      loop.onDiagnostic((event, data) => {
+        if (event === "slow.parse") parsed.push(data.plan);
+      });
+      try {
+        const result = await loop.submitTask(
+          "Check the report and ask if unclear.",
+        );
+        expect(parsed).toContain(plan);
+        expect(metrics.counters.toolRounds).toBe(executed ? 1 : 0);
+        expect(model.fastRequests).toHaveLength(paused ? 1 : 2);
+        expect(model.slowRequests).toHaveLength(
+          executed || scenario === "rescued" ? 2 : 1,
+        );
+        if (executed) {
+          expect(model.slowRequests[1]?.map(extractMessageText)).toContain(
+            decision(initial).content,
+          );
+        }
+        if (paused) {
+          expect(result.status).toBe("paused");
+        } else {
+          const sent = model.fastRequests[1]!.map(extractMessageText);
+          expect(sent.join("\n")).not.toContain(rejected);
+          const adopted = sanitizeSlowPlanForFastGear(plan);
+          expect(sent.at(-2)).toBe(decision(adopted).content);
+          expect(sent.at(-1)).toContain("Follow Arbiter next_plan: " + adopted);
+        }
+        expect(JSON.stringify(loop.ledger.messages())).not.toContain(rejected);
+        expect(
+          JSON.stringify(loop.history.recall("recall_history last 5m")),
+        ).not.toContain(rejected);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+});
+
 describe("single-target ROI review", () => {
   const plan = (next_plan: string): LiveSlowCompletion => ({
     content: JSON.stringify({ goal_met: false, keep_running: true, next_plan }),
