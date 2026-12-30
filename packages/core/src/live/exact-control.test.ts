@@ -1057,3 +1057,79 @@ describe("spoken exact control activation", () => {
     },
   );
 });
+
+describe("control identity across app qualification", () => {
+  it.each([
+    ["Switch to Workspace", "Work", "Space", false],
+    ["Select Workspace", "Work", "Space", true],
+    ["Click on Team Notebook", "Team Note", "Book", false],
+    ["Click Version12", "Version1", "2", false],
+    ["点击ＷｏｒｋＳｐａｃｅ", "Work", "Space", false],
+    ["Click Work-Space", "Work-", "Space", false],
+  ] as const)(
+    "does not shorten a word in %s",
+    async (goal, name, app, selected) => {
+      const result = await runScene({
+        demand: true,
+        goal,
+        selected,
+        target: { name },
+        meta: { frontmost_app: app },
+      });
+      expect(result.sent).toEqual([]);
+      expect(result.lookups).toEqual([1]);
+      expect(result.fast).toBeGreaterThan(0);
+      expect(result.requests[0]).toContain(goal);
+    },
+  );
+
+  it.each([
+    ["Work Space", "Work", "Space"],
+    ["图表报表", "图表", "报表"],
+    ["Workspace", "Work", "Space"],
+  ])(
+    "does not interpret the bound label %s as a fresh request",
+    async (name, after, app) => {
+      const result = await runScene({
+        goal: "Select " + name,
+        target: { name },
+        postTarget: { name: after },
+        meta: { frontmost_app: app },
+        demand: true,
+      });
+      expect(result.sent).toHaveLength(1);
+      expect(result.fast + result.slow).toBe(0);
+      expect(result.lookups).toEqual([1, 2]);
+      expect(result.turn).toMatchObject({
+        status: "failed",
+        reason: "control_effect_unconfirmed",
+      });
+    },
+  );
+
+  it("prefers a complete label even when its prefix is already selected", async () => {
+    const result = await runScene({
+      goal: "Click Workspace",
+      target: { name: "Workspace" },
+      extra: { name: "Work", value: "1" },
+      meta: { frontmost_app: "Space" },
+    });
+    expect(result.sent).toHaveLength(1);
+    expect(result.sent[0]?.cmds[0]?.element?.index).toBe(2);
+    expect(result.fast + result.slow).toBe(0);
+    expect(result.turn.status).toBe("completed");
+  });
+
+  it("confirms the resolved view for a spaced app qualifier", async () => {
+    const result = await runScene({
+      demand: true,
+      goal: "Select Work Space",
+      target: { name: "Work" },
+      meta: { frontmost_app: "Space" },
+      postTarget: { name: " WORK " },
+    });
+    expect(result.sent).toHaveLength(1);
+    expect(result.fast + result.slow).toBe(0);
+    expect(result.turn.status).toBe("completed");
+  });
+});
