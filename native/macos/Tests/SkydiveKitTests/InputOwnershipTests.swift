@@ -957,10 +957,11 @@ final class InputOwnershipTests: XCTestCase {
         XCTAssertFalse(chord.last?.flags.contains(.maskSecondaryFn) ?? true)
     }
 
-    func testEmergencyReleaseKeepsBackgroundAndOrdinaryKeysOnPrivateSource() throws {
-        // A private source can report the session state ID on a CI runner.
-        // Trace the supplied source before drainHeld overwrites user data.
-        let source = try XCTUnwrap(CGEventSource(stateID: .privateState))
+    func testEmergencyReleasePreservesSuppliedSourceForBackgroundAndOrdinaryKeys() throws {
+        // Non-console runners can return nil for privateState. A tagged
+        // session source still distinguishes reuse from creating a new one.
+        let privateSource = CGEventSource(stateID: .privateState)
+        let source = try XCTUnwrap(privateSource ?? CGEventSource(stateID: .combinedSessionState))
         source.userData = 0x51A7
         func release(_ code: CGKeyCode, pid: pid_t?) throws -> Int64 {
             let event = try XCTUnwrap(ModifierTracker.keyUpEvent(
@@ -981,6 +982,12 @@ final class InputOwnershipTests: XCTestCase {
         tracker.markKeyDown("right", code: 124, targetPID: 9876)
         XCTAssertEqual(tracker.releaseIfPermitted(at: .zero), ["key:a", "key:right"])
         XCTAssertEqual(targets, [nil, 9876])
+        if privateSource != nil {
+            for event in events {
+                XCTAssertNotEqual(event.getIntegerValueField(.eventSourceStateID),
+                                  Int64(CGEventSourceStateID.combinedSessionState.rawValue))
+            }
+        }
         XCTAssertEqual(events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [0, 124])
         for event in events {
             XCTAssertEqual(event.type, .keyUp)
