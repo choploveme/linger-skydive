@@ -257,25 +257,15 @@ export function resolveMacAppName(rawName: string): string {
   return mapped ?? trimmed;
 }
 
-// A bare filename can pass the domain parser. Only an explicit request for
-// one named file contradicts inferring a website from that same literal.
-function requestedFileName(goal?: string): string | undefined {
-  if (!goal || /[\r\n|]/u.test(goal)) return;
-  const text = goal
-    .trim()
-    .toLowerCase()
-    .replace(/[.!。！]$/u, "");
-  const name =
-    /^(?:please )?open (?:the )?file (?:named )?(.+)$/u.exec(text)?.[1] ??
-    /^(?:please )?open (?:the )?(.+) file$/u.exec(text)?.[1] ??
-    /^(?:请)?打开文件 *(.+)$/u.exec(text)?.[1] ??
-    /^(?:请)?打开 *(.+)文件$/u.exec(text)?.[1];
-  const literal = name
-    ?.trim()
-    .replace(/[“”]/gu, '"')
-    .replace(/[‘’]/gu, "'")
-    .replace(/^(["'])(.+)\1$/u, "$2");
-  return literal && !/[\s/\\:?#]/u.test(literal) ? literal : undefined;
+// URL parsers can silently repair missing slashes, whitespace and backslashes.
+// An open_url command must already identify a web destination on the wire.
+function isExplicitWebUrl(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const url = value.trim();
+  if (!/^https?:\/\/[^/?#]/i.test(url) || /[\s\p{Cc}\\]/u.test(url))
+    return false;
+  const parsed = URL.parse(url);
+  return Boolean(parsed?.hostname);
 }
 
 function isProtectedMacOpenTarget(rawName: string): boolean {
@@ -1206,13 +1196,7 @@ export class CompanionExecutor implements LiveExecutor {
     }
   }
 
-  #actionBasis:
-    | {
-        frame: LiveFrame;
-        ax: AxElementsData | undefined;
-        fileName: string | undefined;
-      }
-    | undefined;
+  #actionBasis: { frame: LiveFrame; ax: AxElementsData } | undefined;
   // One-use local binding. Any new observation invalidates the old reference,
   // even if its producer reused frame sequence, table id and element index.
   #controlBinding?: {
@@ -2492,15 +2476,12 @@ export class CompanionExecutor implements LiveExecutor {
 
   // A second scan can replace a table on the very same capture. Freeze
   // the observation used for this step before any tokens are dispatched.
-  freezeActionBasis(frame: LiveFrame, targetGoal?: string): void {
-    const latest = this.#latestAx;
-    const ax =
-      latest?.scan && latest.frame_seq === frame.companionSeq
-        ? latest
+  freezeActionBasis(frame: LiveFrame): void {
+    const ax = this.#latestAx;
+    this.#actionBasis =
+      ax?.scan && ax.frame_seq === frame.companionSeq
+        ? { frame, ax }
         : undefined;
-    const fileName =
-      this.#targetOs === "macos" ? requestedFileName(targetGoal) : undefined;
-    this.#actionBasis = ax || fileName ? { frame, ax, fileName } : undefined;
   }
 
   invalidateAx(): void {
@@ -3027,6 +3008,17 @@ export class CompanionExecutor implements LiveExecutor {
       return refuse("guide_mode_readonly", undefined, guideVerdict);
     }
 
+    // Validate while open_url is still distinct from open_app. Both become
+    // "open" on the companion and a bare name can resolve to an application.
+    if (cmd.verb === "open_url" && !isExplicitWebUrl(cmd.args.url)) {
+      return refuse("invalid_open_url", undefined, {
+        outcome: "block",
+        rule: "rule1_hard_deny",
+        reason: "invalid_open_url",
+        risk: 1,
+      });
+    }
+
     const initialBuilt =
       cmd.verb === "hold_key"
         ? {
@@ -3090,7 +3082,7 @@ export class CompanionExecutor implements LiveExecutor {
       )
     ) {
       this.#onAxObservation?.("axTargetSwaps");
-      if (frame && this.#actionBasis?.frame === frame && this.#actionBasis.ax)
+      if (frame && this.#actionBasis?.frame === frame)
         this.#useAx(this.#actionBasis.ax, true);
       if (this.#latestAx) this.#useAx(this.#latestAx, true);
       this.#logger.warn("skydive.live.target_swap_blocked", {
@@ -3098,21 +3090,6 @@ export class CompanionExecutor implements LiveExecutor {
         frame_seq: frame?.companionSeq,
       });
       return refuse("target_swap_detected", undefined, safetyVerdict);
-    }
-
-    // Both direct and companion open paths can interpret a bare filename as
-    // a site. Reject only a literal match against this step's file request.
-    if (
-      cmd.verb === "open_url" &&
-      frame &&
-      this.#actionBasis?.frame === frame &&
-      this.#actionBasis.fileName &&
-      this.#actionBasis.fileName ===
-        String(cmd.args.url ?? "")
-          .trim()
-          .toLowerCase()
-    ) {
-      return refuse("invalid_open_url", undefined, safetyVerdict);
     }
 
     if (mode === "dry-run" && !this.#transport.isClientConnected) {
@@ -3578,31 +3555,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestMeta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
 
     if (cmd.verb === "open_url") {
-      const rawUrl = String(cmd.args.url ?? "").trim();
-      if (!rawUrl) {
-        return this.#finishResult(cmd, startedAt, false, "missing_url");
-      }
-      const normalizedUrl = /^[a-z][a-z0-9+.-]*:/i.test(rawUrl)
-        ? rawUrl
-        : `https://${rawUrl}`;
-      let parsedScheme: string;
-      try {
-        parsedScheme = new URL(normalizedUrl).protocol.toLowerCase();
-      } catch {
-        return this.#finishResult(cmd, startedAt, false, "invalid_url");
-      }
-      if (
-        parsedScheme !== "http:" &&
-        parsedScheme !== "https:" &&
-        parsedScheme !== "mailto:"
-      ) {
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          "unsupported_url_scheme",
-        );
-      }
+      const url = String(cmd.args.url).trim();
       this.#onStatusLabel?.(
         "working",
         "Opening link...",
@@ -3610,7 +3563,7 @@ export class CompanionExecutor implements LiveExecutor {
         this.#latestAx?.table_id,
       );
       const urlTargetDisplay = this.#findOtherDisplayForBrowser();
-      const res = await execFileAsync("open", [normalizedUrl], 5_000, signal);
+      const res = await execFileAsync("open", [url], 5_000, signal);
       if (!res.ok) {
         return this.#finishResult(
           cmd,
