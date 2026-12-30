@@ -28,7 +28,10 @@ import {
   WebSocketFrameDecoder,
 } from "../transport/rfc6455.js";
 import { SkydiveControlClient } from "../transport/uds-client.js";
-import { SKYDIVE_LOOPBACK_WS_TEST_TOKEN } from "../voice/realtime-provider.js";
+import {
+  buildVoiceTurnSummaryPayload,
+  SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
+} from "../voice/realtime-provider.js";
 import type { TtsAdapter } from "../voice/tts-adapter.js";
 import { CompanionExecutor } from "./companion-executor.js";
 import {
@@ -1207,6 +1210,71 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
 
     await host.stop("shutdown");
   });
+
+  it.each([
+    ["user stop", "cancelled", "user_stop"],
+    ["takeover", "cancelled", "nack:user_takeover"],
+    ["new request", "superseded", "superseded_by_voice"],
+    ["review error", "failed", undefined],
+    ["an earlier reply", "cancelled", "user_stop"],
+  ] as const)(
+    "does not publish an interrupted completion after %s",
+    async (scenario, status, reason) => {
+      const { hostTransport } = createInMemoryCompanionTransportPair();
+      const answer =
+        scenario === "an earlier reply" ? "The title is Budget." : undefined;
+      const host = new LiveSkydiveHost({
+        transport: hostTransport,
+        dbPath: ":memory:",
+        enableLocalScreenCaptureFallback: false,
+        settings: { mode: "drive", spokenRepliesEnabled: false },
+        params: { reflectMode: "always" },
+        liveModel: {
+          async *streamFast() {
+            if (answer) yield `say ${JSON.stringify(answer)}\n`;
+            yield 'done "All rows are selected."\n';
+          },
+          async completeSlow() {
+            if (scenario === "review error") throw new Error("review failed");
+            if (scenario === "new request")
+              host.loop.supersedeActive("superseded_by_voice");
+            else if (scenario === "takeover")
+              void host.loop.stop("nack:user_takeover");
+            else host.stopSession();
+            return {
+              content:
+                '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+              elapsedMs: 1,
+            };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 8192;
+          },
+        },
+      });
+      try {
+        await host.start();
+        const result = await host.runTurn("Check the title and selection.");
+        expect(result.status).toBe(status);
+        expect(result.cancelledReason).toBe(reason);
+        expect(result.ok).toBe(false);
+        expect(result.records.at(-1)?.command.text).toBe(
+          "All rows are selected.",
+        );
+        expect(result.doneSummary).toBeUndefined();
+        expect(result.supersededDone).toBe(true);
+        const history = host.history()[0]!;
+        expect(history.summary).toBeUndefined();
+        expect(history.replies).toEqual(answer ? [answer] : []);
+        const feedback = buildVoiceTurnSummaryPayload(result);
+        expect(feedback.done_summary).toBeUndefined();
+        expect(feedback.answer).toBe(answer);
+      } finally {
+        await host.stop();
+      }
+    },
+  );
 
   it("case 14: scripted live session exercises frames, proactive watch, partial speech, GUI task + motion push + slow tool round with all metrics counters > 0 and activeProviderProfile === 'local-vllm'", async () => {
     let clockNow = 1_700_000_000_000;

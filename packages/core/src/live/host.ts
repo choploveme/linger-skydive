@@ -6337,6 +6337,12 @@ export class LiveSkydiveHost extends EventEmitter {
         completedEvent.status === "superseded"
           ? (completedEvent.reason ?? completedEvent.status)
           : undefined;
+      // A done command can arrive before review. Preserve the audit record
+      // and delivered speech, but never publish an interrupted claim.
+      const supersededDone =
+        (cancelledReason !== undefined || completedEvent.status === "failed") &&
+        collector.doneSummary !== undefined;
+      if (supersededDone) delete collector.doneSummary;
       const humanVerificationPaused =
         completedEvent.status === "stuck" &&
         collector.sawHumanVerificationChallenge &&
@@ -6464,6 +6470,7 @@ export class LiveSkydiveHost extends EventEmitter {
         turnId,
         ok,
         status: effectiveStatus,
+        ...(supersededDone ? { supersededDone: true } : {}),
         ...(collector.doneSummary !== undefined
           ? { doneSummary: collector.doneSummary }
           : {}),

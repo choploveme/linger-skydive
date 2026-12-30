@@ -177,7 +177,11 @@ export function buildVoiceTurnSummaryPayload(
     if (command.verb === "done") lastDone = text;
     else replies.add(text);
   }
-  const extractedAnswer = [...replies].join("\n") || trimmedDone || lastDone;
+  // Do not resurrect an interrupted claim from its raw command record.
+  const extractedAnswer =
+    [...replies].join("\n") ||
+    trimmedDone ||
+    (result.supersededDone ? undefined : lastDone);
 
   const pendingConfirm: SummarizedVoicePendingConfirm | undefined =
     awaitingConfirm && unexecutedConfirm
