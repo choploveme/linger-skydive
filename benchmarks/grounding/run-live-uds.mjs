@@ -9,7 +9,7 @@
  */
 
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+
 import path from "node:path";
 import { createTraceWriter } from "../shared/trace.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,7 +18,6 @@ import {
   assertDesktopSystemPrompt,
   unavailableShell,
   desktopPromptProfile,
-  REPO_ROOT,
   clamp,
   clampRoiRect,
   defaultTargetOs,
@@ -33,10 +32,7 @@ import {
   wilsonCi95,
 } from "../shared/runtime-config.mjs";
 
-const coreRequire = createRequire(
-  path.join(REPO_ROOT, "packages", "core", "package.json"),
-);
-const jpegJs = coreRequire("jpeg-js");
+import * as jpegCodec from "../../packages/core/dist/live/jpeg-codec.js";
 
 const SANITY_REFERENCES = Object.freeze({
   "0FOB4CLBT2-0": [1430, 344],
@@ -372,7 +368,7 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
         const roi = msg.data?.rect;
         if (Array.isArray(roi) && roi.length === 4 && companion.isConnected) {
           try {
-            const decoded = jpegJs.decode(jpegBuf, { useTArray: true });
+            const decoded = jpegCodec.decode(jpegBuf);
             const { rx, ry, rw, rh } = clampRoiRect(
               roi,
               decoded.width,
@@ -386,7 +382,7 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
                 row * rw * 4,
               );
             }
-            const roiJpeg = jpegJs.encode(
+            const roiJpeg = jpegCodec.encode(
               { data: cropped, width: rw, height: rh },
               88,
             ).data;

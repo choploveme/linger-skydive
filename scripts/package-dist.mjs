@@ -5,7 +5,7 @@
  *   <out>/
  *   ├── manifest.json
  *   ├── runtime/
- *   │   └── linger-skydive.mjs      # Self-contained ESM bundle (core + cli + jpeg-js)
+ *   │   └── linger-skydive.mjs      # ESM entry, frame worker and target-specific JPEG and resize binaries
  *   └── native/
  *       ├── LingerSkydive.app/      # darwin-arm64 / darwin-x64
  *       └── skydive-helper.exe      # win32-x64
@@ -135,18 +135,26 @@ async function bundleRuntime(runtimeDir) {
   const outFile = path.join(runtimeDir, "linger-skydive.mjs");
 
   await esbuild.build({
-    entryPoints: [path.join(ROOT, "packages/cli/src/cli.ts")],
+    entryPoints: {
+      "linger-skydive": path.join(ROOT, "packages/cli/src/cli.ts"),
+      "frames-worker": path.join(
+        ROOT,
+        "packages/core/src/live/frames-worker.ts",
+      ),
+    },
     bundle: true,
     platform: "node",
     format: "esm",
     target: "node22",
-    outfile: outFile,
-    external: ["node:*", "@livekit/*"],
+    outdir: runtimeDir,
+    outExtension: { ".js": ".mjs" },
+    external: ["node:*", "@livekit/*", "@napi-rs/image-*", "*.node"],
     banner: {
       js: [
         "#!/usr/bin/env node",
         'import { createRequire as __skydiveCreateRequire } from "node:module";',
         "const require = __skydiveCreateRequire(import.meta.url);",
+        "const __dirname = import.meta.dirname;",
       ].join("\n"),
     },
     define: {
@@ -157,6 +165,42 @@ async function bundleRuntime(runtimeDir) {
   });
   chmodSync(outFile, 0o755);
   return outFile;
+}
+
+function stageJpeg(runtimeDir, target) {
+  const fromCore = createRequire(path.join(ROOT, "packages/core/package.json"));
+  const source = path.dirname(fromCore.resolve("@julusian/jpeg-turbo"));
+  const relative = `prebuilds/jpeg-turbo-${target}/node-napi-v10.node`;
+  const dest = path.join(runtimeDir, relative);
+  mkdirSync(path.dirname(dest), { recursive: true });
+  cpSync(path.join(source, relative), dest);
+  cpSync(
+    path.join(source, "LICENSE"),
+    path.join(runtimeDir, "jpeg-turbo-LICENSE"),
+  );
+  return { relativePath: "runtime/" + relative, sha256: sha256File(dest) };
+}
+
+// Resolve from the binding package so pnpm's isolated optional dependencies work.
+function stageResize(runtimeDir, target) {
+  const core = createRequire(path.join(ROOT, "packages/core/package.json"));
+  const binding = createRequire(core.resolve("@napi-rs/image"));
+  const suffix =
+    target === "win32-x64" ? "-msvc" : target === "linux-x64" ? "-gnu" : "";
+  const name = "@napi-rs/image-" + target + suffix;
+  const file = binding.resolve(name);
+  if (
+    binding(name + "/package.json").version !==
+    binding("./package.json").version
+  )
+    throw new Error("Mismatched native resize package: " + name);
+  const dest = path.join(runtimeDir, path.basename(file));
+  cpSync(file, dest);
+  cpSync(binding.resolve("./LICENSE"), path.join(runtimeDir, "image-LICENSE"));
+  return {
+    relativePath: "runtime/" + path.basename(dest),
+    sha256: sha256File(dest),
+  };
 }
 
 function stageNative(opts, nativeDir) {
@@ -336,17 +380,13 @@ async function main() {
       "Next",
       "On Error GoTo 0",
       "WScript.Sleep 250",
-      // Prefer Node >= 22 (Linger bundled runtime first, then Program Files Node 22+, then PATH).
+      // Prefer a Node-API 10 runtime from Linger or Program Files, then try PATH.
       'nodeExe = "node.exe"',
       'lingerNode = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\\Programs\\Linger\\resources\\runtime\\bin\\node.exe")',
       'pfNode = sh.ExpandEnvironmentStrings("%ProgramFiles%\\nodejs\\node.exe")',
-      "If fso.FileExists(lingerNode) And IsNode22Plus(lingerNode) Then",
+      "If fso.FileExists(lingerNode) And SupportsNativeJpeg(lingerNode) Then",
       "  nodeExe = lingerNode",
-      "ElseIf fso.FileExists(pfNode) And IsNode22Plus(pfNode) Then",
-      "  nodeExe = pfNode",
-      "ElseIf fso.FileExists(lingerNode) Then",
-      "  nodeExe = lingerNode",
-      "ElseIf fso.FileExists(pfNode) Then",
+      "ElseIf fso.FileExists(pfNode) And SupportsNativeJpeg(pfNode) Then",
       "  nodeExe = pfNode",
       "End If",
       // Invoke node directly (no cmd.exe /c shell expansion of %VAR%) with native --log-file sink.
@@ -354,11 +394,11 @@ async function main() {
       "sh.CurrentDirectory = root",
       "sh.Run cmd, 0, False",
       "",
-      "Function IsNode22Plus(exePath)",
-      "  IsNode22Plus = False",
+      "Function SupportsNativeJpeg(exePath)",
+      "  SupportsNativeJpeg = False",
       "  On Error Resume Next",
-      '  rc = sh.Run("""" & exePath & """ -e ""process.exit(Number(process.versions.node.split(\x27.\x27)[0]) >= 22 ? 0 : 1)""", 0, True)',
-      "  If Err.Number = 0 And rc = 0 Then IsNode22Plus = True",
+      '  rc = sh.Run("""" & exePath & """ -e ""process.exit(Number(process.versions.napi) >= 10 ? 0 : 1)""", 0, True)',
+      "  If Err.Number = 0 And rc = 0 Then SupportsNativeJpeg = True",
       "  On Error GoTo 0",
       "End Function",
       "",
@@ -376,6 +416,12 @@ async function main() {
     runtime: {
       entry: "runtime/linger-skydive.mjs",
       sha256: sha256File(bundleFile),
+      worker: {
+        relativePath: "runtime/frames-worker.mjs",
+        sha256: sha256File(path.join(runtimeDir, "frames-worker.mjs")),
+      },
+      jpeg: stageJpeg(runtimeDir, opts.target),
+      resize: stageResize(runtimeDir, opts.target),
     },
     native: nativeMeta,
   };
@@ -388,27 +434,41 @@ async function main() {
 
   // Smoke-verify the standalone bundle without any workspace node_modules,
   // asserting real JSON report output (never accept empty exit-0).
-  for (const cmd of ["doctor", "demo"]) {
-    const raw = execFileSync(process.execPath, [bundleFile, cmd], {
-      cwd: opts.outDir,
-      encoding: "utf8",
-    }).trim();
-    if (!raw) {
-      throw new Error(`Standalone bundle "${cmd}" produced empty stdout`);
+  const host = `${process.platform}-${process.arch}`;
+  const temporary =
+    host !== opts.target ? stageJpeg(runtimeDir, host) : undefined;
+  const temporaryResize =
+    host !== opts.target ? stageResize(runtimeDir, host) : undefined;
+  try {
+    for (const cmd of ["doctor", "demo"]) {
+      const raw = execFileSync(process.execPath, [bundleFile, cmd], {
+        cwd: opts.outDir,
+        encoding: "utf8",
+      }).trim();
+      if (!raw) {
+        throw new Error(`Standalone bundle "${cmd}" produced empty stdout`);
+      }
+      const report = JSON.parse(raw);
+      if (
+        report.ok !== true ||
+        !Array.isArray(report.checks) ||
+        report.checks.length === 0
+      ) {
+        throw new Error(`Standalone bundle "${cmd}" failed: ${raw}`);
+      }
+      console.log(
+        `[smoke] linger-skydive.mjs ${cmd}: ok (${report.checks.length} checks)`,
+      );
     }
-    const report = JSON.parse(raw);
-    if (
-      report.ok !== true ||
-      !Array.isArray(report.checks) ||
-      report.checks.length === 0
-    ) {
-      throw new Error(`Standalone bundle "${cmd}" failed: ${raw}`);
-    }
-    console.log(
-      `[smoke] linger-skydive.mjs ${cmd}: ok (${report.checks.length} checks)`,
-    );
+  } finally {
+    // Never include the builder's binary in a cross-platform archive.
+    if (temporaryResize)
+      rmSync(path.join(opts.outDir, temporaryResize.relativePath));
+    if (temporary)
+      rmSync(path.dirname(path.join(opts.outDir, temporary.relativePath)), {
+        recursive: true,
+      });
   }
-
   if (opts.makeArchive) {
     const archivePath = createArchive(opts);
     const digest = sha256File(archivePath);

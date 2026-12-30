@@ -9,3 +9,4 @@ overrides:
   lightningcss: "1.32.0"
 allowBuilds:
   esbuild: true
+  "@julusian/jpeg-turbo": false

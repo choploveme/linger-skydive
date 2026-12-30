@@ -1,6 +1,6 @@
 /**
  * Round 4 regression tests:
- * 1. Bounded decoded-RGBA LRU cache in `frames.ts` avoids redundant 4K `jpeg-js` decodes.
+ * 1. Bounded decoded-RGBA LRU cache in `frames.ts` avoids redundant 4K JPEG decodes.
  * 2. `LiveModelClient.preencodeFrame` awaits an in-flight `/health` capability probe on Turn 1
  *    and skips eager Base64 encoding on the zero-copy `vision_shm://` fast path (still falling
  *    back cleanly to inline Base64 on 400/403/404).
@@ -14,8 +14,8 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const decodeCalls = { count: 0 };
-vi.mock("jpeg-js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("jpeg-js")>();
+vi.mock("./jpeg-codec.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./jpeg-codec.js")>();
   return {
     ...actual,
     decode: (...args: Parameters<typeof actual.decode>) => {
@@ -25,7 +25,7 @@ vi.mock("jpeg-js", async (importOriginal) => {
   };
 });
 
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { cropJpegRegion } from "./frames.js";
 import { LiveLoop } from "./loop.js";
 import { LiveModelClient, shouldTriggerPreencode } from "./model-client.js";
@@ -39,7 +39,7 @@ function makeSolidJpeg(w: number, h: number, r: number, g: number, b: number): U
     data[i + 2] = b;
     data[i + 3] = 255;
   }
-  const encoded = jpegJs.encode({ width: w, height: h, data }, 90);
+  const encoded = jpegCodec.encode({ width: w, height: h, data }, 90);
   return new Uint8Array(
     encoded.data.buffer,
     encoded.data.byteOffset,

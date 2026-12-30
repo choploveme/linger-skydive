@@ -1,5 +1,5 @@
 import { connect, type Socket } from "node:net";
-import * as jpegJs from "jpeg-js";
+import * as jpegCodec from "./jpeg-codec.js";
 import { describe, expect, it } from "vitest";
 import {
   buildSanitizedHandoffReceipts,
@@ -52,7 +52,7 @@ function makeSolidJpeg(
     rgba[i * 4 + 2] = b;
     rgba[i * 4 + 3] = 255;
   }
-  const encoded = jpegJs.encode({ width, height, data: rgba }, 75);
+  const encoded = jpegCodec.encode({ width, height, data: rgba }, 75);
   return new Uint8Array(encoded.data);
 }
 
@@ -77,7 +77,7 @@ function makePatternJpeg(
       rgba[idx + 3] = 255;
     }
   }
-  const encoded = jpegJs.encode({ width, height, data: rgba }, 75);
+  const encoded = jpegCodec.encode({ width, height, data: rgba }, 75);
   return new Uint8Array(encoded.data);
 }
 
@@ -105,7 +105,7 @@ function makeSmallEditJpeg(
       rgba[idx + 2] = 240;
     }
   }
-  const encoded = jpegJs.encode({ width, height, data: rgba }, 85);
+  const encoded = jpegCodec.encode({ width, height, data: rgba }, 85);
   return new Uint8Array(encoded.data);
 }
 
