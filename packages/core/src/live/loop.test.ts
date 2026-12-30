@@ -2944,3 +2944,50 @@ describe("LiveLoop & SlowGear", () => {
     await overflowLoop.close();
   });
 });
+
+describe("Guide refusal boundary", () => {
+  it.each([false, true])(
+    "discards the remainder of a rejected step and allows fresh guidance (split: %s)",
+    async (split) => {
+      const clock = new FakeClock();
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        getMode: () => "guide",
+      });
+      executor.onExecute = (cmd) =>
+        cmd.verb === "click" ? { ok: false, error: "guide_mode_readonly" } : {};
+      const batch =
+        'say "I see the option"\nclick 200 400\nsay "It was applied"\ndone "Changed"\n';
+      model.enqueueFast(split ? Array.from(batch) : [batch], [
+        'say "Please select it yourself"\ndone "Guided"\n',
+      ]);
+      model.enqueueSlow({
+        content:
+          '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+        elapsedMs: 10,
+      });
+      try {
+        await loop.submitTask("Select the option");
+        expect(executor.calls.map((c) => c.command.raw)).toEqual([
+          'say "I see the option"',
+          "click 200 400",
+          'say "Please select it yourself"',
+        ]);
+        const next = model.fastRequests[1]?.map(extractMessageText).join("\n");
+        expect(next).toContain("guide_mode_readonly");
+        expect(next).toContain('say "I see the option"');
+        expect(next).not.toContain("It was applied");
+        expect(next).not.toContain('done "Changed"');
+        expect(next).not.toContain("# interrupted by user");
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+});
