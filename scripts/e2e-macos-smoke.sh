@@ -64,8 +64,9 @@ test -s "$OVERLAY_APP/Contents/Resources/VoiceSounds/end.caf"
 echo "==> [5/5] Running real UDS WebSocket + Overlay + FixtureApp smoke..."
 CONSOLE_UID="$(stat -f '%u' /dev/console 2>/dev/null || echo -1)"
 CURRENT_UID="$(id -u)"
-if [[ "$ALLOW_NO_TCC" == "1" && "$EXPECT_LOCKED" == "0" && "$CONSOLE_UID" != "$CURRENT_UID" ]]; then
-  echo "  [warn] Background non-console UID ($CURRENT_UID != console $CONSOLE_UID); skipping live WindowServer NSApplication launch after verified Swift XCTests + signed bundle + flat swiftc checks (--allow-no-tcc)."
+LAUNCHD_SESSION="$(/bin/launchctl managername 2>/dev/null || echo unknown)"
+if [[ "$ALLOW_NO_TCC" == "1" && "$EXPECT_LOCKED" == "0" && ( "$CONSOLE_UID" != "$CURRENT_UID" || "$LAUNCHD_SESSION" != "Aqua" ) ]]; then
+  echo "  [warn] Headless macOS session (uid=$CURRENT_UID, console=$CONSOLE_UID, session=${LAUNCHD_SESSION:-unknown}); skipping live WindowServer NSApplication launch after verified Swift XCTests + signed bundle + flat swiftc checks (--allow-no-tcc)."
   exit 0
 fi
 python3 - "$OVERLAY_EXE" "$FIXTURE_EXE" "$WORK_DIR" "$ALLOW_NO_TCC" "$EXPECT_LOCKED" <<'PY'
