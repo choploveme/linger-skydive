@@ -20,12 +20,15 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -170,23 +173,35 @@ async function bundleRuntime(runtimeDir) {
 function stageJpeg(runtimeDir, target) {
   const fromCore = createRequire(path.join(ROOT, "packages/core/package.json"));
   const source = path.dirname(fromCore.resolve("@julusian/jpeg-turbo"));
-  const relative = `prebuilds/jpeg-turbo-${target}/node-napi-v10.node`;
-  const dest = path.join(runtimeDir, relative);
-  mkdirSync(path.dirname(dest), { recursive: true });
-  cpSync(path.join(source, relative), dest);
+  const relative = `prebuilds/jpeg-turbo-${target}`;
+  const dir = path.join(runtimeDir, relative);
+  // Linux resolves libturbojpeg.so.0 next to the addon via $ORIGIN.
+  cpSync(path.join(source, relative), dir, { recursive: true });
+  const describe = (file) => ({
+    relativePath: `runtime/${relative}/${file}`,
+    sha256: sha256File(path.join(dir, file)),
+  });
+  const addon = "node-napi-v10.node";
+  const companions = readdirSync(dir)
+    .filter((file) => file !== addon)
+    .sort()
+    .map(describe);
   cpSync(
     path.join(source, "LICENSE"),
     path.join(runtimeDir, "jpeg-turbo-LICENSE"),
   );
-  return { relativePath: "runtime/" + relative, sha256: sha256File(dest) };
+  return { ...describe(addon), companions };
 }
 
 // Resolve from the binding package so pnpm's isolated optional dependencies work.
 function stageResize(runtimeDir, target) {
   const core = createRequire(path.join(ROOT, "packages/core/package.json"));
   const binding = createRequire(core.resolve("@napi-rs/image"));
-  const suffix =
-    target === "win32-x64" ? "-msvc" : target === "linux-x64" ? "-gnu" : "";
+  const suffix = target.startsWith("win32-")
+    ? "-msvc"
+    : target.startsWith("linux-")
+      ? "-gnu"
+      : "";
   const name = "@napi-rs/image-" + target + suffix;
   const file = binding.resolve(name);
   if (
@@ -435,13 +450,25 @@ async function main() {
   // Smoke-verify the standalone bundle without any workspace node_modules,
   // asserting real JSON report output (never accept empty exit-0).
   const host = `${process.platform}-${process.arch}`;
-  const temporary =
-    host !== opts.target ? stageJpeg(runtimeDir, host) : undefined;
-  const temporaryResize =
-    host !== opts.target ? stageResize(runtimeDir, host) : undefined;
+  // Stage cross-build smoke tests outside the release tree, even on failure.
+  const scratch =
+    host === opts.target
+      ? undefined
+      : mkdtempSync(path.join(tmpdir(), "skydive-smoke-"));
   try {
+    let entry = bundleFile;
+    if (scratch) {
+      entry = path.join(scratch, path.basename(bundleFile));
+      cpSync(bundleFile, entry);
+      cpSync(
+        path.join(runtimeDir, "frames-worker.mjs"),
+        path.join(scratch, "frames-worker.mjs"),
+      );
+      stageJpeg(scratch, host);
+      stageResize(scratch, host);
+    }
     for (const cmd of ["doctor", "demo"]) {
-      const raw = execFileSync(process.execPath, [bundleFile, cmd], {
+      const raw = execFileSync(process.execPath, [entry, cmd], {
         cwd: opts.outDir,
         encoding: "utf8",
       }).trim();
@@ -461,13 +488,7 @@ async function main() {
       );
     }
   } finally {
-    // Never include the builder's binary in a cross-platform archive.
-    if (temporaryResize)
-      rmSync(path.join(opts.outDir, temporaryResize.relativePath));
-    if (temporary)
-      rmSync(path.dirname(path.join(opts.outDir, temporary.relativePath)), {
-        recursive: true,
-      });
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
   }
   if (opts.makeArchive) {
     const archivePath = createArchive(opts);

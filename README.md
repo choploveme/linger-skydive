@@ -93,11 +93,12 @@ Evaluated head to head against [`walidboulanouar/freefall`](https://github.com/w
 Requires **Node.js `>= 22.18`** and `pnpm`, plus **Swift** on macOS 14+ or **Rust (`x86_64-pc-windows-msvc`)** on Windows 11.
 
 The frame pipeline uses native JPEG and Lanczos-3 bindings. Keep optional
-dependencies enabled. Package on the target OS and CPU when possible. For
-cross-packaging, provide the matching version of the target-specific
+dependencies enabled. A fresh pnpm install on Apple Silicon also installs
+the Intel Mac binding for release builds. For other cross-builds, provide the matching version of the target-specific
 `@napi-rs/image` binary package through `NODE_PATH` (for example,
 `@napi-rs/image-win32-x64-msvc` for Windows x64). Ship the whole
 `runtime/` directory, including the frame worker and both native binaries.
+On Linux keep the adjacent `libturbojpeg.so.0` in place.
 
 
 ```bash

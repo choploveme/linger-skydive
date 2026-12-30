@@ -17,7 +17,7 @@ import type {
   DownscaleWorkerResult,
   FramesWorkerRequest,
   FramesWorkerResponse,
-} from "./frames-worker.js";
+} from "./frames-worker-protocol.js";
 import {
   HARD_CAP_SETTLED_MOTION_KEYFRAMES,
   selectSettledMotionKeyframes,

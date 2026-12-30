@@ -35,6 +35,14 @@ describe("native screenshot JPEG", () => {
     );
     expect(() => encode(frame, NaN)).toThrow(RangeError);
     expect(() => decode(new Uint8Array([255, 216, 255, 217]))).toThrow();
+    for (const [width, height] of [
+      [65_501, 1],
+      [1, 65_501],
+    ] as const) {
+      expect(() =>
+        encode({ width, height, data: new Uint8Array(width * height * 4) }),
+      ).toThrow(RangeError);
+    }
     const jpg = encode(frame).data;
     const sof = jpg.indexOf(Buffer.from([255, 192]));
     jpg.writeUInt16BE(8001, sof + 5);

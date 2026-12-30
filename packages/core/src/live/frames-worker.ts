@@ -11,6 +11,13 @@ import { parentPort } from "node:worker_threads";
 import { resizeRgbaLanczos3 } from "./resize.ts";
 import * as jpegCodec from "./jpeg-codec.ts";
 
+import type {
+  DownscaleWorkerItem,
+  DownscaleWorkerResult,
+  FramesWorkerRequest,
+  FramesWorkerResponse,
+} from "./frames-worker-protocol.js";
+
 const DIFF_GRID_COLS = 64;
 const DIFF_GRID_ROWS = 36;
 const DIFF_GRID_CELLS = DIFF_GRID_COLS * DIFF_GRID_ROWS;
@@ -20,48 +27,6 @@ interface DecodedRgbaImage {
   readonly height: number;
   readonly data: Uint8Array;
 }
-
-export interface DownscaleWorkerItem {
-  readonly jpeg: Uint8Array;
-  readonly maxEdge: number;
-  readonly quality: number;
-  readonly width: number;
-  readonly height: number;
-}
-
-export interface DownscaleWorkerResult {
-  readonly jpeg: Uint8Array;
-  readonly width: number;
-  readonly height: number;
-}
-
-export type FramesWorkerRequest =
-  | {
-      readonly id: number;
-      readonly op: "downscaleBatch";
-      readonly items: readonly DownscaleWorkerItem[];
-    }
-  | {
-      readonly id: number;
-      readonly op: "lumaGridBatch";
-      readonly items: readonly Uint8Array[];
-    };
-
-export type FramesWorkerResponse =
-  | {
-      readonly id: number;
-      readonly op: "downscaleBatch";
-      readonly results: readonly DownscaleWorkerResult[];
-    }
-  | {
-      readonly id: number;
-      readonly op: "lumaGridBatch";
-      readonly results: readonly (Float32Array | undefined)[];
-    }
-  | {
-      readonly id: number;
-      readonly error: string;
-    };
 
 function decodeJpegSafe(jpeg: Uint8Array): DecodedRgbaImage | undefined {
   if (jpeg.byteLength < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {

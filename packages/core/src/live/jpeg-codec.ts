@@ -1,5 +1,7 @@
 import turbo from "@julusian/jpeg-turbo";
 
+// libjpeg-turbo limits each axis independently of the total pixel count.
+const maxDimension = 65_500;
 const maxPixels = 64_000_000;
 
 interface Rgba {
@@ -33,8 +35,8 @@ export function encode({ width, height, data }: Rgba, quality = 50) {
     !Number.isSafeInteger(height) ||
     width <= 0 ||
     height <= 0 ||
-    width > 65535 ||
-    height > 65535 ||
+    width > maxDimension ||
+    height > maxDimension ||
     width * height > maxPixels ||
     data.byteLength !== width * height * 4 ||
     !Number.isFinite(quality)
