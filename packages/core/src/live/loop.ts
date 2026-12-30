@@ -5624,7 +5624,7 @@ export class LiveLoop {
     let lastPointerLanding: readonly [number, number] | undefined;
     let lastDragStart: readonly [number, number] | undefined;
     let stopStepCommands = false;
-    let guideRejected = false;
+    let stoppedTranscript: string | undefined;
     let roiZoomUsedInStep = false;
     let roiZoomMs = 0;
     let executingGuiAction = false;
@@ -6260,7 +6260,7 @@ export class LiveLoop {
           } else if (res.error === "guide_mode_readonly") {
             // Later speech, annotations and completion may assume this action ran.
             // Keep the refusal for the next step and discard its dependent tail.
-            guideRejected = true;
+            stoppedTranscript = attemptedLines.join("\n");
             stopStepCommands = true;
             scheduleTerminalStreamAbort?.();
           } else if (res.error === "user_input_superseded_frame") {
@@ -6283,6 +6283,7 @@ export class LiveLoop {
 
     let streamError: unknown;
     let abortedMidStream = false;
+    let earlyStopStream = false;
     let stepCallMetrics: LiveModelCallMetrics | undefined;
     let stepStreamHandle: LiveModelStreamHandle | undefined;
     let firstVisibleDeltaTtftMs: number | undefined;
@@ -6312,7 +6313,7 @@ export class LiveLoop {
       } else {
         signal.addEventListener("abort", onParentSignalAbort, { once: true });
       }
-      let earlyStopStream = false;
+      earlyStopStream = false;
       let sawTerminalInStream = false;
       let terminalAbortTimer: ReturnType<typeof setTimeout> | undefined;
       let didInlineOverflowCompact = false;
@@ -6503,7 +6504,15 @@ export class LiveLoop {
       break;
     }
 
-    if (!abortedMidStream && streamError === undefined && !signal.aborted) {
+    // Only a normal end of stream can complete a line without a newline.
+    // A terminal command can cut the next line in the middle of a token.
+    if (
+      !earlyStopStream &&
+      !stopStepCommands &&
+      !abortedMidStream &&
+      streamError === undefined &&
+      !signal.aborted
+    ) {
       enqueue(parser.flush());
     } else {
       drainParserErrors();
@@ -6726,11 +6735,8 @@ export class LiveLoop {
           this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
         }
       }
-      // A full response may already be buffered. Don't replay discarded claims
-      // as assistant history. The next observation includes the failed receipt.
-      const assistantText = guideRejected
-        ? attemptedLines.join("\n")
-        : rawChunks.join("").trim() || "noop";
+      const assistantText =
+        stoppedTranscript ?? (rawChunks.join("").trim() || "noop");
       this.#ledger.appendAssistant(assistantText, {
         ts: this.#clock(),
         tag: "reflex_step",
