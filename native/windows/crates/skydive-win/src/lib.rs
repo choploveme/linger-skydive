@@ -59,6 +59,7 @@ mod win_platform {
         held: input::Held,
         capture: capture::Capture,
         pending_open: Option<open_check::VerifiedLaunch>,
+        active_page: Option<(String, open_check::VerifiedLaunch)>,
         automation: uia::Automation,
         audio: audio::AudioEngine,
         hud: overlay::HudOverlay,
@@ -107,6 +108,7 @@ mod win_platform {
                 held,
                 capture: capture::Capture::new(),
                 pending_open: None,
+                active_page: None,
                 automation: uia::Automation::new()?,
                 audio: audio::AudioEngine::new(),
                 hud: overlay::HudOverlay::new(),
@@ -422,12 +424,34 @@ mod win_platform {
             self.capture.stop_monitor_stream();
         }
 
-        fn capture_for_open(&mut self, proof: OpenEvidence) -> Result<Frame> {
+        fn capture_for_open(&mut self, proof: OpenEvidence, command: &str) -> Result<Frame> {
             if self.pending_open.as_ref().map(|p| p.sample.evidence) != Some(proof) {
                 self.pending_open = None;
                 return Err("effect_unknown");
             }
-            self.capture()
+            let frame = self.capture()?;
+            if let Some((id, _)) = &mut self.active_page {
+                *id = command.to_owned();
+            }
+            Ok(frame)
+        }
+
+        fn verified_page_command(&mut self, frame: &Frame) -> Option<&str> {
+            let (id, page) = self.active_page.as_ref()?;
+            let valid = !id.is_empty()
+                && page.confirms_page(frame.pid, frame.window_id, |expected, url| unsafe {
+                    open::foreground_evidence(
+                        expected,
+                        Some(url),
+                        &self.automation,
+                        Duration::from_millis(150),
+                    )
+                });
+            if !valid {
+                self.active_page = None;
+                return None;
+            }
+            self.active_page.as_ref().map(|(id, _)| id.as_str())
         }
 
         fn capture(&mut self) -> Result<Frame> {
@@ -443,20 +467,33 @@ mod win_platform {
                 self.interrupted_at = None;
                 let foreground = target.foreground_window_id();
                 let before = self.automation.inspect(&target, None, true)?;
-                let captured = if let Some(opened) = pending_open {
+                let captured = if let Some(mut opened) = pending_open {
                     if foreground != Some(opened.sample.evidence.window_id)
                         || target.pid != opened.sample.evidence.pid
                     {
                         return Err("effect_unknown");
                     }
-                    opened.capture(
+                    let pixels = opened.capture(
                         |expected, page, remaining| unsafe {
                             open::foreground_evidence(expected, page, &self.automation, remaining)
                         },
                         || self.capture.image_stamped(&target),
-                    )?
+                    )?;
+                    if opened.page.is_some() {
+                        opened.deadline = Instant::now() + Duration::from_secs(120);
+                        self.active_page = Some((String::new(), opened));
+                    }
+                    pixels
                 } else {
-                    self.capture.image_stamped(&target)?
+                    let frame = self.capture.image_stamped(&target)?;
+                    // A static browser may yield only cached WGC pixels. Take
+                    // one new sample before rechecking the active document.
+                    if !frame.is_fresh && self.active_page.is_some() {
+                        self.capture.stop_monitor_stream();
+                        self.capture.image_stamped(&target)?
+                    } else {
+                        frame
+                    }
                 };
                 let mut rgb = captured.rgb;
                 let is_fresh = self.capture.last_capture_is_fresh();
@@ -564,6 +601,12 @@ mod win_platform {
             cancel: &Cancel,
         ) -> Result<Option<OpenEvidence>> {
             self.check_input()?;
+            if !matches!(
+                item["verb"].as_str(),
+                Some("move" | "wait" | "scroll" | "inspect")
+            ) {
+                self.active_page = None;
+            }
             if self.restricted.is_some() && !input::allowed_in_window(item) {
                 return Err("window_restricted");
             }
@@ -613,6 +656,7 @@ mod win_platform {
         }
 
         fn release(&mut self) {
+            self.active_page = None;
             self.pending_open = None;
             self.held.clear();
             self.recent = table::Recent::default();

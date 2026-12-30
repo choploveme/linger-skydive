@@ -674,6 +674,8 @@ export interface MediaFrameMetaData {
   readonly replaced_surface_seq?: number;
   /** Standard frame bound to one native command. Opens include the captured window identity. */
   readonly verification_cmd_id?: string;
+  /** Local active-document recheck for an earlier open_url. Never contains a URL. */
+  readonly verified_page_cmd_id?: string;
   /** Only supplied with a pre-action luminance comparison. */
   readonly screen_unchanged_after_action?: boolean;
   readonly visual_labels?: readonly VisualLabel[];

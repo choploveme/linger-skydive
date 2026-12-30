@@ -996,6 +996,9 @@ export class CompanionExecutor implements LiveExecutor {
 
   #latestMeta: MediaFrameMetaData | undefined;
   #pairedMeta: MediaFrameMetaData | undefined;
+  // One exact paired launch frame survives ordinary frames on this surface.
+  #launchMeta: MediaFrameMetaData | undefined;
+  #currentPageCommand: string | undefined;
   #latestAx: AxElementsData | undefined;
   readonly #onDemandAx: () => boolean;
   readonly #onAxObservation: CompanionExecutorOptions["onAxObservation"];
@@ -1358,12 +1361,11 @@ export class CompanionExecutor implements LiveExecutor {
       meta.seq < proof.frameSeq
     )
       return false;
-    // An ordinary frame in the same browser window cannot attest to its URL.
+    if (proof.kind === "app") return true;
     return (
-      proof.kind === "app" ||
-      (meta.seq === proof.frameSeq &&
-        meta.verification_cmd_id === proof.commandId &&
-        this.#pairedMeta === meta)
+      this.#launchMeta?.seq === proof.frameSeq &&
+      this.#launchMeta.verification_cmd_id === proof.commandId &&
+      this.#currentPageCommand === proof.commandId
     );
   }
 
@@ -1563,6 +1565,8 @@ export class CompanionExecutor implements LiveExecutor {
       this.#scrollMeta = undefined;
       this.#suppressedDisplayMismatchSeq = meta.seq;
       this.#openSurfaceSince = undefined;
+      this.#launchMeta = undefined;
+      this.#currentPageCommand = undefined;
       this.#pairedMeta = undefined;
       return;
     }
@@ -1580,6 +1584,11 @@ export class CompanionExecutor implements LiveExecutor {
       previous.frontmost_bundle_id !== meta.frontmost_bundle_id
     ) {
       this.#openSurfaceSince = meta.seq;
+      this.#launchMeta = undefined;
+      this.#currentPageCommand = undefined;
+    } else if (meta.verified_page_cmd_id !== this.#currentPageCommand) {
+      // A missing/negative check permanently retires this page, even on return.
+      this.#currentPageCommand = undefined;
     }
     this.#suppressedDisplayMismatchSeq = undefined;
     if (this.#displayLocked && this.#lockedDisplayId === undefined) {
@@ -1626,6 +1635,13 @@ export class CompanionExecutor implements LiveExecutor {
     )
       return;
     this.#pairedMeta = latest;
+    if (
+      latest.verification_cmd_id &&
+      latest.screen_unchanged_after_action === undefined
+    ) {
+      this.#launchMeta = latest;
+      this.#currentPageCommand = latest.verification_cmd_id;
+    }
     this.#notifyFrameWaiters(latest);
   }
 
@@ -2448,6 +2464,8 @@ export class CompanionExecutor implements LiveExecutor {
     this.#latestMeta = undefined;
     this.#pairedMeta = undefined;
     this.#openSurfaceSince = undefined;
+    this.#launchMeta = undefined;
+    this.#currentPageCommand = undefined;
     this.#backgroundTargets.clear();
     this.#scrollMeta = undefined;
     this.#latestAx = undefined;
@@ -3568,16 +3586,27 @@ export class CompanionExecutor implements LiveExecutor {
           return refuse("effect_unknown", built.landing, safetyVerdict);
         }
         const waitStarted = this.#clock();
-        const gotFresh = await this.#waitForFreshFrameMeta(
-          frameSeq,
-          frameGen,
-          preDispatchLatestMono,
-          this.#postOpenFreshMetaTimeoutMs,
-          signal,
-          "post_open_activation",
-          undefined,
-          settled ?? priorSeq + 1,
-        );
+        const launchFrame = () =>
+          this.#launchMeta?.verification_cmd_id === cmdId &&
+          this.#launchMeta.seq === settled
+            ? this.#launchMeta
+            : undefined;
+        // settled > priorSeq already guarantees freshness. Do not replace
+        // this timestamp with a stream tick that followed a user's input.
+        const early = strict ? launchFrame() : undefined;
+        if (early) this.#recordTaskSurfaceRefresh(early);
+        const gotFresh =
+          !!early ||
+          (await this.#waitForFreshFrameMeta(
+            frameSeq,
+            frameGen,
+            preDispatchLatestMono,
+            this.#postOpenFreshMetaTimeoutMs,
+            signal,
+            "post_open_activation",
+            undefined,
+            settled ?? priorSeq + 1,
+          ));
         const newBundleId = this.#latestMeta?.frontmost_bundle_id;
         if (
           gotFresh &&
@@ -3610,7 +3639,7 @@ export class CompanionExecutor implements LiveExecutor {
             priorSeq,
             priorGen: frameGen,
             epoch: leaseEpoch,
-            meta: this.#pairedMeta,
+            meta: strict ? launchFrame() : this.#pairedMeta,
             strict,
           });
         }
@@ -5470,8 +5499,8 @@ export class CompanionExecutor implements LiveExecutor {
     return false;
   }
 
-  #recordTaskSurfaceRefresh(): void {
-    const mono = this.#latestMeta?.capture_monotonic_ms;
+  #recordTaskSurfaceRefresh(meta = this.#latestMeta): void {
+    const mono = meta?.capture_monotonic_ms;
     if (mono !== undefined && Number.isFinite(mono)) {
       this.#taskSurfaceRefreshedCaptureMs =
         this.#taskSurfaceRefreshedCaptureMs !== undefined

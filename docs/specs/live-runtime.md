@@ -965,7 +965,11 @@ See [benchmark profiles](../../benchmarks/README.md).
   With `open_verified_v1`, require the matching receipt, observed launch kind,
   PID and window. Require the full JPEG and standard metadata with matching
   `verification_cmd_id` and exact `post_state.settled_frame_seq`. The peer
-  checks the active URL locally. Legacy evidence is limited to known macOS
+  checks the active URL locally. Keep one paired launch frame on the same
+  uninterrupted surface while waiting for its receipt. A later live frame
+  can sustain a URL binding only with a local document recheck carried as
+  `verified_page_cmd_id`. The URL stays on the device. A missing check or
+  changed page retires the binding. Legacy evidence is limited to known macOS
   application bundles with a new foreground window observation.
   An uncertain effect pauses dependent actions. Do not resend the launch.
   Verify ordered destinations before a dependent write. Recheck the active

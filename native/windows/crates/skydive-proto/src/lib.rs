@@ -64,8 +64,12 @@ pub trait Backend: Sized {
     fn set_exempt_hwnd(&mut self, _hwnd: isize) {}
     fn poll(&mut self) -> Vec<(&'static str, Value)>; // launcher.event {action,press_id}, computer.input.nack, session.revoked, audio.route, guardian.key
     fn capture(&mut self) -> Result<Frame>;
-    fn capture_for_open(&mut self, _proof: OpenEvidence) -> Result<Frame> {
+    fn capture_for_open(&mut self, _proof: OpenEvidence, _command: &str) -> Result<Frame> {
         Err("effect_unknown")
+    }
+    /// Return only the original command ID after a local active-document check.
+    fn verified_page_command(&mut self, _frame: &Frame) -> Option<&str> {
+        None
     }
     fn pause_capture(&mut self) {}
     fn target_rect(&self) -> Option<[i32; 4]> {

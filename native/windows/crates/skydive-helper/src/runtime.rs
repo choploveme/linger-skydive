@@ -1035,7 +1035,7 @@ impl Session {
         clear_runtime_capture_stamp();
         let capture_started = monotonic_ms();
         let f = match opened {
-            Some((proof, _)) => b.capture_for_open(proof)?,
+            Some((proof, command)) => b.capture_for_open(proof, command)?,
             None => b.capture()?,
         };
         let capture_stamp = take_runtime_capture_stamp();
@@ -1128,6 +1128,10 @@ impl Session {
             }
             if let Some((_, cmd_id)) = opened {
                 meta["verification_cmd_id"] = json!(cmd_id);
+            } else if f.window_id.is_some_and(|id| id != 0) {
+                if let Some(command) = b.verified_page_command(&f) {
+                    meta["verified_page_cmd_id"] = json!(command);
+                }
             }
             #[cfg(windows)]
             if let Some(desc) = self
@@ -2365,7 +2369,7 @@ mod tests {
                 truncated: false,
             })
         }
-        fn capture_for_open(&mut self, _proof: OpenEvidence) -> Result<Frame> {
+        fn capture_for_open(&mut self, _proof: OpenEvidence, _command: &str) -> Result<Frame> {
             self.capture()
         }
         fn execute(

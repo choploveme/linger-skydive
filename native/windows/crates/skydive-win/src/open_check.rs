@@ -15,7 +15,7 @@ pub struct ForegroundSample {
     pub content_pid: u32,
 }
 
-/// One-shot local launch context, never serialized or logged.
+/// Local launch context, never serialized or logged.
 pub struct VerifiedLaunch {
     pub expected: ExpectedApp,
     pub page: Option<String>,
@@ -24,8 +24,25 @@ pub struct VerifiedLaunch {
 }
 
 impl VerifiedLaunch {
+    pub fn confirms_page(
+        &self,
+        pid: u32,
+        window: Option<u32>,
+        observe: impl FnOnce(&ExpectedApp, &str) -> Option<ForegroundSample>,
+    ) -> bool {
+        let Some(page) = self.page.as_deref() else {
+            return false;
+        };
+        self.sample.evidence.kind == skydive_proto::OpenKind::Url
+            && self.sample.evidence.pid == pid
+            && Some(self.sample.evidence.window_id) == window
+            && Instant::now() < self.deadline
+            && observe(&self.expected, page) == Some(self.sample)
+            && Instant::now() < self.deadline
+    }
+
     pub fn capture<T>(
-        self,
+        &self,
         mut observe: impl FnMut(&ExpectedApp, Option<&str>, Duration) -> Option<ForegroundSample>,
         capture: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
@@ -298,6 +315,39 @@ mod tests {
         assert_eq!(unique_top_document([nested]), None);
         assert_eq!(unique_top_document([page, Some(("second", true))]), None);
         assert_eq!(unique_top_document([page, None]), None);
+    }
+
+    #[test]
+    fn periodic_frame_requires_the_original_document_and_content_process() {
+        let sample = ForegroundSample {
+            evidence: OpenEvidence {
+                kind: OpenKind::Url,
+                pid: 40,
+                window_id: 42,
+            },
+            content_pid: 100,
+        };
+        let mut page = VerifiedLaunch {
+            expected: ExpectedApp::Activated(40),
+            page: Some("https://example.test/Path".into()),
+            sample,
+            deadline: Instant::now() + Duration::from_secs(30),
+        };
+        assert!(page.confirms_page(40, Some(42), |_, url| {
+            assert_eq!(url, "https://example.test/Path");
+            Some(sample)
+        }));
+        assert!(!page.confirms_page(40, Some(42), |_, _| None));
+        assert!(
+            !page.confirms_page(40, Some(42), |_, _| Some(ForegroundSample {
+                content_pid: 101,
+                ..sample
+            }))
+        );
+        assert!(!page.confirms_page(40, Some(43), |_, _| panic!("wrong window")));
+        assert!(!page.confirms_page(41, Some(42), |_, _| panic!("wrong process")));
+        page.deadline = Instant::now();
+        assert!(!page.confirms_page(40, Some(42), |_, _| panic!("expired")));
     }
 
     #[test]

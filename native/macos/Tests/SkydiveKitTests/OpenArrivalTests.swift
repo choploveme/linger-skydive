@@ -204,6 +204,13 @@ final class OpenArrivalTests: XCTestCase {
         let request = ComputerCommandsPayload(cmdId: "open", mode: .drive, frameSeq: 9, frameGen: 1,
             cmds: [.init(line: "open", verb: "open", args: [.string(page.absoluteString)])])
         let target = try XCTUnwrap(WorkspaceOpenTarget(payload: request, outcome: outcome))
+        let meta: [String: JSONValue] = ["capture_monotonic_ms": .double(outcome.completedMonotonicMs + 250),
+            "capture_bundle_id": .string("browser"), "frontmost_bundle_id": .string("browser"),
+            "capture_pid": .int(42), "capture_window_id": .int(56)]
+        XCTAssertEqual(target.pageCommand, "open")
+        XCTAssertTrue(target.confirmsPage(meta) { $0.verifyDocument { _ in self.page } })
+        XCTAssertFalse(target.confirmsPage(meta) { $0.verifyDocument { _ in URL(string: "https://other.test/") } })
+        XCTAssertFalse(target.confirmsPage(meta.merging(["capture_window_id": .int(57)]) { _, new in new }) { _ in true })
         XCTAssertTrue(target.accepts(42, windowID: 56))
         XCTAssertFalse(target.accepts(42, windowID: 57))
         let wrongKind = ComputerCommandsPayload(cmdId: "app", mode: .drive, frameSeq: 9, frameGen: 1,

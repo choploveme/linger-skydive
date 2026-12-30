@@ -1560,6 +1560,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     public static let roiJpegQuality: Double = 0.85
 
     public var onFrameReady: FrameHandler?
+    var verifiedPageCommand: (@Sendable ([String: JSONValue]) -> String?)?
     var onWakeRefresh: (@Sendable (WakeProbe) -> Void)?
     // Snapshot the owner before retiring a stream. A new session cannot inherit its retry.
     var captureSessionGuard: (@Sendable () -> (@Sendable () -> Bool)?)?
@@ -4963,6 +4964,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             meta["vision_shm"] = shmDesc.toJSONValue()
         }
 
+        // AX may block. Never hold the publication gate during a document read.
+        if let command = verifiedPageCommand?(meta) {
+            meta["verified_page_cmd_id"] = .string(command)
+        }
         roiPublishGate.withLock {
             guard stateLock.withLock({
                 self.stream === stream && snapshotSource != nil && latestSnapshot != nil && frameSeq == seq &&

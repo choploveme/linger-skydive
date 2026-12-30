@@ -132,6 +132,21 @@ struct WorkspaceOpenTarget: Sendable {
     private let frameGen: UInt64
     private let cmdID: String
 
+    var pageCommand: String? {
+        guard case .webURL = document else { return nil }
+        return cmdID
+    }
+
+    func confirmsPage(_ meta: [String: JSONValue], verify: (WorkspaceOpenTarget) -> Bool) -> Bool {
+        guard pageCommand != nil, let ms = meta["capture_monotonic_ms"]?.doubleValue,
+              ms >= completed, ms - completed < 120_000,
+              meta["capture_bundle_id"]?.stringValue == bundleID,
+              meta["frontmost_bundle_id"]?.stringValue == bundleID,
+              accepts(meta["capture_pid"]?.intValue, windowID: meta["capture_window_id"]?.intValue)
+        else { return false }
+        return verify(self)
+    }
+
     init?(payload: ComputerCommandsPayload, outcome: CommandExecutionOutcome) {
         guard payload.mode == .drive, payload.cmds.count == 1, !payload.cmdId.isEmpty,
               let command = payload.settlingCommand, command.verb == "open", outcome.ok,
@@ -358,6 +373,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var axCheckTimer: DispatchSourceTimer?
     private var activeSettler: ActionReceiptWaiter?
     private var activeOpen: WorkspaceOpenTarget?
+    private var activePage: WorkspaceOpenTarget?
     private var activeCommandId: String?
     private var activeCommandCorrelationId: String?
     private var commandDrainCallbacks: [@Sendable () -> Void] = []
@@ -605,6 +621,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private func resetSessionLocked() {
         sessionId = nil
+        activePage = nil
         captureEnabledFromSession = false
         turnHasPhysicalHID = false
         axPendingSubmissionUntilMs = 0
@@ -632,6 +649,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         axObserverMonitor.setActionTargetElement(nil)
         return stateLock.withLock {
             activeSettler?.cancel()
+            activePage = nil
             pointerLeaseEpoch = nil
             return (activeCommandId, activeCommandCorrelationId, activeCommandLeaseEpoch)
         }
@@ -727,6 +745,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         captureManager.onWakeRefresh = { [weak self] probe in
             self?.emitCaptureState(state: "active", generation: probe.power, drainedCommands: 0,
                                    drainedInspects: 0, reason: "wake_refresh", frameGen: probe.generation)
+        }
+        captureManager.verifiedPageCommand = { [weak self] meta in
+            guard let self, let page = self.stateLock.withLock({ self.activePage }) else { return nil }
+            let valid = page.confirmsPage(meta, verify: self.commandExecutor.openStillVerified)
+            return self.stateLock.withLock {
+                guard self.activePage?.pageCommand == page.pageCommand else { return nil }
+                if !valid { self.activePage = nil }
+                return self.activePage?.pageCommand
+            }
         }
         captureManager.onFrameReady = { [weak self] jpeg, meta, seq in
             guard let self, self.stateLock.withLock({ self.hostEnabled }) else { return }
@@ -2583,6 +2610,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let started = SkydiveProtocolConstants.monotonicNowMs()
             let effectiveLeaseEpoch = payload.leaseEpoch
             let (modeStillAllowed, leaseFailure, nowDisabled) = self.stateLock.withLock {
+                if payload.cmds.contains(where: { !["move", "wait", "sleep", "scroll", "inspect"].contains($0.verb) }) {
+                    self.activePage = nil
+                }
                 self.activeCommandId = payload.cmdId
                 self.activeCommandCorrelationId = correlationId
                 self.activeCommandLeaseEpoch = effectiveLeaseEpoch
@@ -2816,8 +2846,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         verifiedOpen = self.commandExecutor.openStillVerified(opened) &&
                             self.commandExecutor.currentCancellationGeneration() == enqueueGen
                     }
-                    if opened != nil {
+                    if let opened {
+                        // Arm document rechecks before the stream resumes. An
+                        // ordinary frame may be sent ahead of the receipt.
+                        if verifiedOpen, opened.pageCommand != nil {
+                            self.stateLock.withLock { self.activePage = opened }
+                        }
                         let bound = self.captureManager.finishOpenVerification(payload.cmdId)
+                        if !bound { self.stateLock.withLock { self.activePage = nil } }
                         verifiedOpen = verifiedOpen && bound
                     }
                 }

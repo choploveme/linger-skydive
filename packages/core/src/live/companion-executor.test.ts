@@ -1,3 +1,4 @@
+import { openCommandKey } from "./open-target.js";
 import { describe, expect, it, vi } from "vitest";
 import { DesktopActuatorLeaseManager } from "../protocol/contracts.js";
 import type {
@@ -251,13 +252,24 @@ describe("open arrival evidence", () => {
       executor.onFramePaired(verification);
       expect(executor.isOpenCurrent(opened)).toBe(true);
       expect(executor.isOpenCurrent(page)).toBe(true);
-      executor.onFrameMeta({ ...frame, seq: 3, capture_monotonic_ms: 1400 });
+      const next = {
+        ...frame,
+        seq: 3,
+        capture_monotonic_ms: 1400,
+        verified_page_cmd_id: opened.commandId,
+      };
+      executor.onFrameMeta(next);
+      executor.onFramePaired(next);
+      expect(executor.isOpenCurrent(page)).toBe(true);
+      executor.onFrameMeta({ ...frame, seq: 4, capture_monotonic_ms: 1500 });
       expect(executor.isOpenCurrent(page)).toBe(false);
       expect(executor.isOpenCurrent(opened)).toBe(true);
+      executor.onFrameMeta({ ...next, seq: 5, capture_monotonic_ms: 1600 });
+      expect(executor.isOpenCurrent(page)).toBe(false);
       executor.onFrameMeta({
         ...frame,
-        seq: 4,
-        capture_monotonic_ms: 1500,
+        seq: 6,
+        capture_monotonic_ms: 1700,
         capture_window_id: 457,
       });
       expect(executor.isOpenCurrent(opened)).toBe(false);
@@ -282,6 +294,13 @@ describe("open arrival evidence", () => {
         data: d,
       });
     expect(() => validate(data)).not.toThrow();
+    const continuation = { ...frame, verified_page_cmd_id: "open-1" };
+    expect(() => validate(continuation)).not.toThrow();
+    for (const bad of ["", 1, "x".repeat(257)]) {
+      expect(() =>
+        validate({ ...continuation, verified_page_cmd_id: bad }),
+      ).toThrow();
+    }
     for (const field of [
       "capture_window_id",
       "capture_pid",
@@ -290,6 +309,24 @@ describe("open arrival evidence", () => {
     ]) {
       expect(() => validate({ ...data, [field]: undefined })).toThrow();
     }
+  });
+  it("normalizes all Windows Feishu aliases to one launch intent", () => {
+    const keys = ["飞书", "Feishu", "Lark"].map((name) =>
+      openCommandKey(parseLiveCommand(`open_app "${name}"`)!, "windows"),
+    );
+    expect(new Set(keys).size).toBe(1);
+  });
+  it("keeps exact launch evidence across a newer paired stream frame", async () => {
+    expect((await attempt({ overtake: true })).result.ok).toBe(true);
+    expect((await attempt({ overtake: true, pair: false })).result.ok).toBe(
+      false,
+    );
+    const result = await attempt({
+      overtake: true,
+      raw: 'open_url "https://example.com/"',
+      observed: { ...proof, open_verified: "url" },
+    });
+    expect(result.result.openProof?.frameSeq).toBe(2);
   });
   async function attempt({
     meta = frame,
@@ -301,6 +338,7 @@ describe("open arrival evidence", () => {
     settled = 2,
     windows = false,
     ordinary = false,
+    overtake = false,
   }: {
     meta?: MediaFrameMetaData;
     observed?: Record<string, string>;
@@ -311,6 +349,7 @@ describe("open arrival evidence", () => {
     settled?: number | null;
     windows?: boolean;
     ordinary?: boolean;
+    overtake?: boolean;
   } = {}) {
     const sent: string[] = [];
     const executor = new CompanionExecutor({
@@ -335,6 +374,16 @@ describe("open arrival evidence", () => {
               };
               executor.onFrameMeta(verification);
               if (pair) executor.onFramePaired(verification);
+              if (overtake) {
+                const next = {
+                  ...meta,
+                  seq: 3,
+                  capture_monotonic_ms: 1400,
+                  verified_page_cmd_id: payload.cmd_id,
+                };
+                executor.onFrameMeta(next);
+                executor.onFramePaired(next);
+              }
               executor.onCommandResult({
                 cmd_id: payload.cmd_id,
                 ok: code === "ok",

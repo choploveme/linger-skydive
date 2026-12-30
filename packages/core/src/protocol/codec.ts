@@ -713,6 +713,14 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           isFiniteNumber(d.width) &&
           isFiniteNumber(d.height) &&
           isFiniteNumber(d.scale) &&
+          (d.verified_page_cmd_id === undefined ||
+            (isNonEmptyString(d.verified_page_cmd_id) &&
+              d.verified_page_cmd_id.length <= 256 &&
+              isNonNegativeSafeInt(d.capture_window_id) &&
+              d.capture_window_id > 0 &&
+              isNonNegativeSafeInt(d.capture_pid) &&
+              d.capture_pid > 1 &&
+              !d.secure_input)) &&
           ((d.verification_cmd_id === undefined &&
             d.screen_unchanged_after_action === undefined) ||
             (d.tile_budget_tier === "standard" &&
