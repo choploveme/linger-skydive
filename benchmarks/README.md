@@ -43,6 +43,20 @@ Live Arena audio uses the rendered Web Audio mix and sends only elapsed audio to
 
 Screenshots, audio, timeouts, retry scheduling, scoring and session state still affect outcomes. Compare the same asset version and execution limits. The standalone `scripts/benchmark/grounding.mjs` command is a one-turn protocol diagnostic with its own task contract. Keep it separate from these four scores.
 
+### Optional diagnostic traces
+
+Add `--trace` to a normal `pnpm bench` command with a fresh `--tag`. Rebuild the matching core first. All four runners support tracing, including Arena in `live-eval` mode. Cached results are still skipped and cannot be backfilled. With tracing disabled the runners create no diagnostic files.
+
+Each suite prints the path to a new private `<report>.json.trace-*/attempts.jsonl` beside its usual report. Each line contains `version`, `suite`, `id`, `attempt`, `profile`, ordered `events`, `dropped` and `outcome`. Grounding retries have separate lines. Match by item and attempt. Only the final scored attempt contributes to the report. Ground-truth fields are added to grounding traces after scoring.
+
+- Follow `turn` and `step` from `turn.input` through `fast.input`, `fast.parsed`, `roi.*`, `slow.gate`, `slow.parse`, `slow_decision` and `turn.result`. Times are elapsed milliseconds within the attempt. Commands may stream before the aggregate `fast.output`. A local proposal is flagged with `local`.
+- Compare `command.dispatched` with `device.received`, `device.receipt` and `command.result`. Grounding receipts are simulated. `cleanup` marks release-all batches. An early `done` can be followed by a click. A runner stop after a scoring action can also produce a cancelled host result. Read the official score from the usual report.
+- CapBench records pivot delivery. Arena records cue delivery and game completion checks. Trace events cannot establish why a model overlooked a target it never mentioned.
+
+The writer buffers up to 2,048 events per attempt and truncates long strings at 4,096 characters. Check `dropped` and stderr before relying on a trace. A crash can lose the current attempt. Capture can affect wall-clock measurements. Keep tracing off for latency comparisons.
+
+Traces contain task text, model actions and error details. They exclude frames, audio bytes and raw reasoning fields. Credential and text redaction is best effort. Keep files private, outside the checkout and Arena root, and review before sharing.
+
 ---
 
 ## 2. Authoritative 4-Suite Matrix (`skydive-691-v1` · `691` Deterministic Items)

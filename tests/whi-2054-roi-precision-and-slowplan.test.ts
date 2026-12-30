@@ -960,9 +960,16 @@ describe("WHI-2054: sub-grid ROI precision, single-target SlowPlan ROI recovery,
         reflectMode: "smart",
       },
     });
+    const choices: Readonly<Record<string, unknown>>[] = [];
+    const detach = vetoLoop.onDiagnostic((name, data) => {
+      if (name === "roi.choice") choices.push(data);
+    });
     const vetoRes = await vetoLoop.submitTask(
       "change python interpreter",
     );
+    detach();
+    expect(choices[0]).toMatchObject({ before: "click 905 925", vetoed: true });
+    expect(choices[1]).toMatchObject({ before: "click 570 500", vetoed: false });
     expect(vetoRes.status).toBe("completed");
     expect(slowInputs[0]).toContain("explicitly returned noop");
     expect(slowInputs[0]).toContain("(905, 925)");

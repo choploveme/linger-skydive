@@ -671,6 +671,43 @@ describe("single-target ROI review", () => {
 });
 
 describe("LiveLoop & SlowGear", () => {
+  it("keeps diagnostic observers independent through errors and unsubscription", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const loop = new LiveLoop({
+      model,
+      executor: new FakeExecutor(clock),
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    const seen: string[] = [];
+    const first = loop.onDiagnostic((event) => {
+      if (event === "fast.input") {
+        seen.push("first");
+        throw new Error("broken observer");
+      }
+    });
+    const second = loop.onDiagnostic((event) => {
+      if (event === "fast.input") seen.push("second");
+    });
+    const run = async () => {
+      model.enqueueFast(['done "ok"\n']);
+      await loop.submitTask("Read the title");
+      return seen.splice(0);
+    };
+    try {
+      expect(await run()).toEqual(["first", "second"]);
+      second();
+      second();
+      expect(await run()).toEqual(["first"]);
+      first();
+      expect(await run()).toEqual([]);
+    } finally {
+      await loop.close();
+    }
+  });
+
   it.each([
     ["Click Export", 'done "not sure"', true],
     ["点击右上角的下载按钮", "noop", true],
@@ -1866,7 +1903,19 @@ describe("LiveLoop & SlowGear", () => {
         },
       );
 
+      const parses: Readonly<Record<string, unknown>>[] = [];
+      const detach = loop.onDiagnostic((name, data) => {
+        if (name === "slow.parse") parses.push(data);
+        if (name === "fast.input") throw new Error("failed observer");
+      });
       const completed = await loop.submitTask("Verify ticket and echo hi");
+      detach();
+      expect(parses).toHaveLength(4);
+      expect(parses[2]).toMatchObject({ rescue: false, valid: false });
+      expect(parses[3]).toMatchObject({ rescue: true, valid: true });
+      expect(JSON.stringify(parses)).not.toContain(
+        "Checking shell output next",
+      );
       expect(completed.status).toBe("completed");
       expect(metrics.counters.toolRounds).toBe(2);
       // 1 initial + 2 tool follow-ups + 1 JSON rescue = 4 slow calls.

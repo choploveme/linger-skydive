@@ -81,6 +81,7 @@ Options:
   --skip-missing-datasets       Skip suites whose external datasets are not present instead of failing
   --force                       Re-run suites even when output JSON already exists
   --dry-run                     Resolve config/paths and print execution plan without running
+  --trace                       Write a private per-attempt trace alongside the JSON report
   -h, --help                    Show this help
 `);
 }
@@ -115,6 +116,7 @@ export function parseBenchArgs(argv, env = process.env) {
     force: false,
     dryRun: false,
     coreDist: env.CORE_DIST?.trim() || DEFAULT_CORE_DIST,
+    trace: false,
     help: false,
   };
 
@@ -137,6 +139,9 @@ export function parseBenchArgs(argv, env = process.env) {
     const arg = argv[i];
     if (arg === "--") continue;
     switch (arg) {
+      case "--trace":
+        opts.trace = true;
+        break;
       case "-h":
       case "--help":
         opts.help = true;
@@ -778,6 +783,8 @@ async function main() {
       });
     }
   }
+
+  if (opts.trace) for (const step of plan) step.args.push("--trace");
 
   console.log(
     `=== Linger Skydive Benchmark Orchestrator | tag=${opts.tag} | suites=${opts.suites.join(",")} ===`,

@@ -9,6 +9,7 @@
  * reports including `FullDuplexRuntimeSnapshot` telemetry.
  */
 
+import { createTraceWriter } from "../../shared/trace.mjs";
 import { installRenderedAudioCapture } from "./rendered-audio.mjs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -323,6 +324,7 @@ export interface LiveEvalReport extends Partial<DesktopPromptProfile> {
 }
 
 export interface LiveEvalOptions {
+  readonly traceReportPath?: string;
   readonly arenaRoot: string;
   readonly vlm: ResolvedVlmConfig;
   readonly browserFactory: LiveEvalBrowserFactory;
@@ -3233,6 +3235,24 @@ export async function runArenaLiveEval(
     ? path.dirname(resolvedRoot)
     : resolvedRoot;
 
+  if (options.traceReportPath) {
+    const relative = path.relative(
+      arenaRootDir,
+      path.resolve(options.traceReportPath),
+    );
+    if (!path.isAbsolute(relative) && !relative.startsWith(".." + path.sep)) {
+      throw new Error("Trace output must be outside the read-only arenaRoot");
+    }
+  }
+  const traces = options.traceReportPath
+    ? createTraceWriter(
+        options.traceReportPath,
+        "arena",
+        { ...profile, model: options.vlm.model },
+        secrets,
+      )
+    : undefined;
+
   const hostBaseUrl = options.vlm.endpointUrl.replace(
     /\/chat\/completions\/?$/i,
     "",
@@ -3263,6 +3283,7 @@ export async function runArenaLiveEval(
 
   try {
     for (const task of tasks) {
+      const trace = traces?.start(task.code);
       options.onTaskStart?.(task);
       const dedup = new PerceptualFrameDedup();
       const taskStartMs = now();
@@ -3398,6 +3419,7 @@ export async function runArenaLiveEval(
             },
           });
 
+          trace?.attach(host);
           await host.start();
           assertDesktopSystemPrompt(host, profile);
 
@@ -3555,8 +3577,18 @@ export async function runArenaLiveEval(
               const accepted = host.pushLiveSpeech(text, {
                 ...options,
                 onConsumed: () => {
-                  if (pendingCues.delete(cue)) deliveredCues++;
+                  if (pendingCues.delete(cue)) {
+                    deliveredCues++;
+                    trace?.add("audio.consumed", {
+                      deliveredCues,
+                      anchorSeq: options?.anchorCompanionSeq,
+                    });
+                  }
                 },
+              });
+              trace?.add("audio.forwarded", {
+                accepted,
+                anchorSeq: options?.anchorCompanionSeq,
               });
               if (!accepted) pendingCues.delete(cue);
             }
@@ -3702,6 +3734,7 @@ export async function runArenaLiveEval(
                 if (!companion?.isConnected) return;
 
                 if (msg.type === "computer.inspect.request") {
+                  trace?.add("device.inspect", { rect: msg.data.rect });
                   await pushCompanionViewportFrame({
                     requestId: msg.data.request_id,
                     observeDedup: false,
@@ -3710,6 +3743,7 @@ export async function runArenaLiveEval(
                 }
 
                 if (msg.type === "computer.commands") {
+                  trace?.device(msg.data);
                   busyExecutingBatch = true;
                   try {
                     const batchRes = await executeCompanionBatchOnPage(
@@ -3730,6 +3764,12 @@ export async function runArenaLiveEval(
                         status: batchRes.ok ? "succeeded" : "error",
                         code: batchRes.ok ? "ok" : "execution_failed",
                         ...(batchRes.error ? { error: batchRes.error } : {}),
+                      });
+                      trace?.add("device.receipt", {
+                        cmdId: msg.data.cmd_id,
+                        ok: batchRes.ok,
+                        executed: batchRes.executed,
+                        error: batchRes.error,
                       });
                     }
 
@@ -3904,12 +3944,14 @@ export async function runArenaLiveEval(
               now() < taskDeadlineMs
             ) {
               await drainAndForwardSpokenCues();
+              trace?.beginTurn(roundPrompt, maxSteps - stepsTaken);
               const roundResult = await host.runTurn(roundPrompt, {
                 mode: "drive",
                 maxTurns: maxSteps - stepsTaken,
               });
               await messageQueue;
 
+              trace?.endTurn(roundResult);
               stepsTaken += Math.max(1, roundResult.telemetry?.turnsUsed ?? 1);
               parseErrors += roundResult.parseErrors.length;
               fallbackInputTokens += roundResult.telemetry?.inputTokens ?? 0;
@@ -3948,6 +3990,15 @@ export async function runArenaLiveEval(
               }
 
               const roundCheck = await page.inspectCompletion();
+              trace?.add("arena.checked", {
+                stage: "round",
+                finished: roundCheck.finished,
+                passed: roundCheck.passed,
+                score: roundCheck.score,
+                stepsTaken,
+                timedOut,
+                budgetError: usageAcc.budgetError,
+              });
               pageTextExcerpt = roundCheck.pageTextExcerpt || pageTextExcerpt;
               if (roundCheck.statusText) {
                 arenaStatusText = roundCheck.statusText;
@@ -3979,6 +4030,12 @@ export async function runArenaLiveEval(
               await pushCompanionViewportFrame({ observeDedup: true });
 
               const settleCheck = await page.inspectCompletion();
+              trace?.add("arena.checked", {
+                stage: "settled",
+                finished: settleCheck.finished,
+                passed: settleCheck.passed,
+                score: settleCheck.score,
+              });
               pageTextExcerpt = settleCheck.pageTextExcerpt || pageTextExcerpt;
               if (settleCheck.statusText) {
                 arenaStatusText = settleCheck.statusText;
@@ -4055,7 +4112,13 @@ export async function runArenaLiveEval(
           }
         }
       } catch (err) {
-        if (err instanceof DesktopPromptMismatchError) throw err;
+        if (err instanceof DesktopPromptMismatchError) {
+          trace?.finish({
+            status: "exception",
+            error: "system_prompt_mismatch",
+          });
+          throw err;
+        }
         const raw = err instanceof Error ? err.message : String(err);
         errorMsg = scrubSecrets(raw, secrets);
       } finally {
@@ -4132,6 +4195,17 @@ export async function runArenaLiveEval(
         secrets,
       );
 
+      trace?.finish({
+        status: "scored",
+        passed,
+        score,
+        stepsTaken,
+        actionsExecuted,
+        parseErrors,
+        error: errorMsg,
+        audioChunks,
+        deliveredCues,
+      });
       taskResults.push(taskResult);
       options.onTaskComplete?.(taskResult);
     }

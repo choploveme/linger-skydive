@@ -13,3 +13,6 @@ dist-bundles/
 .cache/
 __pycache__/
 *.pyc
+
+# Private benchmark diagnostics
+*.trace-*/attempts.jsonl

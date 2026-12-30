@@ -63,7 +63,7 @@ import {
   parseRoiRefinementFallback,
   resolveRoiConsistencyRefinement,
   selectRoiZoomProfile,
-  shouldTriggerConditional4KRoiZoom,
+  conditionalRoiSkipReason,
   shouldTriggerHighResQuadrantRescue,
   type RoiConsistencyResult,
 } from "./frames.js";
@@ -614,6 +614,11 @@ async function nextChunkOrAbort(
   });
 }
 
+type DiagnosticListener = (
+  name: string,
+  data: Readonly<Record<string, unknown>>,
+) => void;
+
 export class LiveLoop {
   #model: LiveModel;
   readonly #executor: LiveExecutor;
@@ -1121,6 +1126,36 @@ export class LiveLoop {
 
   getWatches(): readonly string[] {
     return [...this.#watches];
+  }
+
+  // Separate from normal events: diagnostic text may contain user data.
+  // Only construct snapshots when an explicit, per-loop observer is attached.
+  #diagnostic?: DiagnosticListener;
+  #diagnosticListeners?: Set<DiagnosticListener>;
+
+  onDiagnostic(listener: DiagnosticListener): () => void {
+    const listeners = (this.#diagnosticListeners ??=
+      new Set<DiagnosticListener>());
+    const receive: DiagnosticListener = (name, data) => {
+      try {
+        listener(name, data);
+      } catch {
+        // An observer must never interrupt execution.
+      }
+    };
+    listeners.add(receive);
+    if (listeners.size === 1) {
+      this.#diagnostic = receive;
+    } else if (listeners.size === 2) {
+      this.#diagnostic = (name, data) => {
+        for (const notify of listeners) notify(name, data);
+      };
+    }
+    return () => {
+      if (listeners.delete(receive) && listeners.size <= 1) {
+        this.#diagnostic = listeners.values().next().value;
+      }
+    };
   }
 
   on(listener: LiveLoopEventListener): () => void {
@@ -3237,6 +3272,23 @@ export class LiveLoop {
       const localCommand = proposal?.command;
       const shouldSkip4KRoiZoom = skipNext4KRoiZoom || !!control;
       skipNext4KRoiZoom = false;
+      this.#diagnostic?.("fast.input", {
+        step: turnIndex,
+        stepBudget: stepLimit,
+        usedSteps: step,
+        coordSpace,
+        goal: effectiveGoal,
+        plan: activePlan,
+        local: localCommand?.raw,
+        attachedFrameSeqs: pendingFrames.map((frame) => frame.seq),
+        frame: executionFrame && {
+          seq: executionFrame.seq,
+          width: executionFrame.width,
+          height: executionFrame.height,
+          sourceWidth: executionFrame.sourceWidth,
+          sourceHeight: executionFrame.sourceHeight,
+        },
+      });
       const stepRes = await this.#runFastStep({
         ...(localCommand ? { localCommand } : {}),
         handle,
@@ -4481,6 +4533,32 @@ export class LiveLoop {
         burstCapReached ||
         noCommands;
 
+      this.#diagnostic?.("slow.gate", {
+        step: turnIndex,
+        shouldCallSlow,
+        overlayOnlySuccess,
+        incompleteOverlayWithoutDone,
+        bareDoneWithoutAction,
+        gaveUpWithNoop,
+        noCommands,
+        taskHadAnyGuiAction,
+        taskHadAnyOverlayAction,
+        taskHadAnyError,
+        prematureProgressDone,
+        unverifiedDownscaledClickGiveUp,
+        roiVeto: stepRes.roiVetoed?.reason,
+        sawDone: stepRes.sawDone,
+        sawEscalate: stepRes.sawEscalate,
+        stepHadPreempted,
+        effectiveCyclePeriod,
+        staticNoProgressReached,
+        postRoiZoomMissReached,
+        repeatedNoEffectDrag,
+        waitCapReached,
+        burstCapReached,
+        maxStepsReached,
+        reflectMode: this.#params.reflectMode,
+      });
       if (!shouldCallSlow) {
         if (
           this.#hasPendingLiveSpeech &&
@@ -4685,8 +4763,19 @@ export class LiveLoop {
           slowPostFrame !== undefined &&
           slowPostFrame === executionFrame &&
           isSingleTargetReviewGoal(reviewGoal);
+        this.#diagnostic?.("slow.input", {
+          step: turnIndex,
+          singleTarget,
+          goal: reviewGoal,
+          attachPostToSlow,
+          warnings: slowWarnings.slice(),
+          frameSeq: slowPostFrame?.seq,
+        });
         slowRes = await this.#slowGear.reflect({
           goal: reviewGoal,
+          ...(this.#diagnostic
+            ? { onDiagnostic: (name, data) => this.#diagnostic?.(name, data) }
+            : {}),
           ...(singleTarget
             ? {
                 isTargetFrameCurrent: () =>
@@ -4788,6 +4877,7 @@ export class LiveLoop {
       }
 
       if (!slowRes || reflection.signal.aborted) {
+        this.#diagnostic?.("slow.superseded", { step: turnIndex });
         this.#logger?.info("skydive.live.slow_superseded", {
           taskId: handle.taskId,
           step: turnIndex,
@@ -4961,6 +5051,14 @@ export class LiveLoop {
       if (reflectSignal.aborted) continue;
       // Exhausting repeated probes is not a negative visual verdict. Do not
       // launch quadrant rescue solely on the original unverified Fast summary.
+      this.#diagnostic?.("slow.review", {
+        step: turnIndex,
+        usedSteps: step,
+        stepBudget: stepLimit,
+        usedRoiZoom: slowRes.usedRoiZoom,
+        repeatedRoi: slowRes.repeatedRoi,
+        toolRounds: slowRes.toolRounds,
+      });
       if (slowRes.repeatedRoi) {
         return {
           steps: reportedSteps(),
@@ -5005,6 +5103,11 @@ export class LiveLoop {
             this.#getCoordinateSpace(),
             reflectSignal,
           );
+          this.#diagnostic?.("roi.rescue", {
+            step: turnIndex,
+            point: rescued.point,
+            budgetExceeded: rescued.budgetExceeded,
+          });
           if (rescued.budgetExceeded) {
             return {
               steps: reportedSteps(),
@@ -5568,6 +5671,10 @@ export class LiveLoop {
     const enqueue = (cmds: readonly LiveCommand[]): void => {
       drainParserErrors();
       if (cmds.length === 0) return;
+      this.#diagnostic?.("fast.parsed", {
+        step,
+        commands: cmds.map((c) => c.raw),
+      });
       queue.push(...cmds);
       if (wakeWorker) {
         const w = wakeWorker;
@@ -5794,24 +5901,30 @@ export class LiveLoop {
           input.executionFrame,
           input.targetGoal,
         );
-        if (
-          !input.skipAuto4KRoiZoom &&
-          !roiZoomUsedInStep &&
-          shouldTriggerConditional4KRoiZoom({
-            command: cmd,
-            frame: input.executionFrame,
-            hasHighConfidenceAxHit: axHit,
-            isMotionTurn: hasMotionContext,
-            isTaskKind: handle.kind === "task",
-            isSpeculative: input.speculative,
-            hasQueuedGuiFollowup: queue.some((c) => c.kind === "gui"),
-            hasPriorTaskActions: input.hasPriorTaskActions === true,
-            hasActivePlan: input.hasActivePlan === true,
-            ...(input.targetGoal !== undefined
-              ? { targetGoal: input.targetGoal }
-              : {}),
-          })
-        ) {
+        const skipReason = input.skipAuto4KRoiZoom
+          ? "automatic_disabled"
+          : roiZoomUsedInStep
+            ? "already_used"
+            : conditionalRoiSkipReason({
+                command: cmd,
+                frame: input.executionFrame,
+                hasHighConfidenceAxHit: axHit,
+                isMotionTurn: hasMotionContext,
+                isTaskKind: handle.kind === "task",
+                isSpeculative: input.speculative,
+                hasQueuedGuiFollowup: queue.some((c) => c.kind === "gui"),
+                hasPriorTaskActions: input.hasPriorTaskActions === true,
+                hasActivePlan: input.hasActivePlan === true,
+                ...(input.targetGoal !== undefined
+                  ? { targetGoal: input.targetGoal }
+                  : {}),
+              });
+        this.#diagnostic?.("roi.gate", {
+          step,
+          candidate: cmd.raw,
+          skipped: skipReason ?? null,
+        });
+        if (skipReason === undefined) {
           if (!streamFinished && !signal.aborted) {
             await new Promise<void>((resolve) => {
               streamFinishedWaiters.push(resolve);
@@ -5834,15 +5947,23 @@ export class LiveLoop {
             );
             roiZoomMs += Math.max(0, this.#clock() - roiStart);
             effectiveCmd = roiRefinement.command;
-            if (roiRefinement.budgetExceeded) {
-              stage2BudgetExceeded = true;
-            }
-            if (
+            const vetoed =
               !roiRefinement.budgetExceeded &&
               roiRefinement.vetoedReason !== undefined &&
               input.allowStage2NoopVeto === true &&
-              results.length === 0
-            ) {
+              results.length === 0;
+            this.#diagnostic?.("roi.choice", {
+              step,
+              before: cmd.raw,
+              after: effectiveCmd.raw,
+              budgetExceeded: roiRefinement.budgetExceeded,
+              vetoedReason: roiRefinement.vetoedReason,
+              vetoed,
+            });
+            if (roiRefinement.budgetExceeded) {
+              stage2BudgetExceeded = true;
+            }
+            if (vetoed) {
               const isDragCmd = cmd.verb === "drag";
               const vx = Number(isDragCmd ? cmd.args.x1 : cmd.args.x);
               const vy = Number(isDragCmd ? cmd.args.y1 : cmd.args.y);
@@ -5867,6 +5988,15 @@ export class LiveLoop {
               });
               break;
             }
+          } else {
+            this.#diagnostic?.("roi.cancelled", {
+              step,
+              aborted: signal.aborted,
+              stopStepCommands,
+              queued: queue.length,
+              priorResults: results.length,
+              liveFrames: this.#liveFrames.length,
+            });
           }
         }
         if (signal.aborted || stopStepCommands) break;
@@ -6342,6 +6472,11 @@ export class LiveLoop {
           requestMessages = this.#ledger.currentRequestMessages();
           parser = this.#parserFactory();
           queue.length = 0;
+          this.#diagnostic?.("fast.retry", {
+            step,
+            output: rawChunks.join(""),
+            reason: "context_overflow",
+          });
           rawChunks.length = 0;
           noopCount = 0;
           parseErrorCount = 0;
@@ -6478,6 +6613,32 @@ export class LiveLoop {
     const interrupted =
       abortedMidStream || signal.aborted || streamError !== undefined;
 
+    this.#diagnostic?.("fast.output", {
+      step,
+      output: rawChunks.join(""),
+      local: !!input.localCommand,
+      ttftMs,
+      modelDecodeMs,
+      finishReason: normalizedCallMetrics?.finishReason,
+      inputTokens: usage?.promptTokens,
+      outputTokens: usage?.completionTokens,
+      interrupted,
+      streamError:
+        streamError instanceof Error
+          ? streamError.name
+          : streamError !== undefined,
+      abortedMidStream,
+      budgetExceeded,
+      parseErrorCount,
+      sawDone,
+      doneSummary,
+      noopCount,
+      waitCount,
+      sawEscalate,
+      targetChangedAborted,
+      queued: queue.map((c) => c.raw),
+      deferredCount,
+    });
     if (input.localCommand && results[0]?.notDispatched) {
       // Do not append a fabricated assistant action or emit a Fast step.
       return {
@@ -6689,20 +6850,30 @@ export class LiveLoop {
       cropFound: boolean,
       budgetExceeded: boolean,
       stage2Noop: boolean,
-    ) => ({
-      consistency: {
-        accepted: false,
+    ) => {
+      this.#diagnostic?.("roi.unavailable", {
+        frameSeq: frame.seq,
+        center: [centerX, centerY],
         reason,
-        x: centerX,
-        y: centerY,
-        centerConsistencyNorm: Number.POSITIVE_INFINITY,
-        centerConsistencyPx: Number.POSITIVE_INFINITY,
-      } satisfies RoiConsistencyResult,
-      budgetExceeded,
-      cropFound,
-      stage2Noop,
-      explicitNoop: false,
-    });
+        cropFound,
+        budgetExceeded,
+        stage2Noop,
+      });
+      return {
+        consistency: {
+          accepted: false,
+          reason,
+          x: centerX,
+          y: centerY,
+          centerConsistencyNorm: Number.POSITIVE_INFINITY,
+          centerConsistencyPx: Number.POSITIVE_INFINITY,
+        } satisfies RoiConsistencyResult,
+        budgetExceeded,
+        cropFound,
+        stage2Noop,
+        explicitNoop: false,
+      };
+    };
 
     if (
       !this.#tokenBudgetGuard.checkBudget().allowed ||
@@ -6959,6 +7130,19 @@ export class LiveLoop {
     const finishReason =
       stage2CallMetrics?.finishReason ??
       stage2StreamHandle?.metrics.finishReason;
+    this.#diagnostic?.("roi.output", {
+      frameSeq: frame.seq,
+      coordSpace,
+      requested: roiRect,
+      actual: actualRect,
+      width: roiW,
+      height: roiH,
+      center: [centerX, centerY],
+      output: stage2Raw,
+      streamComplete,
+      finishReason,
+      budgetExceeded: stage2BudgetExceeded,
+    });
     if (!streamComplete || finishReason === "length") {
       return noopResult("unexpected_action", true, stage2BudgetExceeded, true);
     }
@@ -7059,6 +7243,13 @@ export class LiveLoop {
       maxDivergenceNorm: input.maxDivergenceNorm ?? 1.0,
     });
 
+    this.#diagnostic?.("roi.consistency", {
+      frameSeq: frame.seq,
+      accepted: consistency.accepted,
+      reason: consistency.reason,
+      x: consistency.x,
+      y: consistency.y,
+    });
     return {
       consistency,
       budgetExceeded: stage2BudgetExceeded,

@@ -1235,11 +1235,7 @@ export interface Conditional4KRoiGateInput {
   readonly minDownscaleRatio?: number;
 }
 
-const ROI_POINT_CLICK_VERBS = new Set([
-  "click",
-  "double_click",
-  "right_click",
-]);
+const ROI_POINT_CLICK_VERBS = new Set(["click", "double_click", "right_click"]);
 const ROI_REFINABLE_VERBS = new Set([
   "click",
   "double_click",
@@ -1265,10 +1261,18 @@ export function isRoiPointClick(command: LiveCommand): boolean {
 export function shouldTriggerConditional4KRoiZoom(
   input: Conditional4KRoiGateInput,
 ): boolean {
-  if (!input.isTaskKind || input.isSpeculative) return false;
-  if (input.hasQueuedGuiFollowup) return false;
-  if (input.hasPriorTaskActions) return false;
-  if (input.hasActivePlan) return false;
+  return conditionalRoiSkipReason(input) === undefined;
+}
+
+/** One source of truth for the gate and its diagnostic reason. */
+export function conditionalRoiSkipReason(
+  input: Conditional4KRoiGateInput,
+): string | undefined {
+  if (!input.isTaskKind || input.isSpeculative)
+    return "not_task_or_speculative";
+  if (input.hasQueuedGuiFollowup) return "queued_gui";
+  if (input.hasPriorTaskActions) return "prior_action";
+  if (input.hasActivePlan) return "active_plan";
   const isDrag = input.command.verb === "drag";
   if (
     input.targetGoal !== undefined &&
@@ -1277,18 +1281,18 @@ export function shouldTriggerConditional4KRoiZoom(
       hasPointProposal: !isDrag,
     })
   ) {
-    return false;
+    return "goal_not_single_target";
   }
-  if (input.hasHighConfidenceAxHit) return false;
-  if (input.isMotionTurn) return false;
+  if (input.hasHighConfidenceAxHit) return "ax_hit";
+  if (input.isMotionTurn) return "motion";
 
   const frame = input.frame;
-  if (!frame || frame.secureInput === true) return false;
+  if (!frame || frame.secureInput === true) return "missing_or_secure_frame";
   if (
     input.command.kind !== "gui" ||
     !ROI_REFINABLE_VERBS.has(input.command.verb)
   ) {
-    return false;
+    return "unsupported_command";
   }
   const rawX = isDrag ? input.command.args.x1 : input.command.args.x;
   const rawY = isDrag ? input.command.args.y1 : input.command.args.y;
@@ -1298,7 +1302,7 @@ export function shouldTriggerConditional4KRoiZoom(
     !Number.isFinite(rawX) ||
     !Number.isFinite(rawY)
   ) {
-    return false;
+    return "invalid_point";
   }
   if (isDrag) {
     const rawX2 = input.command.args.x2;
@@ -1310,19 +1314,19 @@ export function shouldTriggerConditional4KRoiZoom(
       !Number.isFinite(rawY2) ||
       Math.hypot(rawX2 - rawX, rawY2 - rawY) < 4
     ) {
-      return false;
+      return "invalid_drag";
     }
   }
 
   const minEdge = input.minSourceEdge ?? DEFAULT_4K_ROI_MIN_SOURCE_EDGE;
   const srcW = frame.sourceWidth ?? frame.width;
   const srcH = frame.sourceHeight ?? frame.height;
-  if (Math.max(srcW, srcH) > minEdge) return true;
+  if (Math.max(srcW, srcH) > minEdge) return undefined;
   if (
     input.minSourceEdge !== undefined &&
     input.minDownscaleRatio === undefined
   ) {
-    return false;
+    return "source_edge";
   }
   const minRatio = input.minDownscaleRatio ?? DEFAULT_ROI_MIN_DOWNSCALE_RATIO;
   const srcMax = Math.max(srcW, srcH);
@@ -1334,9 +1338,9 @@ export function shouldTriggerConditional4KRoiZoom(
     frame.height > 0
   ) {
     const downscaleRatio = Math.max(srcW / frame.width, srcH / frame.height);
-    if (downscaleRatio > minRatio) return true;
+    if (downscaleRatio > minRatio) return undefined;
   }
-  return false;
+  return "insufficient_downscale";
 }
 
 export interface Roi512Plan {

@@ -1,10 +1,17 @@
 import * as core from "../packages/core/dist/index.js";
+import { createTraceWriter } from "../benchmarks/shared/trace.mjs";
 import { EventEmitter } from "node:events";
-import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { promisify } from "node:util";
+import { execFile, spawnSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  statSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -345,6 +352,321 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     expect(officialGroundingScore([5, 5], null)).toBe(false);
   });
 
+  function writeTraceFixture(secrets: string[]) {
+    const out = path.join(makeTempDir("trace-"), "output.json");
+    const profile = {
+      ...desktopPromptProfile(core, "macos", {
+        model: "test",
+        coordinateSpace: "norm1000",
+      }),
+      model: "test",
+    };
+    const writer = createTraceWriter(out, "mock", profile, secrets);
+    const trace = writer.start("item");
+    trace.beginTurn("Click the Paste button in the toolbar", 3);
+    trace.add("slow_decision", {
+      nextActionPlan: "Click the file type dropdown at 480 260",
+      userReply: "The write permission is enabled",
+    });
+    trace.add("fast.input", {
+      goal: 'Click the "Paste" button in the toolbar',
+      plan: "Click the 'File Type' dropdown at 480 260",
+      warnings: ["Click Paste (Ctrl+V) in the Edit menu"],
+    });
+    trace.add("fast.output", {
+      output: "click 100 200\nnoop",
+      commands: [
+        '  type "private-one"',
+        "1. paste private-two",
+        "- write private-three",
+        'Then type "private-four"',
+        'Execute write("private-five")',
+        "Next insert_text 'private-six'",
+      ],
+      error: "test-key-123 Bearer x",
+    });
+    trace.finish({ reason: "no_device_action" });
+    return readFileSync(writer.file, "utf8");
+  }
+
+  it("preserves prose and planned coordinates while redacting text commands", () => {
+    const raw = writeTraceFixture([]);
+    const { events } = JSON.parse(raw);
+    expect(events[0].instruction).toBe("Click the Paste button in the toolbar");
+    expect(events[1].nextActionPlan).toBe(
+      "Click the file type dropdown at 480 260",
+    );
+    expect(events[1].userReply).toBe("The write permission is enabled");
+    expect(events[2]).toMatchObject({
+      goal: 'Click the "Paste" button in the toolbar',
+      plan: "Click the 'File Type' dropdown at 480 260",
+      warnings: ["Click Paste (Ctrl+V) in the Edit menu"],
+    });
+    expect(raw).not.toContain("private-");
+  });
+
+  it("ignores short placeholder keys without exposing trimmed secrets or authorization headers", () => {
+    const raw = writeTraceFixture([
+      "0",
+      "x",
+      "no",
+      "ok",
+      "   abc ",
+      "  test-key-123  ",
+    ]);
+    expect(JSON.parse(raw)).toMatchObject({
+      profile: { coordinateSpace: "norm1000" },
+      outcome: { reason: "no_device_action" },
+    });
+    expect(JSON.parse(raw).events[3].output).toBe("click 100 200\nnoop");
+    expect(raw).not.toMatch(/test-key-123|Bearer x/);
+  });
+
+  it("keeps private, bounded and independent per-attempt traces", () => {
+    const dir = makeTempDir("trace-");
+    const out = path.join(dir, "output.json");
+    const profile = {
+      ...desktopPromptProfile(core, "macos", { model: "test" }),
+      model: "test",
+    };
+    const writer = createTraceWriter(out, "mock", profile, ["explicit-key-42"]);
+    const first = writer.start("item");
+    first.beginTurn("Open https://host/hidden?x=42 as user@example.org", 3);
+    first.add("fast.output", {
+      output: 'click 10 12\n  type "private-text"\ndone "ok"',
+      error: "Bearer abc-123 explicit-key-42",
+    });
+    first.add("parse_error", {
+      raw: '{"action":"type","text":"private-json"}',
+    });
+    first.add("fast.output", { output: "<thinking>hidden-thought</thinking>" });
+    first.add("fast.output", { output: "data:image/jpeg;base64,BBBB" });
+    first.add("fast.output", { output: "go ".repeat(3000) });
+    first.finish({ status: "retried" });
+    first.finish({ status: "duplicate" });
+    const second = writer.start("item", 2);
+    for (let i = 0; i < 2050; i++) second.add("step");
+    second.finish({ status: "scored" });
+    const raw = readFileSync(writer.file, "utf8");
+    expect(raw).not.toMatch(
+      /private-|explicit-key-42|abc-123|hidden|example\.org|image\/jpeg|BBBB|duplicate/,
+    );
+    expect(raw).toContain("click 10 12");
+    expect(raw).toContain("[truncated]");
+    const rows = raw
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      attempt: 1,
+      dropped: 0,
+      outcome: { status: "retried" },
+    });
+    expect(rows[1]).toMatchObject({
+      attempt: 2,
+      dropped: 2,
+      outcome: { status: "scored" },
+    });
+    if (process.platform !== "win32") {
+      expect(statSync(writer.file).mode & 0o077).toBe(0);
+      expect(statSync(path.dirname(writer.file)).mode & 0o077).toBe(0);
+    }
+  });
+
+  it("traces the real grounding host over loopback without changing model calls, actions or grades", async () => {
+    const dir = makeTempDir("trace-host-");
+    const input = path.join(dir, "input.json");
+    const jpeg = createRequire(
+      new URL("../packages/core/package.json", import.meta.url),
+    )("jpeg-js");
+    const width = 1280,
+      height = 720;
+    const frame = jpeg
+      .encode({ width, height, data: Buffer.alloc(width * height * 4, 70) }, 60)
+      .data.toString("base64");
+    writeFileSync(
+      input,
+      JSON.stringify({
+        suite: "synthetic",
+        items: ["Missing", "Recover", "Move", "Finished"].map((id) => ({
+          id,
+          origW: width,
+          origH: height,
+          jpeg: frame,
+          instruction: "Click " + id,
+          box_type: id === "Missing" ? "refusal" : "bbox",
+          box_coordinates: [118, 62, 20, 20],
+        })),
+      }),
+    );
+    const calls: string[] = [];
+    const server = http.createServer((req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.method === "GET")
+        return res.end(
+          JSON.stringify({ data: [{ id: "test", max_model_len: 65536 }] }),
+        );
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk: string) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const { messages, stream } = JSON.parse(body);
+        const goal = JSON.stringify(messages).match(
+          /Click (Missing|Recover|Move|Finished)/,
+        )?.[1];
+        const slow = JSON.stringify(messages.at(-1)).includes(
+          "[GEAR: ARBITER]",
+        );
+        const again = calls.includes(goal + "-fast");
+        calls.push(goal + (slow ? "-slow" : "-fast"));
+        const recover = goal === "Recover";
+        const content = slow
+          ? JSON.stringify({
+              task_completed: !recover,
+              should_continue: recover,
+              next_action_plan: recover ? "Click at 100 100" : "",
+            })
+          : recover && again
+            ? "click 100 100"
+            : goal === "Move" && !again
+              ? "move 100 100"
+              : goal === "Finished"
+                ? 'done "already finished"'
+                : 'done "absent"';
+        if (stream) {
+          res.setHeader("Content-Type", "text/event-stream");
+          res.end(
+            "data: " +
+              JSON.stringify({ choices: [{ delta: { content } }] }) +
+              "\n\ndata: [DONE]\n\n",
+          );
+        } else res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const address = server.address() as AddressInfo;
+      const run = async (enabled: boolean) => {
+        const out = path.join(dir, enabled ? "on.json" : "off.json");
+        await promisify(execFile)(
+          process.execPath,
+          [
+            path.join(repoRoot, "benchmarks/grounding/run-live-uds.mjs"),
+            "--manifest",
+            input,
+            "--out",
+            out,
+            "--base-url",
+            "http://127.0.0.1:" + address.port + "/v1",
+            "--model",
+            "test",
+            "--api-key",
+            "test-key",
+            ...(enabled ? ["--trace"] : []),
+          ],
+          { timeout: 15000 },
+        );
+        const report = JSON.parse(readFileSync(out, "utf8"));
+        return {
+          calls: calls.splice(0),
+          buckets: report.buckets,
+          records: report.records.map((r: Record<string, unknown>) => ({
+            id: r.id,
+            ok: r.ok,
+            point: r.point,
+            clicks: r.clicks,
+            actions: r.actions,
+            abstained: r.abstained,
+            parseErrors: r.parse_errors,
+          })),
+        };
+      };
+      const baseline = await run(false);
+      expect(readdirSync(dir).some((f) => f.includes(".trace-"))).toBe(false);
+      expect(await run(true)).toEqual(baseline);
+      const sidecar = readdirSync(dir).find((f) =>
+        f.startsWith("on.json.trace-"),
+      )!;
+      const raw = readFileSync(
+        path.join(dir, sidecar, "attempts.jsonl"),
+        "utf8",
+      );
+      expect(raw).not.toMatch(/test-key|data:image/);
+      const rows = raw
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(rows).toHaveLength(4);
+      expect(rows[0].outcome).toMatchObject({ ok: true, abstained: true });
+      expect(rows[1].events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            event: "fast.output",
+            step: 1,
+            doneSummary: "absent",
+          }),
+          expect.objectContaining({ event: "slow.gate", shouldCallSlow: true }),
+          expect.objectContaining({
+            event: "slow.parse",
+            valid: true,
+            rescue: false,
+          }),
+          expect.objectContaining({
+            event: "slow_decision",
+            shouldContinue: true,
+          }),
+          expect.objectContaining({
+            event: "fast.input",
+            step: 2,
+            plan: "Click at 100 100",
+          }),
+          expect.objectContaining({
+            event: "fast.parsed",
+            step: 2,
+            commands: ["click 100 100"],
+          }),
+          expect.objectContaining({ event: "roi.gate", step: 2 }),
+          expect.objectContaining({
+            event: "device.received",
+            cleanup: false,
+            commands: [
+              expect.objectContaining({ verb: "click", point: [128, 72] }),
+            ],
+          }),
+          expect.objectContaining({
+            event: "runner.stop",
+            reason: "first_scoring_action",
+          }),
+        ]),
+      );
+      expect(rows[1].outcome).toMatchObject({
+        ok: true,
+        clicks: 1,
+        abstained: false,
+      });
+      expect(rows[2].outcome).toMatchObject({
+        ok: false,
+        clicks: 0,
+        abstained: true,
+        reason: "unscored_action",
+      });
+      expect(rows[3].outcome).toMatchObject({
+        ok: false,
+        clicks: 0,
+        abstained: true,
+        reason: "no_device_action",
+      });
+    } finally {
+      server.close();
+    }
+  }, 35000);
+
   it("runs raw goals, corrections and empty requests through the runner boundaries", async () => {
     const { runSingleTask } = await import(
       "../benchmarks/capbench/" + "run.mjs"
@@ -384,7 +706,11 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     }
     class Host extends EventEmitter {
       isRunning = true;
-      loop = { ledger: { systemPrompt } };
+      loop = {
+        ledger: { systemPrompt },
+        onDiagnostic: () => () => {},
+        on: () => () => {},
+      };
       constructor() {
         super();
         transport.host = this;
@@ -392,8 +718,10 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
       async start() {}
       async stopSession() {}
       async stop() {}
-      pushLiveSpeech(note: string) {
+      pushLiveSpeech(note: string, options?: { onConsumed?: () => void }) {
         notes.push(note);
+        options?.onConsumed?.();
+        return true;
       }
       async runTurn(
         text: string,
@@ -462,7 +790,34 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
       surface_mode: "guide",
       max_steps: 2,
     };
-    await runSingleTask(browser, task, ctx);
+    const writer = createTraceWriter(file, "capbench", {
+      ...profile,
+      model: "test",
+    });
+    const trace = writer.start("pivot");
+    await runSingleTask(browser, task, { ...ctx, trace });
+    trace.finish({ status: "scored" });
+    const { events } = JSON.parse(readFileSync(writer.file, "utf8"));
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          event: "turn.input",
+          turn: 1,
+          instruction: "Mark the button",
+        }),
+        expect.objectContaining({
+          event: "pivot.observed",
+          goal: "Now use green",
+        }),
+        expect.objectContaining({ event: "pivot.forwarded", accepted: true }),
+        expect.objectContaining({ event: "pivot.consumed" }),
+        expect.objectContaining({
+          event: "turn.input",
+          turn: 2,
+          instruction: "Now use green",
+        }),
+      ]),
+    );
     expect(turns.splice(0)).toEqual([
       ["Mark the button", "guide", 2],
       ["Now use green", "guide", 1],
@@ -595,6 +950,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
     );
     expect(parsed.suites).toEqual(["capbench", "arena"]);
     expect(parsed.dryRun).toBe(true);
+    expect(parsed.trace).toBe(false);
     expect(() =>
       resolveExternalDatasets({
         ...parsed,
@@ -660,6 +1016,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
         path.join(repoRoot, "benchmarks", "run-all.mjs"),
         "--tag",
         "dry-byok",
+        "--trace",
         "--only",
         "all",
         "--byok",
@@ -673,6 +1030,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
       { cwd: repoRoot, encoding: "utf8" },
     );
     expect(procByok.status).toBe(0);
+    expect(procByok.stdout.match(/--trace/g)).toHaveLength(4);
     expect(procByok.stdout).toContain("--byok-config");
     expect(procByok.stdout).toContain("--audio-mode acoustic-live");
     expect(procByok.stdout).not.toContain("--base-url");
@@ -703,6 +1061,7 @@ describe("unified machine-agnostic benchmark harness (WHI-2002)", () => {
       { cwd: repoRoot, encoding: "utf8" },
     );
     expect(procUrl.status).toBe(0);
+    expect(procUrl.stdout).not.toContain("--trace");
     expect(procUrl.stdout).toContain("capbench:");
     expect(procUrl.stdout).toContain("arena:");
     expect(procUrl.stdout).not.toContain("--base-url");

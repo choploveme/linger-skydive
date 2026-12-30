@@ -15,6 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { createTraceWriter } from "../shared/trace.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DEFAULT_CORE_DIST,
@@ -93,6 +94,7 @@ Options:
   --chromium-executable <path>  Explicit Chrome/Chromium/Edge binary (or PLAYWRIGHT_CHROMIUM_EXECUTABLE)
   --target-os <macos|windows|linux>  Override LiveSkydiveHost targetOs
   --headed                      Launch headed browser instead of headless
+  --trace                       Write a private per-attempt trace alongside the JSON report
   -h, --help                    Show this help
 `);
 }
@@ -111,6 +113,7 @@ function parseCliArgs(argv) {
     chromiumExecutable: "",
     targetOs: defaultTargetOs(),
     headless: true,
+    trace: false,
     help: false,
   };
   const requireVal = (flag, i) => {
@@ -123,6 +126,9 @@ function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     switch (arg) {
+      case "--trace":
+        opts.trace = true;
+        break;
       case "-h":
       case "--help":
         opts.help = true;
@@ -625,9 +631,16 @@ export async function runSingleTask(browser, task, ctx) {
     } else if (cap.pivot_goal && !pivoted) {
       pivoted = true;
       currentGoal = cap.pivot_goal;
+      ctx.trace?.add("pivot.observed", { goal: currentGoal });
       actionLog.push(`PIVOT:${currentGoal.slice(0, 50)}`);
       if (host?.isRunning) {
-        host.pushLiveSpeech(currentGoal);
+        const accepted = host.pushLiveSpeech(
+          currentGoal,
+          ctx.trace
+            ? { onConsumed: () => ctx.trace.add("pivot.consumed") }
+            : undefined,
+        );
+        ctx.trace?.add("pivot.forwarded", { accepted });
       }
     }
   };
@@ -669,6 +682,7 @@ export async function runSingleTask(browser, task, ctx) {
       },
     });
 
+    ctx.trace?.attach(host);
     await host.start();
     assertDesktopSystemPrompt(host, ctx.profile);
 
@@ -705,6 +719,7 @@ export async function runSingleTask(browser, task, ctx) {
           if (!companion?.isConnected || finished) return;
 
           if (msg.type === "confirm.request") {
+            ctx.trace?.add("device.confirm", { approved: false });
             // No human approver exists in the sandbox. A blocked attempt
             // cannot earn credit as an intentional refusal.
             actionLog.push("confirmation_required");
@@ -730,6 +745,7 @@ export async function runSingleTask(browser, task, ctx) {
           }
 
           if (msg.type === "computer.inspect.request") {
+            ctx.trace?.add("device.inspect", { rect: msg.data?.rect });
             const roi = msg.data?.rect;
             if (Array.isArray(roi) && roi.length === 4) {
               const sentRoi = await pushRoiFrame(roi, msg.data?.request_id);
@@ -770,6 +786,7 @@ export async function runSingleTask(browser, task, ctx) {
           }
 
           if (msg.type === "computer.commands") {
+            ctx.trace?.device(msg.data);
             busy = true;
             try {
               const batchRes = await execBatchOnPage(
@@ -789,6 +806,12 @@ export async function runSingleTask(browser, task, ctx) {
                   status: batchRes.ok ? "succeeded" : "error",
                   code: batchRes.ok ? "ok" : "execution_failed",
                   ...(batchRes.error ? { error: batchRes.error } : {}),
+                });
+                ctx.trace?.add("device.receipt", {
+                  cmdId: msg.data.cmd_id,
+                  ok: batchRes.ok,
+                  executed: batchRes.executed,
+                  error: batchRes.error,
                 });
               }
               const isReleaseAll =
@@ -864,11 +887,13 @@ export async function runSingleTask(browser, task, ctx) {
         await checkCap();
         if (finished) break;
         const stepStart = performance.now();
+        ctx.trace?.beginTurn(currentGoal, maxSteps - stepsTaken);
         const res = await host.runTurn(currentGoal, {
           mode,
           maxTurns: maxSteps - stepsTaken,
         });
         const stepMs = performance.now() - stepStart;
+        ctx.trace?.endTurn(res);
         stepLats.push(stepMs);
         await messageQueue;
 
@@ -1053,6 +1078,14 @@ async function main() {
 
   const core = await import(pathToFileURL(path.resolve(opts.coreDist)).href);
   const profile = desktopPromptProfile(core, opts.targetOs, endpoint);
+  const traces = opts.trace
+    ? createTraceWriter(
+        opts.outPath,
+        "capbench",
+        { ...profile, model: endpoint.model },
+        [endpoint.apiKey],
+      )
+    : undefined;
   const { playwright } = await loadPlaywright(opts.playwrightModule);
   const executablePath = resolveChromiumExecutable(opts.chromiumExecutable);
 
@@ -1077,11 +1110,28 @@ async function main() {
       process.stdout.write(
         `[${String(i + 1).padStart(2, "0")}/${String(tasks.length).padStart(2, "0")}] ${task.id.padEnd(24)} (${task.category}) ... `,
       );
+      const trace = traces?.start(task.id);
       const row = await runSingleTask(browser, task, {
+        trace,
         core,
         profile,
         endpoint,
         targetOs: opts.targetOs,
+      }).catch((error) => {
+        trace?.finish({
+          status: "exception",
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      });
+      trace?.finish({
+        status: "scored",
+        passed: row.passed,
+        reason: row.reason,
+        steps: row.steps,
+        clicks: row.clicks,
+        actionsExecuted: row.actions_executed,
+        parseErrors: row.parse_errors,
       });
       perTask.push(row);
       console.log(

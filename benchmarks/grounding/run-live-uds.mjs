@@ -11,6 +11,7 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { createTraceWriter } from "../shared/trace.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DEFAULT_CORE_DIST,
@@ -91,6 +92,7 @@ Options:
   --frame-max-edge <N>          Optional LiveParams.frameMaxEdge override
   --core-dist <path>            Path to packages/core/dist/index.js
   --target-os <macos|windows|linux>  Override LiveSkydiveHost targetOs
+  --trace                       Write a private per-attempt trace alongside the JSON report
   -h, --help                    Show this help
 `);
 }
@@ -109,6 +111,7 @@ function parseCliArgs(argv) {
     frameMaxEdge: 0,
     coreDist: process.env.CORE_DIST || DEFAULT_CORE_DIST,
     targetOs: defaultTargetOs(),
+    trace: false,
     help: false,
   };
   const requireVal = (flag, i) => {
@@ -121,6 +124,9 @@ function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     switch (arg) {
+      case "--trace":
+        opts.trace = true;
+        break;
       case "-h":
       case "--help":
         opts.help = true;
@@ -276,6 +282,7 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
         ...(frameMaxEdge > 0 ? { frameMaxEdge } : {}),
       },
     });
+    ctx.trace?.attach(host);
     await host.start();
     assertDesktopSystemPrompt(host, ctx.profile);
 
@@ -343,6 +350,7 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
         return;
       }
       if (msg.type === "confirm.request") {
+        ctx.trace?.add("device.confirm", { approved: true });
         companion.sendJson("confirm.response", {
           confirm_id: msg.data.confirm_id,
           cmd_id: msg.data.cmd_id,
@@ -360,6 +368,7 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
         return;
       }
       if (msg.type === "computer.inspect.request") {
+        ctx.trace?.add("device.inspect", { rect: msg.data?.rect });
         const roi = msg.data?.rect;
         if (Array.isArray(roi) && roi.length === 4 && companion.isConnected) {
           try {
@@ -424,6 +433,7 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
         return;
       }
       if (msg.type === "computer.commands") {
+        ctx.trace?.device(msg.data);
         const cmds = msg.data?.cmds || [];
         const isReleaseAll =
           cmds.length === 1 &&
@@ -465,11 +475,20 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
             status: "succeeded",
             code: "ok",
           });
+          ctx.trace?.add("device.receipt", {
+            cmdId: msg.data.cmd_id,
+            ok: true,
+            simulated: true,
+          });
           if (!isReleaseAll) {
             pushFrame();
           }
         }
         if (!isReleaseAll && clicks >= 1) {
+          ctx.trace?.add("runner.stop", {
+            reason: "first_scoring_action",
+            point,
+          });
           void host?.stopSession("user_stop");
         }
       }
@@ -490,9 +509,11 @@ export async function runItemLiveUds(item, manifestPath, ctx) {
     pushFrame();
     await Promise.race([frameOnce, new Promise((r) => setTimeout(r, 400))]);
 
+    ctx.trace?.beginTurn(item.instruction, 3);
     const turnRes = await host.runTurn(item.instruction, {
       mode: "drive",
     });
+    ctx.trace?.endTurn(turnRes);
     const parseErrors = turnRes?.parseErrors?.length ?? 0;
     const turnOk = Boolean(turnRes?.ok);
     const turnError = turnRes?.error
@@ -596,6 +617,14 @@ async function main() {
 
   const core = await import(pathToFileURL(path.resolve(opts.coreDist)).href);
   const profile = desktopPromptProfile(core, opts.targetOs, endpoint);
+  const traces = opts.trace
+    ? createTraceWriter(
+        opts.outPath,
+        opts.suiteName || manifest.suite,
+        { ...profile, model: endpoint.model },
+        [endpoint.apiKey],
+      )
+    : undefined;
   const ctx = {
     core,
     profile,
@@ -622,7 +651,21 @@ async function main() {
 
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
-    let res = await runItemLiveUds(item, manifest.manifestPath, ctx);
+    let trace = traces?.start(item.id);
+    const runAttempt = () => {
+      if (!trace) return runItemLiveUds(item, manifest.manifestPath, ctx);
+      return runItemLiveUds(item, manifest.manifestPath, {
+        ...ctx,
+        trace,
+      }).catch((error) => {
+        trace?.finish({
+          status: "exception",
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      });
+    };
+    let res = await runAttempt();
     // Label-blind transient retry: retry once only on transport/turn errors with 0 clicks.
     if (
       !res.turn_ok &&
@@ -630,12 +673,38 @@ async function main() {
       Boolean(res.error) &&
       res.error !== "empty_request"
     ) {
+      trace?.finish({ status: "retried", error: res.error });
       await new Promise((r) => setTimeout(r, 1500));
-      res = await runItemLiveUds(item, manifest.manifestPath, ctx);
+      trace = traces?.start(item.id, 2);
+      res = await runAttempt();
     }
     if (res.error) totalErrors += 1;
     const ok = officialGroundingScore(res.point, item, {
       abstained: res.abstained,
+    });
+    // Answer fields only enter the sidecar after the official score is final.
+    trace?.finish({
+      status: "scored",
+      ok,
+      point: res.point,
+      clicks: res.clicks,
+      abstained: res.abstained,
+      turnOk: res.turn_ok,
+      error: res.error,
+      parseErrors: res.parse_errors,
+      boxType: item.box_type,
+      box: item.box_coordinates,
+      reason: ok
+        ? "passed"
+        : item.box_type === "refusal"
+          ? res.point
+            ? "unexpected_action"
+            : "invalid_abstention"
+          : res.point
+            ? "outside_target"
+            : res.actions.length
+              ? "unscored_action"
+              : res.error || "no_device_action",
     });
     bucketHits.overall.push(ok);
     if (item.box_type !== "refusal") {

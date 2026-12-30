@@ -116,6 +116,7 @@ function printHelp() {
     "  --out-md <report.md>           Write Markdown summary table to path (must be outside --arena-root)",
     "  --headless                     Force headless Chromium launch",
     "  --headed                       Force headed Chromium window",
+    "  --trace                        Save per-task diagnostics (live-eval with JSON output)",
     "  -h, --help                     Show this help message",
     "",
     `Catalog: ${ARENA_TASK_CATALOG.length} tasks (${ARENA_TASK_CATALOG.map((t) => t.code).join(", ")})`,
@@ -155,6 +156,7 @@ function parseArgs(argv, env) {
     outJson: "",
     outMd: "",
     headless: undefined,
+    trace: false,
     help: false,
   };
 
@@ -179,6 +181,9 @@ function parseArgs(argv, env) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     switch (arg) {
+      case "--trace":
+        options.trace = true;
+        break;
       case "-h":
       case "--help":
         options.help = true;
@@ -719,6 +724,8 @@ async function main() {
 
   const { arenaDir, indexHtmlPath } = resolveArenaPaths(options.arenaRoot);
   const jsonOutputPath = options.outJson || options.out;
+  if (options.trace && (options.mode !== "live-eval" || !jsonOutputPath))
+    throw new Error("--trace requires --mode live-eval and --out-json");
   assertOutsideArenaRoot(jsonOutputPath, arenaDir);
   assertOutsideArenaRoot(options.outMd, arenaDir);
 
@@ -790,6 +797,7 @@ async function main() {
     });
 
     const report = await runArenaLiveEval({
+      ...(options.trace ? { traceReportPath: jsonOutputPath } : {}),
       arenaRoot: arenaDir,
       vlm,
       browserFactory,
