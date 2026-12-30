@@ -3062,11 +3062,18 @@ export class CompanionExecutor implements LiveExecutor {
       (requested.target?.x !== built.compoundCenter.x ||
         requested.target?.y !== built.compoundCenter.y)
     ) {
-      // The main action can carry a warning absent from the arrow. Check
-      // both locations, but only the requested point can be dispatched.
+      // The primary check can yield between frame metadata and its UIA table.
+      // Validate the pair before looking up the warning at the second point.
+      const current = this.#currentCompoundCommand(
+        built,
+        frame,
+        initialMeta,
+        initialAx,
+      );
+      if (!current) return refuse("stale_control_target");
       const centerBuilt = {
         ...built,
-        cmds: [{ ...requested, target: built.compoundCenter }],
+        cmds: [{ ...current, target: built.compoundCenter }],
       };
       const { parsed, ctx } = this.#buildSafetyEvaluationInput(
         cmd,
@@ -3074,17 +3081,25 @@ export class CompanionExecutor implements LiveExecutor {
         frame,
         centerBuilt,
       );
-      const probe = { ...ctx, readOnlyRiskMemory: true };
+      const probe: SafetyContext = {
+        ...ctx,
+        centerProbe: {
+          parentRequiringConfirmation:
+            safetyVerdict.outcome === "confirm"
+              ? current.element?.index
+              : undefined,
+        },
+      };
       const center =
         this.#safetyGate.assessSync(parsed, probe) ??
         (await this.#safetyGate.assess(parsed, probe, signal));
-      // A primary check may already have recorded the same control. Its
-      // confirmation cannot cover a distinct warning at the center.
+      // A remembered risk on a different element is not the same warning,
+      // even if both verdicts use the generic memory reason.
       const sameWarning =
         center.outcome === "confirm" &&
         safetyVerdict.outcome === "confirm" &&
-        (center.reason === safetyVerdict.reason ||
-          center.reason === "high_risk_element_memory");
+        center.reason !== "high_risk_element_memory" &&
+        center.reason === safetyVerdict.reason;
       if (center.outcome !== "allow" && !sameWarning) {
         return refuse("ambiguous_click_target");
       }

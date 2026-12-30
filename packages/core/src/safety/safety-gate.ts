@@ -430,8 +430,11 @@ function unrelatedEditor(request: string, el: AxElementEntry | undefined) {
 }
 
 export interface SafetyContext {
-  /** A secondary hit test still reads prior risk but must not teach or refresh it. */
-  readonly readOnlyRiskMemory?: boolean;
+  /** Read-only hit test on a paired UIA table. Parent risk has already
+   * been handled when the requested point requires confirmation. */
+  readonly centerProbe?: {
+    readonly parentRequiringConfirmation: number | undefined;
+  };
   readonly mode: SkydiveMode;
   /** Only raises risk for an unlabelled control. Never authorizes an input. */
   readonly userRequest?: string;
@@ -976,7 +979,7 @@ export class SafetyGate {
           target.observedTargetElement,
         ]) {
           // A shared canvas is not a stable identity for an individual OCR hit.
-          if (!ctx.readOnlyRiskMemory && element && !isContainer(element)) {
+          if (!ctx.centerProbe && element && !isContainer(element)) {
             this.rememberRiskyElement(element, bundleId, reason);
           }
         }
@@ -993,19 +996,17 @@ export class SafetyGate {
           },
         };
       }
+      // A shared parent must not short-circuit the center's own risk check.
+      // Keep the memory of any distinct element under that point.
+      const remembered = (element: AxElementEntry | undefined) =>
+        element !== undefined &&
+        element.n !== ctx.centerProbe?.parentRequiringConfirmation &&
+        this.isElementRiskyInMemory(element, bundleId, !ctx.centerProbe);
       if (
         targets.some(
           (target) =>
-            this.isElementRiskyInMemory(
-              target.targetElement,
-              bundleId,
-              !ctx.readOnlyRiskMemory,
-            ) ||
-            this.isElementRiskyInMemory(
-              target.observedTargetElement,
-              bundleId,
-              !ctx.readOnlyRiskMemory,
-            ),
+            remembered(target.targetElement) ||
+            remembered(target.observedTargetElement),
         )
       ) {
         return {
@@ -1108,7 +1109,7 @@ export class SafetyGate {
         : "INTERACTIVE_STANDARD");
 
     if (decision.risk >= this.#riskConfirmThreshold) {
-      if (!ctx.readOnlyRiskMemory) {
+      if (!ctx.centerProbe) {
         this.rememberRiskyElement(ctx.targetElement, bundleId, decision.reason);
         this.rememberRiskyElement(
           ctx.observedTargetElement,

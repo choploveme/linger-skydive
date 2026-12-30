@@ -599,6 +599,110 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
     },
   );
 
+  it.each(["allow", "confirm"])(
+    "rejects an unpaired Windows menu capture before probing its center (%s)",
+    async (primary) => {
+      const elements: AxElementsData["elements"] = [
+        windowsMenu,
+        {
+          n: 2,
+          role: "AXStaticText",
+          name: "Delete",
+          bounds: [192, 290, 16, 20],
+          actions: [],
+        },
+      ];
+      const seen: number[] = [];
+      const safetyGate = new SafetyGate({
+        fastDecider: {
+          async decide({ command }) {
+            const x = command.targetPoint![0];
+            seen.push(x);
+            // Frame metadata arrives before the corresponding UIA table.
+            if (x === 290) executor.onFrameMeta(makeFrameMeta(2));
+            else refreshMenu(executor, 2, elements);
+            const risky = primary === "confirm" && x === 290;
+            return {
+              risk: risky ? 1 : 0,
+              score0to4: risky ? 4 : 0,
+              source: "heuristic",
+              reason: "primary",
+            };
+          },
+        },
+      });
+      const { executor, run, requests, sent } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        { safetyGate, beforeApproval: () => {} },
+      );
+      executor.beginTask();
+      try {
+        const result = await run("click 290 300", elements);
+        expect(result.error).toBe("stale_control_target");
+        expect(seen).toEqual([290]);
+        expect(requests).toHaveLength(0);
+        expect(sent).toHaveLength(0);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
+  it.each(["new", "remembered", "remembered child"])(
+    "checks independent Windows menu center risk after a parent warning (%s)",
+    async (source) => {
+      const seen: number[] = [];
+      const safetyGate = new SafetyGate({
+        fastDecider: {
+          async decide({ command }) {
+            const x = command.targetPoint![0];
+            seen.push(x);
+            return {
+              risk: 1,
+              score0to4: 4,
+              source: "heuristic",
+              reason: x === 200 ? "center" : "arrow",
+            };
+          },
+        },
+      });
+      const child = {
+        n: 2,
+        role: "AXStaticText",
+        name: "Option",
+        bounds: [192, 290, 16, 20] as const,
+        actions: [],
+      };
+      const bundle = "com.apple.calculator";
+      if (source !== "new")
+        safetyGate.rememberRiskyElement(windowsMenu, bundle, "parent");
+      if (source === "remembered child")
+        safetyGate.rememberRiskyElement(child, bundle, "child");
+      const { executor, run, requests, sent } = controlHarness(
+        "windows",
+        "pixels",
+        makeFrameMeta(1),
+        { safetyGate, beforeApproval: () => {} },
+      );
+      executor.beginTask();
+      try {
+        const result = await run("click 290 300", [windowsMenu, child]);
+        expect(result.error).toBe("ambiguous_click_target");
+        expect(seen).toEqual(
+          source === "new" ? [290, 200] : source === "remembered" ? [200] : [],
+        );
+        expect(requests).toHaveLength(0);
+        expect(sent).toHaveLength(0);
+      } finally {
+        await executor.endTask();
+        executor.dispose();
+      }
+    },
+  );
+
   it.each(["element", "warning", "display", "secure", "unpaired"])(
     "refuses a Windows menu click if the %s context changes before dispatch",
     async (change) => {
