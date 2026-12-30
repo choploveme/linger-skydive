@@ -1,4 +1,4 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 const include = ["packages/*/src/**/*.test.ts", "tests/**/*.test.ts"];
 const latencyTests = [
@@ -29,7 +29,7 @@ export default defineConfig({
               test: {
                 name: "remaining",
                 include,
-                exclude: latencyTests,
+                exclude: [...configDefaults.exclude, ...latencyTests],
                 sequence: { groupOrder: latencyTests.length },
               },
             },
