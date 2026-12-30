@@ -177,7 +177,11 @@ export function buildVoiceTurnSummaryPayload(
     if (command.verb === "done") lastDone = text;
     else replies.add(text);
   }
-  const extractedAnswer = [...replies].join("\n") || trimmedDone || lastDone;
+  // Explicit host notices survive a failure. Raw completions require success.
+  const extractedAnswer =
+    [...replies].join("\n") ||
+    trimmedDone ||
+    (effectiveOk && !result.supersededDone ? lastDone : undefined);
 
   const pendingConfirm: SummarizedVoicePendingConfirm | undefined =
     awaitingConfirm && unexecutedConfirm

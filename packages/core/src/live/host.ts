@@ -262,12 +262,23 @@ interface ActiveTurnCollector {
   lastFrontmostApp?: string;
   lastFrontmostBundleId?: string;
   doneSummary?: string;
+  doneStep?: number;
+  supersededDone?: boolean;
   firstActionMs?: number;
   ttftMs?: number;
   promptTokens: number;
   cachedTokens: number;
   completionTokens: number;
   usageReported: boolean;
+}
+
+// A Fast completion remains provisional until the turn succeeds. Keep the
+// audit trail, but do not recover a rejected summary from it for speech.
+function withdrawDone(collector: ActiveTurnCollector): void {
+  if (collector.doneSummary === undefined) return;
+  delete collector.doneSummary;
+  delete collector.doneStep;
+  collector.supersededDone = true;
 }
 
 const HUMAN_VERIFICATION_OR_CAPTCHA_RE =
@@ -6079,6 +6090,22 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#backgroundDelegationBridge !== undefined &&
         (this.#isBackgroundDelegationReady?.() ?? true);
 
+      const stoppedAfterStall = () => {
+        withdrawDone(collector);
+        if (memoryTurn && this.#memory) {
+          this.#memory.endTurn(memoryTurn, "stopped");
+        }
+        return {
+          turnId,
+          ok: false,
+          status: "cancelled" as const,
+          cancelledReason: "user_stop",
+          ...(collector.supersededDone ? { supersededDone: true } : {}),
+          records: collector.records,
+          parseErrors: collector.parseErrors,
+        };
+      };
+
       if (canAttemptStuckFallback) {
         const sanitized = buildSanitizedHandoffReceipts(
           collector.actionReceipts,
@@ -6117,16 +6144,8 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#progress.clear();
         }
         if (this.#stopEpoch !== stopEpochAtStart || this.#retiring) {
-          if (memoryTurn && this.#memory) {
-            this.#memory.endTurn(memoryTurn, "stopped", collector.doneSummary);
-          }
           return {
-            turnId,
-            ok: false,
-            status: "cancelled",
-            cancelledReason: "user_stop",
-            records: collector.records,
-            parseErrors: collector.parseErrors,
+            ...stoppedAfterStall(),
             telemetry: {
               turnsUsed: Math.max(1, completedEvent.steps),
               ...(completedEvent.ttftMs !== undefined
@@ -6292,17 +6311,7 @@ export class LiveSkydiveHost extends EventEmitter {
         if (this.#queuedVoice?.taskId === turnId) {
           this.#queuedVoice = undefined;
         }
-        if (memoryTurn && this.#memory) {
-          this.#memory.endTurn(memoryTurn, "stopped", collector.doneSummary);
-        }
-        return {
-          turnId,
-          ok: false,
-          status: "cancelled",
-          cancelledReason: "user_stop",
-          records: collector.records,
-          parseErrors: collector.parseErrors,
-        };
+        return stoppedAfterStall();
       }
 
       let lastBlockedIndex = -1;
@@ -6340,6 +6349,7 @@ export class LiveSkydiveHost extends EventEmitter {
         completedEvent.status === "superseded"
           ? (completedEvent.reason ?? completedEvent.status)
           : undefined;
+      if (!ok) withdrawDone(collector);
       const humanVerificationPaused =
         completedEvent.status === "stuck" &&
         collector.sawHumanVerificationChallenge &&
@@ -6467,6 +6477,7 @@ export class LiveSkydiveHost extends EventEmitter {
         turnId,
         ok,
         status: effectiveStatus,
+        ...(collector.supersededDone ? { supersededDone: true } : {}),
         ...(collector.doneSummary !== undefined
           ? { doneSummary: collector.doneSummary }
           : {}),
@@ -6578,6 +6589,11 @@ export class LiveSkydiveHost extends EventEmitter {
         case "fast_step": {
           const col = this.#activeCollectors.get(event.taskId);
           if (col) {
+            // A later step can supersede a completion without a Slow rejection
+            // (for example, when new speech interrupts review). Commands for
+            // this step have already been dispatched, including any new done.
+            if (col.doneStep !== undefined && event.step > col.doneStep)
+              withdrawDone(col);
             col.stepCount = Math.max(col.stepCount, event.step);
             if (col.ttftMs === undefined && event.ttftMs !== undefined) {
               col.ttftMs = event.ttftMs;
@@ -6595,6 +6611,7 @@ export class LiveSkydiveHost extends EventEmitter {
         case "slow_decision": {
           const col = this.#activeCollectors.get(event.taskId);
           if (col) {
+            if (!event.decision.taskCompleted) withdrawDone(col);
             const reply = event.decision.userReply?.trim();
             const combined = `${event.decision.nextActionPlan ?? ""} ${reply ?? ""}`;
             const mentionsChallenge =
@@ -6621,7 +6638,13 @@ export class LiveSkydiveHost extends EventEmitter {
               typeof event.command.args.summary === "string"
                 ? event.command.args.summary
                 : "Done";
-            col.doneSummary = summary;
+            if (summary.trim()) {
+              col.doneSummary = summary;
+              col.doneStep = event.step;
+              delete col.supersededDone;
+            } else {
+              withdrawDone(col);
+            }
             col.records.push({
               cmdId: randomUUID(),
               command: mapLiveCommandToParsed(event.command),

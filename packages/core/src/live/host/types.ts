@@ -124,6 +124,8 @@ export interface LiveHostTurnResult {
   readonly ok: boolean;
   readonly status?: LiveTaskStatus;
   readonly doneSummary?: string;
+  /** A tentative done is still in the audit log but was withdrawn during review or at exit. */
+  readonly supersededDone?: boolean;
   readonly cancelledReason?: string;
   readonly errorCode?: string;
   readonly error?: string;

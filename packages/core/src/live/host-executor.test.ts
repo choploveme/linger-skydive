@@ -30,7 +30,10 @@ import {
   WebSocketFrameDecoder,
 } from "../transport/rfc6455.js";
 import { SkydiveControlClient } from "../transport/uds-client.js";
-import { SKYDIVE_LOOPBACK_WS_TEST_TOKEN } from "../voice/realtime-provider.js";
+import {
+  buildVoiceTurnSummaryPayload,
+  SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
+} from "../voice/realtime-provider.js";
 import type { TtsAdapter } from "../voice/tts-adapter.js";
 import { CompanionExecutor } from "./companion-executor.js";
 import {
@@ -1682,6 +1685,169 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
 
     await host.stop("shutdown");
   });
+
+  it.each([
+    ["user stop", "cancelled", "user_stop"],
+    ["takeover", "cancelled", "nack:user_takeover"],
+    ["new request", "superseded", "superseded_by_voice"],
+    ["review error", "failed", undefined],
+    ["review pause", "paused", undefined],
+    ["step limit", "max_steps", undefined],
+    ["an earlier reply", "cancelled", "user_stop"],
+  ] as const)(
+    "does not publish an interrupted completion after %s",
+    async (scenario, status, reason) => {
+      const { hostTransport } = createInMemoryCompanionTransportPair();
+      const answer =
+        scenario === "an earlier reply" ? "The title is Budget." : undefined;
+      const host = new LiveSkydiveHost({
+        transport: hostTransport,
+        dbPath: ":memory:",
+        enableLocalScreenCaptureFallback: false,
+        settings: { mode: "drive", spokenRepliesEnabled: false },
+        params: { reflectMode: "always" },
+        liveModel: {
+          async *streamFast() {
+            if (answer) yield `say ${JSON.stringify(answer)}\n`;
+            yield 'done "All rows are selected."\n';
+          },
+          async completeSlow() {
+            if (scenario === "review pause" || scenario === "step limit") {
+              return {
+                content: JSON.stringify({
+                  goal_met: false,
+                  keep_running: scenario === "step limit",
+                  next_plan: "Inspect the selection",
+                  user_reply: "",
+                }),
+                elapsedMs: 1,
+              };
+            }
+            if (scenario === "review error") throw new Error("review failed");
+            if (scenario === "new request")
+              host.loop.supersedeActive("superseded_by_voice");
+            else if (scenario === "takeover")
+              void host.loop.stop("nack:user_takeover");
+            else host.stopSession();
+            return {
+              content:
+                '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+              elapsedMs: 1,
+            };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 8192;
+          },
+        },
+      });
+      try {
+        await host.start();
+        const result = await host.runTurn("Check the title and selection.", {
+          maxTurns: 1,
+        });
+        expect(result.status).toBe(status);
+        expect(result.cancelledReason).toBe(reason);
+        expect(result.ok).toBe(false);
+        expect(result.records.at(-1)?.command.text).toBe(
+          "All rows are selected.",
+        );
+        expect(result.doneSummary).toBeUndefined();
+        expect(result.supersededDone).toBe(true);
+        const history = host.history()[0]!;
+        expect(history.summary).toBeUndefined();
+        expect(history.replies).toEqual(answer ? [answer] : []);
+        const feedback = buildVoiceTurnSummaryPayload(result);
+        expect(feedback.done_summary).toBeUndefined();
+        expect(feedback.answer).toBe(answer);
+        // Older callers may supply only the failed result and raw records.
+        const raw = { ...result, supersededDone: false };
+        expect(buildVoiceTurnSummaryPayload(raw).answer).toBe(answer);
+        if (!answer) {
+          expect(
+            buildVoiceTurnSummaryPayload({ ...raw, doneSummary: "Stopped." })
+              .answer,
+          ).toBe("Stopped.");
+        }
+      } finally {
+        await host.stop();
+      }
+    },
+  );
+
+  it.each([
+    ["rejection", "escalate"],
+    ["rejection", "new done"],
+    ["rejection", "empty done"],
+    ["rejection", "blank done"],
+    ["steering", "escalate"],
+    ["steering", "new done"],
+  ] as const)(
+    "only publishes the final step's summary after %s then %s",
+    async (review, finalStep) => {
+      const { hostTransport } = createInMemoryCompanionTransportPair();
+      let reviewed = false;
+      const host = new LiveSkydiveHost({
+        transport: hostTransport,
+        dbPath: ":memory:",
+        enableLocalScreenCaptureFallback: false,
+        settings: { mode: "drive", spokenRepliesEnabled: false },
+        params: { reflectMode: "always" },
+        liveModel: {
+          async *streamFast() {
+            if (!reviewed) yield 'done "All rows are selected."\n';
+            else if (finalStep === "new done")
+              yield 'done "Only the header is selected."\n';
+            else if (finalStep === "empty done") yield 'done ""\n';
+            else if (finalStep === "blank done") yield 'done "   "\n';
+            else yield 'escalate "Verify the selection"\n';
+          },
+          async completeSlow() {
+            // Steering invalidates the first review even if a stale success arrives.
+            if (!reviewed && review === "steering")
+              host.loop.amendActiveTask("Check only the header.");
+            const accepted = reviewed || review === "steering";
+            const content = JSON.stringify({
+              goal_met: accepted,
+              keep_running: !accepted,
+              next_plan: accepted ? "" : "Inspect the selection",
+              user_reply: "",
+            });
+            reviewed = true;
+            return { content, elapsedMs: 1 };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 8192;
+          },
+        },
+      });
+      try {
+        const decisions: number[] = [];
+        host.loop.on((event) => {
+          if (event.type === "slow_decision") decisions.push(event.step);
+        });
+        await host.start();
+        const result = await host.runTurn("Check the selection.", {
+          maxTurns: 2,
+        });
+        expect(result.ok).toBe(true);
+        expect(decisions).toEqual(review === "steering" ? [2] : [1, 2]);
+        expect(result.records[0]?.command.text).toBe("All rows are selected.");
+        const expected =
+          finalStep === "new done" ? "Only the header is selected." : undefined;
+        expect(buildVoiceTurnSummaryPayload(result).answer).toBe(expected);
+        expect(result.doneSummary).toBe(expected);
+        expect(Boolean(result.supersededDone)).toBe(!expected);
+        expect(host.history()[0]?.summary).toBe(expected);
+        expect(host.history()[0]?.replies).not.toContain(
+          "All rows are selected.",
+        );
+      } finally {
+        await host.stop();
+      }
+    },
+  );
 
   it("case 14: scripted live session exercises frames, proactive watch, partial speech, GUI task + motion push + slow tool round with all metrics counters > 0 and activeProviderProfile === 'local-vllm'", async () => {
     let clockNow = 1_700_000_000_000;
