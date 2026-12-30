@@ -23,9 +23,9 @@ jobs:
       matrix:
         include:
           - target: darwin-arm64
-            runs_on: [self-hosted, macOS, ARM64, m5-119]
+            runs_on: [self-hosted, macOS, ARM64, macos-m5]
           - target: darwin-x64
-            runs_on: [self-hosted, macOS, ARM64, m5-119]
+            runs_on: [self-hosted, macOS, ARM64, macos-m5]
           - target: win32-x64
             runs_on: [windows-latest]
           - target: linux-x64
@@ -49,6 +49,10 @@ jobs:
       - name: Package prebuilt bundle
         shell: bash
         run: |
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            export SKYDIVE_AEC3_CACHE_DIR="${SKYDIVE_AEC3_CACHE_DIR:-$HOME/.cache/skydive-aec3-2.1}"
+            export SWIFT_JOBS="${SWIFT_JOBS:-8}"
+          fi
           node scripts/package-dist.mjs \
             --target "${{ matrix.target }}" \
             --version "${{ steps.ver.outputs.version }}" \

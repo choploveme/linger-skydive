@@ -84,10 +84,11 @@ jobs:
       - run: pnpm linger-skydive doctor
 
   macos-m5:
+    # Check name matches the Protect main ruleset required status check context.
     name: macOS Swift & Node (m5-119)
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
-    runs-on: [self-hosted, macOS, ARM64, m5-119]
+    runs-on: [self-hosted, macOS, ARM64, macos-m5]
     steps:
       - name: Fail when brand or path gate failed
         if: needs.changes.result != 'success'
@@ -112,10 +113,10 @@ jobs:
       - run: pnpm linger-skydive demo
       - run: pnpm linger-skydive doctor
       - name: Build SkydiveAEC3, run Swift XCTests, verify signed bundle & flat swiftc
-        env:
-          SKYDIVE_AEC3_CACHE_DIR: /Users/junwen/.cache/skydive-aec3-2.1
-          SWIFT_JOBS: "8"
-        run: bash scripts/e2e-macos-smoke.sh --allow-no-tcc
+        run: >-
+          SKYDIVE_AEC3_CACHE_DIR="${SKYDIVE_AEC3_CACHE_DIR:-$HOME/.cache/skydive-aec3-2.1}"
+          SWIFT_JOBS="${SWIFT_JOBS:-8}"
+          bash scripts/e2e-macos-smoke.sh --allow-no-tcc
 
   windows-rust:
     name: Windows Rust Helper (${{ matrix.os }})

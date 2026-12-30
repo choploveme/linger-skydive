@@ -256,6 +256,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var micSuspendedByPrivacy = false
     private var micSuspendedManual = false
     var micStarterOverrideForTesting: (@Sendable () -> Bool)?
+    var secureInputOverrideForTesting: (@Sendable () -> Bool)?
+    var frontmostAppOverrideForTesting: (@Sendable () -> (bundleID: String?, localizedName: String?))?
     var onSecondaryPeekEmittedForTesting: (@Sendable (_ meta: [String: JSONValue], _ seq: UInt32, _ jpeg: Data) -> Void)?
     private var hostMicrophone = HostMicrophoneGate()
     private var micPausedForTTS = false
@@ -1393,12 +1395,24 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
+    private func isSecureEventInputEnabled() -> Bool {
+        secureInputOverrideForTesting?() ?? IsSecureEventInputEnabled()
+    }
+
+    private func currentFrontmostIdentity() -> (bundleID: String?, localizedName: String?) {
+        if let override = frontmostAppOverrideForTesting {
+            return override()
+        }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        return (frontmost?.bundleIdentifier, frontmost?.localizedName)
+    }
+
     private func evaluateFrontmostPrivacy(bundleID: String?, localizedName: String?) -> PrivacyGateDecision {
         if micStarterOverrideForTesting != nil {
             if privacyPolicy.isProtectedBundleID(bundleID) || privacyPolicy.isProtectedAppName(localizedName) {
                 return .suppressed(.protectedApp)
             }
-            if IsSecureEventInputEnabled() {
+            if isSecureEventInputEnabled() {
                 return .suppressed(.secureInput)
             }
             return .allowed
@@ -3711,7 +3725,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 }
             }
             let desktopOk = self.micStarterOverrideForTesting != nil || !PrivacyPolicy.desktopUnavailable()
-            guard !IsSecureEventInputEnabled(), desktopOk, self.micAllowed() else {
+            guard !self.isSecureEventInputEnabled(), desktopOk, self.micAllowed() else {
                 return
             }
             let claim = self.stateLock.withLock { () -> (sttMode: VoiceSttMode, restoreManual: Bool)? in
@@ -3784,11 +3798,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private func micAllowed() -> Bool {
         guard stateLock.withLock({ !voicePrivacy.awaitingUnlock }) else { return false }
-        let frontmost = NSWorkspace.shared.frontmostApplication
-        let bundle = frontmost?.bundleIdentifier
+        let frontmost = currentFrontmostIdentity()
+        let bundle = frontmost.bundleID
         if case .suppressed(let reason) = evaluateFrontmostPrivacy(
             bundleID: bundle,
-            localizedName: frontmost?.localizedName
+            localizedName: frontmost.localizedName
         ) {
             suppressDesktop(reason, bundle: bundle)
             return false
@@ -4191,13 +4205,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         capturedBackgroundPID: pid_t?,
         frontmostOverrideForTesting: (bundleID: String?, localizedName: String?)? = nil
     ) -> Bool {
-        if IsSecureEventInputEnabled() {
-            let bundle = frontmostOverrideForTesting?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if isSecureEventInputEnabled() {
+            let bundle = frontmostOverrideForTesting?.bundleID ?? currentFrontmostIdentity().bundleID
             suppressDesktop(.secureInput, bundle: bundle)
             return false
         }
         if micStarterOverrideForTesting == nil && PrivacyPolicy.desktopUnavailable() {
-            let bundle = frontmostOverrideForTesting?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            let bundle = frontmostOverrideForTesting?.bundleID ?? currentFrontmostIdentity().bundleID
             suppressDesktop(.secureInput, bundle: bundle)
             return false
         }
@@ -4207,9 +4221,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             frontBundle = override.bundleID
             frontName = override.localizedName
         } else {
-            let frontmost = NSWorkspace.shared.frontmostApplication
-            frontBundle = frontmost?.bundleIdentifier
-            frontName = frontmost?.localizedName
+            let frontmost = currentFrontmostIdentity()
+            frontBundle = frontmost.bundleID
+            frontName = frontmost.localizedName
         }
         if case .suppressed(let reason) = evaluateFrontmostPrivacy(bundleID: frontBundle, localizedName: frontName) {
             suppressDesktop(reason, bundle: frontBundle)

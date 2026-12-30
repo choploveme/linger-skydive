@@ -244,10 +244,11 @@ final class ParityConvergenceFixesTests: XCTestCase {
             shouldExitOnStop: false
         )
         coordinator.micStarterOverrideForTesting = { true }
+        coordinator.secureInputOverrideForTesting = { false }
+        coordinator.frontmostAppOverrideForTesting = { (bundleID: "com.google.Chrome", localizedName: "Google Chrome") }
         coordinator.connectSocketOnlyForTesting()
         try await Task.sleep(nanoseconds: 120_000_000)
 
-        coordinator.micStarterOverrideForTesting = { true }
         coordinator.setSessionAndMicActiveForTesting(
             sessionId: "sess-privacy",
             visible: true,
@@ -298,6 +299,67 @@ final class ParityConvergenceFixesTests: XCTestCase {
         XCTAssertFalse(coordinator.isMicStreamingForTesting())
 
         coordinator.stop(reason: "shutdown")
+    }
+
+    @MainActor
+    func testPrivacyMicResumeFailsClosedWhenProtectedAppOrSecureInputActive() async throws {
+        let server = try MockControlServer()
+        let coordinator = SkydiveCoordinator(
+            socketPath: server.sockPath,
+            authToken: "tok-privacy-fail-closed",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        defer { coordinator.stop(reason: "shutdown") }
+        coordinator.micStarterOverrideForTesting = { true }
+        coordinator.connectSocketOnlyForTesting()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        // (A) Protected frontmost app must still block mic auto-resume even after a non-secure frame arrives.
+        coordinator.secureInputOverrideForTesting = { false }
+        coordinator.frontmostAppOverrideForTesting = { (bundleID: "com.apple.Passwords", localizedName: "Passwords") }
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "sess-privacy-fc-1",
+            visible: true,
+            streaming: true,
+            sttMode: .server
+        )
+        let blockedProtectedAt = SkydiveProtocolConstants.monotonicNowMs()
+        coordinator.suppressMicForPrivacyForTesting()
+        try await Task.sleep(nanoseconds: 60_000_000)
+        coordinator.observePrivacyFrameMetadataForTesting([
+            "capture_monotonic_ms": .double(blockedProtectedAt + 50.0),
+            "secure_input": .bool(false),
+            "tile_budget_tier": .string("standard"),
+        ])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertFalse(
+            coordinator.isMicStreamingForTesting(),
+            "Protected frontmost app must block privacy mic auto-resume"
+        )
+
+        // (B) Active SecureEventInput must still block mic auto-resume even on an allowed app.
+        coordinator.frontmostAppOverrideForTesting = { (bundleID: "com.google.Chrome", localizedName: "Google Chrome") }
+        coordinator.secureInputOverrideForTesting = { true }
+        coordinator.setSessionAndMicActiveForTesting(
+            sessionId: "sess-privacy-fc-2",
+            visible: true,
+            streaming: true,
+            sttMode: .server
+        )
+        let blockedSecureAt = SkydiveProtocolConstants.monotonicNowMs()
+        coordinator.suppressMicForPrivacyForTesting()
+        try await Task.sleep(nanoseconds: 60_000_000)
+        coordinator.observePrivacyFrameMetadataForTesting([
+            "capture_monotonic_ms": .double(blockedSecureAt + 50.0),
+            "secure_input": .bool(false),
+            "tile_budget_tier": .string("standard"),
+        ])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertFalse(
+            coordinator.isMicStreamingForTesting(),
+            "Active SecureEventInput must block privacy mic auto-resume"
+        )
     }
 
     // MARK: - 2. Unified 2-Tier Escape State Table (`0.45s` window, single-Esc silent task stop, idle+hidden no-op)
@@ -758,6 +820,8 @@ final class ParityConvergenceFixesTests: XCTestCase {
             shouldExitOnStop: false
         )
         coordinator.micStarterOverrideForTesting = { true }
+        coordinator.secureInputOverrideForTesting = { false }
+        coordinator.frontmostAppOverrideForTesting = { (bundleID: "com.google.Chrome", localizedName: "Google Chrome") }
         coordinator.connectSocketOnlyForTesting()
         try await Task.sleep(nanoseconds: 100_000_000)
 
@@ -986,6 +1050,8 @@ final class ParityConvergenceFixesTests: XCTestCase {
         )
         defer { coordinator.stop(reason: "shutdown") }
         coordinator.micStarterOverrideForTesting = { true }
+        coordinator.secureInputOverrideForTesting = { false }
+        coordinator.frontmostAppOverrideForTesting = { (bundleID: "com.google.Chrome", localizedName: "Google Chrome") }
         coordinator.connectSocketOnlyForTesting()
         try await Task.sleep(nanoseconds: 120_000_000)
 
