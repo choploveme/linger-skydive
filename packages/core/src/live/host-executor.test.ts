@@ -1300,9 +1300,16 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
     },
   );
 
-  it.each(["escalate", "new done"])(
-    "keeps a rejected Fast summary out of a later successful turn (%s)",
-    async (finalStep) => {
+  it.each([
+    ["rejection", "escalate"],
+    ["rejection", "new done"],
+    ["rejection", "empty done"],
+    ["rejection", "blank done"],
+    ["steering", "escalate"],
+    ["steering", "new done"],
+  ] as const)(
+    "only publishes the final step's summary after %s then %s",
+    async (review, finalStep) => {
       const { hostTransport } = createInMemoryCompanionTransportPair();
       let reviewed = false;
       const host = new LiveSkydiveHost({
@@ -1316,13 +1323,19 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
             if (!reviewed) yield 'done "All rows are selected."\n';
             else if (finalStep === "new done")
               yield 'done "Only the header is selected."\n';
+            else if (finalStep === "empty done") yield 'done ""\n';
+            else if (finalStep === "blank done") yield 'done "   "\n';
             else yield 'escalate "Verify the selection"\n';
           },
           async completeSlow() {
+            // Steering invalidates the first review even if a stale success arrives.
+            if (!reviewed && review === "steering")
+              host.loop.amendActiveTask("Check only the header.");
+            const accepted = reviewed || review === "steering";
             const content = JSON.stringify({
-              goal_met: reviewed,
-              keep_running: !reviewed,
-              next_plan: reviewed ? "" : "Inspect the selection",
+              goal_met: accepted,
+              keep_running: !accepted,
+              next_plan: accepted ? "" : "Inspect the selection",
               user_reply: "",
             });
             reviewed = true;
@@ -1335,20 +1348,26 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
         },
       });
       try {
+        const decisions: number[] = [];
+        host.loop.on((event) => {
+          if (event.type === "slow_decision") decisions.push(event.step);
+        });
         await host.start();
         const result = await host.runTurn("Check the selection.", {
           maxTurns: 2,
         });
         expect(result.ok).toBe(true);
+        expect(decisions).toEqual(review === "steering" ? [2] : [1, 2]);
+        expect(result.records[0]?.command.text).toBe("All rows are selected.");
         const expected =
           finalStep === "new done" ? "Only the header is selected." : undefined;
+        expect(buildVoiceTurnSummaryPayload(result).answer).toBe(expected);
         expect(result.doneSummary).toBe(expected);
         expect(Boolean(result.supersededDone)).toBe(!expected);
         expect(host.history()[0]?.summary).toBe(expected);
         expect(host.history()[0]?.replies).not.toContain(
           "All rows are selected.",
         );
-        expect(buildVoiceTurnSummaryPayload(result).answer).toBe(expected);
       } finally {
         await host.stop();
       }

@@ -262,6 +262,7 @@ interface ActiveTurnCollector {
   lastFrontmostApp?: string;
   lastFrontmostBundleId?: string;
   doneSummary?: string;
+  doneStep?: number;
   supersededDone?: boolean;
   firstActionMs?: number;
   ttftMs?: number;
@@ -276,6 +277,7 @@ interface ActiveTurnCollector {
 function withdrawDone(collector: ActiveTurnCollector): void {
   if (collector.doneSummary === undefined) return;
   delete collector.doneSummary;
+  delete collector.doneStep;
   collector.supersededDone = true;
 }
 
@@ -6584,6 +6586,11 @@ export class LiveSkydiveHost extends EventEmitter {
         case "fast_step": {
           const col = this.#activeCollectors.get(event.taskId);
           if (col) {
+            // A later step can supersede a completion without a Slow rejection
+            // (for example, when new speech interrupts review). Commands for
+            // this step have already been dispatched, including any new done.
+            if (col.doneStep !== undefined && event.step > col.doneStep)
+              withdrawDone(col);
             col.stepCount = Math.max(col.stepCount, event.step);
             if (col.ttftMs === undefined && event.ttftMs !== undefined) {
               col.ttftMs = event.ttftMs;
@@ -6628,8 +6635,13 @@ export class LiveSkydiveHost extends EventEmitter {
               typeof event.command.args.summary === "string"
                 ? event.command.args.summary
                 : "Done";
-            col.doneSummary = summary;
-            delete col.supersededDone;
+            if (summary.trim()) {
+              col.doneSummary = summary;
+              col.doneStep = event.step;
+              delete col.supersededDone;
+            } else {
+              withdrawDone(col);
+            }
             col.records.push({
               cmdId: randomUUID(),
               command: mapLiveCommandToParsed(event.command),
