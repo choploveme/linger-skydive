@@ -319,30 +319,31 @@ fn resolve_installed(query: &str) -> Result<Destination> {
     unsafe {
         collect_apps_folder_candidates(&mut candidates, started);
     }
+    match select_best_app_candidate(query, &candidates) {
+        Ok(best) => return Ok(Destination::Application(best.launch_id.clone())),
+        Err("application_not_found") => candidates.clear(),
+        Err(reason) => return Err(reason),
+    }
     let roots = start_menu_roots();
     for root in &roots {
         scan_lnk_dir(root, 0, &mut candidates, 3072);
     }
     let best = select_best_app_candidate(query, &candidates)?;
-    if best.is_apps_folder {
-        Ok(Destination::Application(best.launch_id.clone()))
-    } else {
-        let lnk = PathBuf::from(&best.launch_id);
-        let canon = lnk.canonicalize().map_err(|_| "application_not_found")?;
-        if !roots.iter().any(|root| canon.starts_with(root))
-            || !canon
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-        {
-            return Err("invalid_application");
-        }
-        let executable = unsafe { inspect_shortcut_target(&canon)? };
-        Ok(Destination::Shortcut {
-            link: canon,
-            executable,
-        })
+    let lnk = PathBuf::from(&best.launch_id);
+    let canon = lnk.canonicalize().map_err(|_| "application_not_found")?;
+    if !roots.iter().any(|root| canon.starts_with(root))
+        || !canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    {
+        return Err("invalid_application");
     }
+    let executable = unsafe { inspect_shortcut_target(&canon)? };
+    Ok(Destination::Shortcut {
+        link: canon,
+        executable,
+    })
 }
 
 impl Destination {

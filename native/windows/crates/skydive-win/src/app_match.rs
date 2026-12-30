@@ -271,9 +271,12 @@ pub fn resolve_system_app(text: &str) -> Option<SystemApp> {
         "notepad" | "记事本" => Some(SystemApp::Notepad),
         "calculator" | "calc" | "计算器" => Some(SystemApp::Calculator),
         "paint" | "mspaint" | "ms paint" | "画图" => Some(SystemApp::Paint),
-        "explorer" | "file explorer" | "windows explorer" | "文件资源管理器" | "资源管理器" | "此电脑" => {
-            Some(SystemApp::Explorer)
-        }
+        "explorer"
+        | "file explorer"
+        | "windows explorer"
+        | "文件资源管理器"
+        | "资源管理器"
+        | "此电脑" => Some(SystemApp::Explorer),
         "settings" | "windows settings" | "system settings" | "设置" | "系统设置" => {
             Some(SystemApp::Settings)
         }
@@ -326,39 +329,49 @@ pub fn select_best_app_candidate<'a>(
     let system_app = resolve_system_app(query);
 
     let mut saw_protected_match = false;
-    let mut selected: Option<&AppCandidate> = None;
-
-    for cand in candidates {
-        if cand.launch_id.is_empty() || is_uninstaller_name(&cand.display_name) {
-            continue;
-        }
-        let norm_name = normalize_app_key(&cand.display_name);
-        if !variants.contains(&norm_name)
-            && !system_app.is_some_and(|app| resolve_system_app(&norm_name) == Some(app))
+    // AppsFolder also enumerates Win32 Start Menu shortcuts. Resolve
+    // uniqueness within one catalog before consulting the fallback.
+    for apps_folder in [true, false] {
+        let mut selected: Option<&AppCandidate> = None;
+        for cand in candidates
+            .iter()
+            .filter(|c| c.is_apps_folder == apps_folder)
         {
-            continue;
-        }
-        if is_protected_identifier(&cand.display_name) || is_protected_identifier(&cand.launch_id) {
-            saw_protected_match = true;
-            continue;
-        }
-        if is_blocked_shell_identifier(&cand.display_name)
-            || is_blocked_shell_identifier(&cand.launch_id)
-        {
-            continue;
-        }
-        if let Some(prev) = selected {
-            if prev.is_apps_folder != cand.is_apps_folder || prev.launch_id != cand.launch_id {
-                return Err("ambiguous_application");
+            if cand.launch_id.is_empty() || is_uninstaller_name(&cand.display_name) {
+                continue;
             }
+            let norm_name = normalize_app_key(&cand.display_name);
+            if !variants.contains(&norm_name)
+                && !system_app.is_some_and(|app| resolve_system_app(&norm_name) == Some(app))
+            {
+                continue;
+            }
+            if is_protected_identifier(&cand.display_name)
+                || is_protected_identifier(&cand.launch_id)
+            {
+                saw_protected_match = true;
+                continue;
+            }
+            if is_blocked_shell_identifier(&cand.display_name)
+                || is_blocked_shell_identifier(&cand.launch_id)
+            {
+                continue;
+            }
+            if let Some(prev) = selected {
+                if prev.launch_id != cand.launch_id {
+                    return Err("ambiguous_application");
+                }
+            }
+            selected = Some(cand);
         }
-        selected = Some(cand);
+        if let Some(best) = selected {
+            return Ok(best);
+        }
+        if saw_protected_match {
+            return Err("protected_app");
+        }
     }
-    selected.ok_or(if saw_protected_match {
-        "protected_app"
-    } else {
-        "application_not_found"
-    })
+    Err("application_not_found")
 }
 
 #[cfg(test)]
@@ -367,7 +380,14 @@ mod tests {
 
     #[test]
     fn validates_unicode_names_and_rejects_paths_extensions_shells_and_protected() {
-        for valid in ["记事本", "微信", "飞书", "Visual Studio Code", "Notepad++", "7-Zip"] {
+        for valid in [
+            "记事本",
+            "微信",
+            "飞书",
+            "Visual Studio Code",
+            "Notepad++",
+            "7-Zip",
+        ] {
             assert_eq!(validate_application_query(valid), Ok(()));
         }
         for bad in [
@@ -405,10 +425,7 @@ mod tests {
     #[test]
     fn shortcut_target_and_args_validation_blocks_unc_scripts_shells_and_smuggled_args() {
         assert_eq!(
-            validate_shortcut_target_and_args(
-                r"C:\Program Files\Tencent\WeChat\WeChat.exe",
-                ""
-            ),
+            validate_shortcut_target_and_args(r"C:\Program Files\Tencent\WeChat\WeChat.exe", ""),
             Ok(())
         );
         assert_eq!(
@@ -421,8 +438,14 @@ mod tests {
         for (target, args) in [
             (r"\\attacker\share\evil.exe", ""),
             (r"C:\Windows\System32\cmd.exe", ""),
-            (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", ""),
-            (r"C:\Users\lx\AppData\Local\Microsoft\WindowsApps\wt.exe", ""),
+            (
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                "",
+            ),
+            (
+                r"C:\Users\lx\AppData\Local\Microsoft\WindowsApps\wt.exe",
+                "",
+            ),
             (r"C:\Users\lx\foo\run.bat", ""),
             (r"C:\Users\lx\foo\run.ps1", ""),
             (r"C:\Users\lx\foo\run.vbs", ""),
@@ -440,6 +463,41 @@ mod tests {
         assert_eq!(
             validate_shortcut_target_and_args(r"C:\Program Files\1Password\1Password.exe", ""),
             Err("protected_app")
+        );
+    }
+
+    #[test]
+    fn open_target_prefers_apps_folder_over_duplicate_start_shortcuts() {
+        let app = |id: &str, is_apps_folder| AppCandidate {
+            display_name: "Visual Studio Code".into(),
+            launch_id: id.into(),
+            is_apps_folder,
+        };
+        for entries in [
+            vec![app("Code!App", true), app("Code.lnk", false)],
+            vec![
+                app("Code.lnk", false),
+                app("Code2.lnk", false),
+                app("Code!App", true),
+            ],
+        ] {
+            assert_eq!(
+                select_best_app_candidate("VS Code", &entries)
+                    .unwrap()
+                    .launch_id,
+                "Code!App"
+            );
+        }
+        let shortcuts = [app("Code.lnk", false), app("Other.lnk", false)];
+        assert_eq!(
+            select_best_app_candidate("VS Code", &shortcuts),
+            Err("ambiguous_application")
+        );
+        assert_eq!(
+            select_best_app_candidate("VS Code", &shortcuts[..1])
+                .unwrap()
+                .launch_id,
+            "Code.lnk"
         );
     }
 

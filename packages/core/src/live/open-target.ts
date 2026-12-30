@@ -101,7 +101,7 @@ export const WINDOWS_APP_ALIASES: Readonly<Record<string, string>> =
     wechat: "WeChat",
     飞书: "Lark",
     lark: "Lark",
-    feishu: "Feishu",
+    feishu: "Lark",
     钉钉: "DingTalk",
     dingtalk: "DingTalk",
     slack: "Slack",
