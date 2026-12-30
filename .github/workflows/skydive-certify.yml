@@ -1,0 +1,70 @@
+name: Skydive full certification
+on:
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      accepted:
+        description: Reviewed paired evidence cleared all gates
+        value: ${{ jobs.certify.outputs.accepted }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  certify:
+    name: Independent desktop, quality, speed and size review
+    outputs:
+      accepted: ${{ steps.verdict.outputs.accepted }}
+    runs-on: ubuntu-latest
+    environment: skydive-certification
+    timeout-minutes: 15
+    env:
+      SKYDIVE_PROTOCOL_SHA256: ${{ vars.SKYDIVE_PROTOCOL_SHA256 }}
+      SKYDIVE_REVIEW_SHA256: ${{ vars.SKYDIVE_REVIEW_SHA256 }}
+      SKYDIVE_CANDIDATE_SHA: ${{ vars.SKYDIVE_CANDIDATE_SHA }}
+      SKYDIVE_PROOF_RUN_ID: ${{ vars.SKYDIVE_PROOF_RUN_ID }}
+    steps:
+      - name: Check the approved run before downloading evidence
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const env = process.env;
+            if (context.ref !== 'refs/heads/main' || env.GITHUB_REF_PROTECTED !== 'true' ||
+                !/^[0-9a-f]{40}$/.test(env.SKYDIVE_CANDIDATE_SHA) ||
+                ![env.SKYDIVE_PROTOCOL_SHA256, env.SKYDIVE_REVIEW_SHA256].every(x => /^[0-9a-f]{64}$/.test(x)) ||
+                !/^[1-9][0-9]*$/.test(env.SKYDIVE_PROOF_RUN_ID)) {
+              throw new Error('Protected main and independent approval pins required');
+            }
+            const {data: run} = await github.rest.actions.getWorkflowRun({
+              ...context.repo, run_id: Number(env.SKYDIVE_PROOF_RUN_ID)
+            });
+            if (run.head_repository?.full_name !== env.GITHUB_REPOSITORY ||
+                run.head_sha !== env.SKYDIVE_CANDIDATE_SHA ||
+                run.status !== 'completed' || run.conclusion !== 'success') {
+              throw new Error('Unapproved proof producer or wrong build');
+            }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: skydive-proof
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SKYDIVE_PROOF_RUN_ID }}
+          path: ${{ runner.temp }}/proof
+      - name: Read only the candidate Git objects and reviewed observer files
+        id: verdict
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/verification/skydive.mjs accept "$RUNNER_TEMP/proof" \
+            "$SKYDIVE_PROTOCOL_SHA256" "$SKYDIVE_REVIEW_SHA256" "$SKYDIVE_CANDIDATE_SHA" \
+            | tee "$RUNNER_TEMP/result.json"
+          node -e 'const r=require(process.argv[1]); if (r.scope !== "accept" || r.eligible !== true || r.status !== "PASS" || r.errors.length) process.exit(1)' "$RUNNER_TEMP/result.json"
+          echo "accepted=true" >> "$GITHUB_OUTPUT"
