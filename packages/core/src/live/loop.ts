@@ -938,6 +938,9 @@ export class LiveLoop {
         return ext.completeSlow(messages, signal, {
           priority: options?.priority ?? this.#priority,
           sessionId: options?.sessionId ?? this.#sessionId,
+          ...(options?.settleGeneration
+            ? { settleGeneration: options.settleGeneration }
+            : {}),
           onContextOverflow:
             options?.onContextOverflow ??
             ((info) => {
