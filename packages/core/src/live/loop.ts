@@ -2703,7 +2703,7 @@ export class LiveLoop {
       };
     }
 
-    const acted = stepRes.results.length > 0;
+    const acted = stepRes.results.some((r) => r.ok);
     if (!acted) {
       this.#consecutiveWatchNoops += 1;
       this.#emit({ type: "watch", ratio, result: "noop" });
@@ -5601,7 +5601,7 @@ export class LiveLoop {
     const rawChunks: string[] = [];
     const results: LiveActionResult[] = [];
     const executedInfos: ExecutedLineInfo[] = [];
-    const executedLinesForInterrupt: string[] = [];
+    const attemptedLines: string[] = [];
     let deferredCount = 0;
     let waitCount = 0;
     let noopCount = 0;
@@ -5624,6 +5624,7 @@ export class LiveLoop {
     let lastPointerLanding: readonly [number, number] | undefined;
     let lastDragStart: readonly [number, number] | undefined;
     let stopStepCommands = false;
+    let stoppedTranscript: string | undefined;
     let roiZoomUsedInStep = false;
     let roiZoomMs = 0;
     let executingGuiAction = false;
@@ -5835,7 +5836,7 @@ export class LiveLoop {
               const waitEnd = this.#clock();
               if (!signal.aborted) {
                 waitCount += 1;
-                executedLinesForInterrupt.push(cmd.raw);
+                attemptedLines.push(cmd.raw);
                 const observedWaitMs = Math.round(waitEnd - waitStart);
                 executedInfos.push({
                   raw:
@@ -6221,7 +6222,7 @@ export class LiveLoop {
           lastDragStart = undefined;
         }
 
-        executedLinesForInterrupt.push(effectiveCmd.raw);
+        attemptedLines.push(effectiveCmd.raw);
         executedInfos.push({
           raw: effectiveCmd.raw,
           ok: res.ok,
@@ -6660,12 +6661,12 @@ export class LiveLoop {
     if (interrupted) {
       // Lossless interrupt commit (§9.3.4).
       if (input.ephemeral) {
-        if (executedLinesForInterrupt.length > 0) {
+        if (attemptedLines.length > 0) {
           this.#ledger.commitEphemeral();
           if (safeFrames.length > 0) {
             this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
           }
-          const commitText = interruptedCommit(executedLinesForInterrupt);
+          const commitText = interruptedCommit(attemptedLines);
           this.#ledger.appendAssistant(commitText, {
             ts: this.#clock(),
             tag: "interrupted",
@@ -6675,7 +6676,7 @@ export class LiveLoop {
           this.#ledger.discardEphemeral();
         }
       } else {
-        const commitText = interruptedCommit(executedLinesForInterrupt);
+        const commitText = interruptedCommit(attemptedLines);
         this.#ledger.appendAssistant(commitText, {
           ts: this.#clock(),
           tag: "interrupted",
@@ -6711,8 +6712,15 @@ export class LiveLoop {
       };
     }
 
-    const executedRealAction = results.length > 0;
-    if (input.ephemeral && !executedRealAction) {
+    if (fatalErrorReason !== undefined) {
+      // A failed step gets no follow-up error turn. Record only attempted
+      // commands, keeping free-form permission errors out of assistant text.
+      const code = FATAL_PERMISSION_ERROR_RE.test(fatalErrorReason)
+        ? "permission_denied"
+        : fatalErrorReason;
+      stoppedTranscript = [...attemptedLines, "# failed: " + code].join("\n");
+    }
+    if (input.ephemeral && !results.some((result) => result.ok)) {
       this.#ledger.discardEphemeral();
     } else {
       if (input.ephemeral) {
@@ -6721,7 +6729,8 @@ export class LiveLoop {
           this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
         }
       }
-      const assistantText = rawChunks.join("").trim() || "noop";
+      const assistantText =
+        stoppedTranscript ?? (rawChunks.join("").trim() || "noop");
       this.#ledger.appendAssistant(assistantText, {
         ts: this.#clock(),
         tag: "reflex_step",

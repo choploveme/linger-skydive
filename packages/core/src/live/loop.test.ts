@@ -671,23 +671,42 @@ describe("single-target ROI review", () => {
 });
 
 describe("overlay dispatch evidence", () => {
+  function setup() {
+    const clock = new FakeClock();
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    executor.onExecute = (cmd) =>
+      cmd.verb === "label"
+        ? { ok: false, error: "overlay_dispatch_unconfirmed" }
+        : {};
+    return { loop, model, executor, clock };
+  }
+
+  function recalledReplies(loop: LiveLoop): string[] {
+    return loop.history
+      .recall("recall_history")
+      .entries.flatMap(({ details }) =>
+        details.kind === "assistant_reply" ? [details.text] : [],
+      );
+  }
+
+  const attempted = [
+    "circle 400 300 40 color=sky",
+    'label 400 240 "Export"',
+    "# failed: overlay_dispatch_unconfirmed",
+  ].join("\n");
+
   it.each([false, true])(
     "stops a failed annotation batch before reporting or clicking (split: %s)",
     async (split) => {
-      const clock = new FakeClock();
-      const executor = new FakeExecutor(clock);
-      const model = new FakeModel();
-      const loop = new LiveLoop({
-        model,
-        executor,
-        frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
-        clock: clock.fn,
-        sleep: fastSleep(clock),
-      });
-      executor.onExecute = (cmd) =>
-        cmd.verb === "label"
-          ? { ok: false, error: "overlay_dispatch_unconfirmed" }
-          : {};
+      const { loop, model, executor } = setup();
       const batch =
         [
           "circle 400 300 40 color=sky",
@@ -701,18 +720,67 @@ describe("overlay dispatch evidence", () => {
           '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
         elapsedMs: 10,
       });
-      expect(
-        await loop.submitTask("Highlight Export and then select it"),
-      ).toMatchObject({
-        status: "failed",
-        reason: "overlay_dispatch_unconfirmed",
-      });
-      expect(executor.calls.map((c) => c.command.verb)).toEqual([
-        "circle",
-        "label",
+      try {
+        expect(
+          await loop.submitTask("Highlight Export and then select it"),
+        ).toMatchObject({
+          status: "failed",
+          reason: "overlay_dispatch_unconfirmed",
+        });
+        expect(executor.calls.map((c) => c.command.verb)).toEqual([
+          "circle",
+          "label",
+        ]);
+        expect(model.slowRequests).toHaveLength(0);
+        expect(model.fastRequests).toHaveLength(1);
+        expect(loop.ledger.turns.at(-1)?.text).toBe(attempted);
+        expect(recalledReplies(loop)).toEqual([attempted]);
+
+        model.enqueueFast(['done "acknowledged"\n']);
+        await loop.submitTask("What happened?");
+        const next = model.fastRequests[1]?.map(extractMessageText).join("\n");
+        expect(next).toContain(attempted);
+        expect(next).not.toContain("click 400 300");
+        expect(next).not.toContain('done "selected"');
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each(["partial", "watch", "watch after success"])(
+    "keeps a failed ephemeral batch only after an earlier success (%s)",
+    async (source) => {
+      const { loop, model, clock } = setup();
+      const earlierSuccess = source === "watch after success";
+      const before = loop.ledger.messages();
+      model.enqueueFast([
+        (earlierSuccess ? "circle 400 300 40 color=sky\n" : "") +
+          'label 400 240 "Export"\ndone "selected"\n',
       ]);
-      expect(model.slowRequests).toHaveLength(0);
-      expect(model.fastRequests).toHaveLength(1);
+      try {
+        const result =
+          source === "partial"
+            ? await loop.submitPartial("Highlight the export option")
+            : await loop.submitScreenWatch(
+                makeFrame(2, clock.advance(1000)),
+                0.1,
+              );
+        expect(result).toMatchObject({
+          status: "failed",
+          reason: "overlay_dispatch_unconfirmed",
+        });
+        if (earlierSuccess) {
+          expect(loop.ledger.turns.at(-1)?.text).toBe(attempted);
+        } else {
+          expect(loop.ledger.messages()).toEqual(before);
+        }
+        expect(recalledReplies(loop)).toEqual(
+          earlierSuccess ? [attempted] : [],
+        );
+      } finally {
+        await loop.close();
+      }
     },
   );
 });
@@ -1127,6 +1195,9 @@ describe("LiveLoop & SlowGear", () => {
           steps: 1,
         });
         expect(model.slowRequests).toHaveLength(0);
+        expect(loop.ledger.turns.at(-1)?.text).toBe(
+          "scroll 500 500 0 -5\n# failed: " + error,
+        );
         expect(executor.endTaskCalls).toBe(1);
       } finally {
         await loop.close();
@@ -1729,6 +1800,19 @@ describe("LiveLoop & SlowGear", () => {
     expect(JSON.stringify(loop.ledger.messages())).toBe(baselineMessagesJson);
     expect(loop.consecutiveWatchNoops).toBe(1);
 
+    // A failed notification must not resolve a watch or commit a reply.
+    const slowCalls = model.slowRequests.length;
+    executor.onExecute = () => ({ ok: false, error: "reply_failed" });
+    model.enqueueFast(['say "Build complete"\n']);
+    const failedWatch = await loop.submitScreenWatch(
+      makeFrame(11, clock.advance(1000)),
+      0.1,
+    );
+    expect(failedWatch.status).toBe("noop");
+    expect(model.slowRequests).toHaveLength(slowCalls);
+    expect(JSON.stringify(loop.ledger.messages())).toBe(baselineMessagesJson);
+    executor.onExecute = () => ({});
+
     // 2. Watch returns `say` -> commits turn AND runs watch cleanup keeping unresolved watches.
     model.enqueueFast(['say "Build finished with 0 errors"\n']);
     model.enqueueSlow({
@@ -1741,7 +1825,7 @@ describe("LiveLoop & SlowGear", () => {
     });
 
     const actedWatch = await loop.submitScreenWatch(
-      makeFrame(11, clock.advance(1000)),
+      makeFrame(12, clock.advance(1000)),
       0.11,
     );
     expect(actedWatch.status).toBe("completed");
@@ -2466,6 +2550,9 @@ describe("LiveLoop & SlowGear", () => {
     const permRes = await permLoop.submitTask("打开计算器算 55+55");
     expect(permRes.status).toBe("failed");
     expect(permRes.reason).toBe("tcc_denied");
+    expect(permLoop.ledger.turns.at(-1)?.text).toBe(
+      "click 120 140\n# failed: permission_denied",
+    );
     expect(permRes.steps).toBe(1);
     expect(permExec.calls).toHaveLength(1);
     expect(permModel.slowRequests).toHaveLength(0);
